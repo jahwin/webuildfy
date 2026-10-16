@@ -18,6 +18,8 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         scroll.scrollerStyle = .overlay
+        scroll.contentView.drawsBackground = true
+        scroll.contentView.backgroundColor = WorkspaceCodeTheme.background
 
         let textView = WorkspaceHighlightTextView()
         textView.delegate = context.coordinator
@@ -55,6 +57,7 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
         textView.linkTextAttributes = WorkspaceCodeTheme.baseAttributes
 
         scroll.documentView = textView
+        scroll.autoresizingMask = [.width, .height]
         context.coordinator.textView = textView
         context.coordinator.replaceText(text, fileName: fileName)
         return scroll

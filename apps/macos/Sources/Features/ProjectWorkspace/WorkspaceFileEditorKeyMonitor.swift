@@ -11,7 +11,10 @@ struct WorkspaceFileEditorKeyMonitor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         context.coordinator.start()
-        return NSView(frame: .zero)
+        let view = NSView(frame: .zero)
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {

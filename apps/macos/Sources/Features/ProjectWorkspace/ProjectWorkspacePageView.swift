@@ -28,6 +28,14 @@ struct ProjectWorkspacePageView: View {
         .task(id: appState.databaseStatus) {
             await syncDatabaseAndRefresh()
         }
+        .alert("Voice agent", isPresented: Binding(
+            get: { viewModel.voiceError != nil },
+            set: { if !$0 { viewModel.voiceError = nil } }
+        )) {
+            Button("OK", role: .cancel) { viewModel.voiceError = nil }
+        } message: {
+            Text(viewModel.voiceError ?? "")
+        }
     }
 
     private var workspaceContent: some View {
@@ -71,11 +79,26 @@ struct ProjectWorkspacePageView: View {
                     }
                 }
             }
+            .overlay(alignment: .topLeading) {
+                if viewModel.isSkillsOpen {
+                    WorkspaceCodingSkillsPanel(
+                        viewModel: viewModel,
+                        bounds: previewSize,
+                        offsetLeft: viewModel.isFilesOpen ? 304 : 0,
+                        isHiddenForCapture: viewModel.isCaptureMode
+                    )
+                }
+            }
 
             if viewModel.isCodingChatVisible {
                 WorkspaceCodingChatBar(viewModel: viewModel)
             }
 
+            if viewModel.isTranscriptOpen {
+                VoiceTranscriptBar(turns: viewModel.voiceTranscript) {
+                    viewModel.isTranscriptOpen = false
+                }
+            }
             ProjectWorkspaceBottomBar(viewModel: viewModel) {
                 endSession()
             }
@@ -214,6 +237,44 @@ struct ProjectWorkspacePageView: View {
             } else {
                 appState.navigate(to: .starter)
             }
+        }
+    }
+}
+
+private struct VoiceTranscriptBar: View {
+    var turns: [VoiceTranscriptTurn]
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Transcript")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .buttonStyle(.plain)
+            }
+            if turns.isEmpty {
+                Text("The voice transcript will show up here.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.white.opacity(0.45))
+            } else {
+                ForEach(turns.suffix(6)) { turn in
+                    Text("\(turn.role == "user" ? "You" : "Agent"): \(turn.text)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.white.opacity(0.82))
+                        .lineLimit(2)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(red: 12 / 255, green: 12 / 255, blue: 12 / 255))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
         }
     }
 }

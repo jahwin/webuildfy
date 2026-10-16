@@ -581,6 +581,20 @@ final class WorkspaceFileExplorerModel {
         Task { await load(currentPath) }
     }
 
+    func openFile(at path: String) {
+        let standardized = ProjectFileExplorerService.standardize(path)
+        guard ProjectFileExplorerService.isPath(standardized, within: roots) else {
+            error = "Path is outside the project workspace."
+            return
+        }
+        let url = URL(fileURLWithPath: standardized)
+        let name = url.lastPathComponent
+        Task {
+            await load(url.deletingLastPathComponent().path)
+            await loadEditor(WorkspaceFileTarget(path: standardized, name: name))
+        }
+    }
+
     func openEditor(for entry: WorkspaceFileEntry) {
         guard !entry.isDirectory else {
             openDirectory(entry.path)

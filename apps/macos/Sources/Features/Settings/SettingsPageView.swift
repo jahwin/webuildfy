@@ -161,6 +161,27 @@ struct SettingsPageView: View {
 
     private var voiceSection: some View {
         VStack(spacing: 0) {
+            SettingsFieldRow(label: "Personality", alignTop: true) {
+                VStack(alignment: .leading, spacing: 8) {
+                    SettingsPersonalityEditor(text: Binding(
+                        get: { viewModel.voiceAgentPersonality },
+                        set: {
+                            viewModel.voiceAgentPersonality = $0
+                            viewModel.savedMessage = nil
+                        }
+                    ))
+                    Text("This prompt is the voice agent's personality. It is sent on every call, along with your name and the open project. Save after editing.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.white.opacity(0.42))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Reset to default") {
+                        viewModel.resetVoiceAgentPersonality()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(red: 216 / 255, green: 205 / 255, blue: 255 / 255))
+                }
+            }
             SettingsFieldRow(label: "Voice API") {
                 Picker("", selection: Binding(
                     get: { viewModel.voiceApiMode },

@@ -463,6 +463,7 @@ struct WorkspaceFileExplorerModals: View {
                 WorkspaceFileEditorModal(model: model)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .alert(deleteTitle, isPresented: deletePresented) {
             Button("Delete", role: .destructive) {
                 guard let entry = model.pendingDelete else { return }
@@ -631,6 +632,7 @@ private struct WorkspaceFileNameModal: View {
                     .id(dialog.id)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             value = model.nameDialog?.initialValue ?? ""
             fieldError = nil
@@ -817,8 +819,8 @@ private struct WorkspaceFileEditorModal: View {
             VStack(spacing: 0) {
                 editorHeader
                 editorBody
-                .frame(minHeight: 240)
-            editorFooter
+                    .frame(minHeight: 240)
+                editorFooter
             }
             .frame(maxWidth: 896, maxHeight: 640)
             .background(Color(red: 14 / 255, green: 14 / 255, blue: 16 / 255).opacity(0.98))
@@ -828,8 +830,9 @@ private struct WorkspaceFileEditorModal: View {
                     .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
             }
             .shadow(color: Color.black.opacity(0.55), radius: 32, y: 16)
+            .padding(24)
         }
-        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             WorkspaceFileEditorKeyMonitor(
                 onSave: {
@@ -933,6 +936,7 @@ private struct WorkspaceFileEditorModal: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
     }
 
     private var editorFooter: some View {

@@ -56,6 +56,13 @@ struct WorkspacePreviewTab: Identifiable, Equatable {
     var canGoForward = false
     var isLoading = false
     var hasLoadedOnce = false
+    var pageTitle: String?
+    var faviconData: Data?
+
+    var displayLabel: String {
+        let title = pageTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return title.isEmpty ? label : title
+    }
 }
 
 @MainActor
@@ -79,6 +86,24 @@ final class ProjectWorkspaceViewModel {
     private var previewDevicesByTab: [String: String] = [:]
     private var previewHeightsByTab: [String: CGFloat] = [:]
     var voiceAgentStarted = false
+    var isVoiceConnecting = false
+    var isUserSpeaking = false
+    var isAgentSpeaking = false
+    var agentAudioLevel = 0.0
+    var voiceError: String?
+    var isNotesMenuOpen = false
+    var isTranscriptOpen = false
+    var isSkillsOpen = false
+    var isLastCommandOpen = false
+    var codingChatDraft = ""
+    var previewComputerUse: PreviewComputerUseOverlayState?
+    var computerUseHideTask: Task<Void, Never>?
+    var projectSkills: [ProjectSkill] = []
+    var selectedCodingSkillIds: [Int] = []
+    var skillsError: String?
+    var isSavingProjectSkill = false
+    var voiceTranscript: [VoiceTranscriptTurn] = []
+    let voiceAgent = VoiceAgentController()
 
     static let constrainedPreviewMinHeight: CGFloat = 320
     static let constrainedPreviewHeightHandle: CGFloat = 26
@@ -100,6 +125,8 @@ final class ProjectWorkspaceViewModel {
     var isGitOpen = false
     var isTerminalOpen = false
     var isFilesOpen = false
+    var addressHistoryRevision = 0
+    private var rememberedPages: [String: (url: String, title: String)] = [:]
     var isCaptureMode = false
     var isCapturingPreview = false
     var captureEditorItemId: String?
@@ -310,6 +337,7 @@ final class ProjectWorkspaceViewModel {
             try loadBookmarks()
             reloadCustomPreviewDevices()
             reloadProjectNotes()
+            reloadProjectSkills()
         } catch {
             self.error = error.localizedDescription
             project = nil
@@ -409,9 +437,10 @@ final class ProjectWorkspaceViewModel {
             return false
         }
 
+        let taskForAgent = taskWithSelectedSkills(task)
         let result = await CodingAgentClient.shared.run(
             projectId: projectId,
-            task: task,
+            task: taskForAgent,
             contextItems: queuedContextPayload(),
             previewUrl: activeTab?.url ?? webHost.currentURL(for: activeTabId)
         )
@@ -456,6 +485,244 @@ final class ProjectWorkspaceViewModel {
         )
         savePlanCanvas()
         return id
+    }
+
+    func openVoicePreview(url raw: String, newTab: Bool) -> String {
+        guard let normalized = PreviewAddress.normalize(raw) else {
+            return "That does not look like a URL I can open."
+        }
+        if previewTabs.isEmpty {
+            addTab()
+        }
+        if newTab {
+            guard let url = URL(string: normalized) else {
+                return "That does not look like a URL I can open."
+            }
+            openURLInNewTab(url)
+            return "Opened \(normalized) in a new preview tab."
+        }
+        submitAddress(normalized)
+        return "Opened \(normalized) in the current preview tab."
+    }
+
+    func capturePreviewForVoice(task: String) async -> String {
+        guard activeTab?.hasLoadedOnce == true else {
+            return "The preview is not ready to capture yet."
+        }
+        let pageURL = activeTab?.url ?? webHost.currentURL(for: activeTabId)
+        do {
+            let image = try await webHost.captureFullPage(tabId: activeTabId)
+            guard let jpeg = WorkspacePreviewCapture.jpegData(from: image) else {
+                return "Could not encode the preview screenshot."
+            }
+            let fileURL = try WorkspacePreviewCapture.writeJPEG(jpeg, projectId: projectId)
+            agentContextItems.append(
+                WorkspaceAgentContextItem(
+                    path: fileURL.path,
+                    name: "Preview capture",
+                    isDirectory: false,
+                    kind: "image",
+                    pageURL: pageURL,
+                    ownsFile: true,
+                    thumbnailJPEG: WorkspacePreviewCapture.thumbnailJPEG(from: image),
+                    sourceJPEG: jpeg
+                )
+            )
+            isCodingChatVisible = true
+            let request = task.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prompt = request.isEmpty
+                ? "Look at the attached preview screenshot and do what it shows needs doing."
+                : request
+            let started = await sendCodingPrompt(prompt)
+            if started {
+                return "Captured the active preview and started the coding task."
+            }
+            return codingAgentError ?? "Could not start the coding task from the preview."
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func addVoicePlanItem(kind rawKind: String, title rawTitle: String, subtitle rawSubtitle: String, parent rawParent: String) -> String {
+        guard let kind = ProjectPlanNodeKind.normalize(rawKind) else {
+            return "Say whether this should be a goal, a page, or a task."
+        }
+        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else {
+            return "The \(kind.rawValue) needs a title before I can add it to the plan."
+        }
+        if let existing = planCanvas.nodes.first(where: {
+            $0.kind == kind && $0.title.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(title) == .orderedSame
+        }) {
+            isPlanOpen = true
+            return "The plan already has \(kind.rawValue) \"\(existing.title)\". Leave it unless the user asked to change it."
+        }
+
+        let parentQuery = rawParent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parent: ProjectPlanNode?
+        switch kind {
+        case .goal:
+            parent = nil
+        case .page:
+            let goals = planCanvas.nodes.filter { $0.kind == .goal }
+            parent = Self.matchPlanParent(goals, query: parentQuery)
+            if parent == nil, !parentQuery.isEmpty || goals.count != 1 {
+                if goals.isEmpty {
+                    return "Add a goal before adding a page."
+                }
+                let names = goals.map(\.title).joined(separator: ", ")
+                return "Which goal should this page sit under? Current goals: \(names)."
+            }
+        case .task:
+            let pages = planCanvas.nodes.filter { $0.kind == .page }
+            parent = Self.matchPlanParent(pages, query: parentQuery)
+            if parent == nil, !parentQuery.isEmpty || pages.count != 1 {
+                if pages.isEmpty {
+                    return "Add a page before adding a task."
+                }
+                let names = pages.map(\.title).joined(separator: ", ")
+                return "Which page should this task sit under? Current pages: \(names)."
+            }
+        }
+        let resolvedParent: ProjectPlanNode?
+        if kind == .goal {
+            resolvedParent = nil
+        } else {
+            let pool = planCanvas.nodes.filter { $0.kind == (kind == .page ? .goal : .page) }
+            if parent != nil {
+                resolvedParent = parent
+            } else if pool.count == 1, parentQuery.isEmpty {
+                resolvedParent = pool[0]
+            } else {
+                resolvedParent = parent
+            }
+        }
+        if kind != .goal, resolvedParent == nil {
+            return kind == .page
+                ? "Which goal should this page sit under?"
+                : "Which page should this task sit under?"
+        }
+
+        let position = Self.placePlanNode(canvas: planCanvas, parent: resolvedParent)
+        let subtitle = rawSubtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = switch kind {
+        case .goal: "An area of the product to work on"
+        case .page: "A page in this area of the product"
+        case .task: "Work to complete on this page"
+        }
+        let id = "n-\(UUID().uuidString.lowercased())"
+        planCanvas.nodes.append(
+            ProjectPlanNode(
+                id: id,
+                kind: kind,
+                title: title,
+                subtitle: subtitle.isEmpty ? fallback : subtitle,
+                x: position.x,
+                y: position.y
+            )
+        )
+        if let resolvedParent {
+            planCanvas.wires.append(
+                ProjectPlanWire(id: "w-\(UUID().uuidString.lowercased())", from: resolvedParent.id, to: id)
+            )
+        }
+        savePlanCanvas()
+        isPlanOpen = true
+        if let resolvedParent {
+            return "Added \(kind.rawValue) \"\(title)\" under \(resolvedParent.kind.rawValue) \"\(resolvedParent.title)\"."
+        }
+        return "Added \(kind.rawValue) \"\(title)\" to the plan."
+    }
+
+    private static func matchPlanParent(_ nodes: [ProjectPlanNode], query: String) -> ProjectPlanNode? {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if needle.isEmpty {
+            return nodes.count == 1 ? nodes[0] : nil
+        }
+        if let exact = nodes.first(where: { $0.title.lowercased() == needle }) {
+            return exact
+        }
+        let partial = nodes.filter { $0.title.lowercased().contains(needle) || needle.contains($0.title.lowercased()) }
+        if partial.count == 1 { return partial[0] }
+        return nil
+    }
+
+    private static func placePlanNode(canvas: ProjectPlanCanvas, parent: ProjectPlanNode?) -> (x: Double, y: Double) {
+        if let parent {
+            let siblings = canvas.wires.filter { $0.from == parent.id }.count
+            return (parent.x + 280, parent.y + Double(siblings) * 140)
+        }
+        let goals = canvas.nodes.filter { $0.kind == .goal }
+        return (80, 80 + Double(goals.count) * 160)
+    }
+
+    func startVoiceAgent() {
+        guard !isVoiceConnecting else { return }
+        if voiceAgentStarted, voiceAgent.isReady { return }
+        voiceError = nil
+        isVoiceConnecting = true
+        voiceAgentStarted = true
+        isUserSpeaking = false
+        isAgentSpeaking = false
+        agentAudioLevel = 0
+        Task {
+            await syncVoiceProjectActions()
+            await voiceAgent.start(workspace: self)
+        }
+    }
+
+    func stopVoiceAgent() {
+        voiceAgent.stop()
+        voiceAgentStarted = false
+        isVoiceConnecting = false
+        isUserSpeaking = false
+        isAgentSpeaking = false
+        agentAudioLevel = 0
+        _ = PreviewComputerUseRunner.shared.stop(workspace: self)
+        clearComputerUse()
+        Task { await syncVoiceProjectActions() }
+    }
+
+    func noteVoiceReady() {
+        isVoiceConnecting = false
+        voiceAgentStarted = true
+    }
+
+    func noteVoiceFailed(_ message: String) {
+        voiceError = message
+        voiceAgent.stop()
+        voiceAgentStarted = false
+        isVoiceConnecting = false
+        isUserSpeaking = false
+        isAgentSpeaking = false
+        agentAudioLevel = 0
+        Task { await syncVoiceProjectActions() }
+    }
+
+    /// Both voice transports report the RMS of audio being played, not transcript arrival.
+    func updateAgentAudioLevel(_ rms: Double) {
+        guard voiceAgentStarted, !isAgentMuted, rms.isFinite else {
+            agentAudioLevel = 0
+            isAgentSpeaking = false
+            return
+        }
+        let level = min(1, max(0, rms / 0.09))
+        // Hysteresis avoids flickering at the noise floor between syllables.
+        isAgentSpeaking = level > (isAgentSpeaking ? 0.05 : 0.08)
+        agentAudioLevel = level
+    }
+
+    func appendVoiceTranscript(role: String, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let last = voiceTranscript.last, last.role == role {
+            voiceTranscript[voiceTranscript.count - 1].text += trimmed
+        } else {
+            voiceTranscript.append(VoiceTranscriptTurn(role: role, text: trimmed))
+        }
+        if voiceTranscript.count > 80 {
+            voiceTranscript.removeFirst(voiceTranscript.count - 80)
+        }
     }
 
     func updatePlanNode(_ node: ProjectPlanNode) {
@@ -736,6 +1003,161 @@ final class ProjectWorkspaceViewModel {
         projectNotes = (try? ProjectNoteStore.fetch(databaseURL: databaseURL, projectId: projectId)) ?? projectNotes
     }
 
+    var selectedProjectSkills: [ProjectSkill] {
+        let byId = Dictionary(uniqueKeysWithValues: projectSkills.map { ($0.id, $0) })
+        return selectedCodingSkillIds.compactMap { byId[$0] }
+    }
+
+    func reloadProjectSkills() {
+        guard let databaseURL else { return }
+        if let skills = try? ProjectSkillStore.fetch(databaseURL: databaseURL, projectId: projectId) {
+            projectSkills = skills
+            let valid = Set(skills.map(\.id))
+            selectedCodingSkillIds.removeAll { !valid.contains($0) }
+        }
+    }
+
+    func createProjectSkill(name: String, description: String, content: String) -> String? {
+        let storedName = ProjectSkillMatching.storedName(name)
+        let storedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !storedName.isEmpty, !storedContent.isEmpty else {
+            skillsError = "Name and instructions are required."
+            return skillsError
+        }
+        guard let databaseURL else {
+            skillsError = "Database is not ready."
+            return skillsError
+        }
+        isSavingProjectSkill = true
+        defer { isSavingProjectSkill = false }
+        do {
+            let id = try ProjectSkillStore.create(
+                databaseURL: databaseURL,
+                projectId: projectId,
+                name: storedName,
+                description: description,
+                content: storedContent
+            )
+            reloadProjectSkills()
+            if !selectedCodingSkillIds.contains(id) {
+                selectedCodingSkillIds.append(id)
+            }
+            skillsError = nil
+            return nil
+        } catch {
+            skillsError = error.localizedDescription
+            return skillsError
+        }
+    }
+
+    func updateProjectSkill(id: Int, name: String, description: String, content: String) -> String? {
+        guard let databaseURL else {
+            skillsError = "Database is not ready."
+            return skillsError
+        }
+        isSavingProjectSkill = true
+        defer { isSavingProjectSkill = false }
+        do {
+            try ProjectSkillStore.update(
+                databaseURL: databaseURL,
+                projectId: projectId,
+                id: id,
+                name: name,
+                description: description,
+                content: content
+            )
+            reloadProjectSkills()
+            skillsError = nil
+            return nil
+        } catch {
+            skillsError = error.localizedDescription
+            return skillsError
+        }
+    }
+
+    func deleteProjectSkill(id: Int) -> String? {
+        guard let databaseURL else {
+            skillsError = "Database is not ready."
+            return skillsError
+        }
+        isSavingProjectSkill = true
+        defer { isSavingProjectSkill = false }
+        do {
+            try ProjectSkillStore.delete(databaseURL: databaseURL, projectId: projectId, id: id)
+            selectedCodingSkillIds.removeAll { $0 == id }
+            reloadProjectSkills()
+            skillsError = nil
+            return nil
+        } catch {
+            skillsError = error.localizedDescription
+            return skillsError
+        }
+    }
+
+    func toggleProjectSkillSelected(_ skillId: Int) {
+        if selectedCodingSkillIds.contains(skillId) {
+            selectedCodingSkillIds.removeAll { $0 == skillId }
+        } else {
+            selectedCodingSkillIds.append(skillId)
+        }
+    }
+
+    func deselectProjectSkill(_ skillId: Int) {
+        selectedCodingSkillIds.removeAll { $0 == skillId }
+    }
+
+    func selectProjectSkills(names: [String], mode rawMode: String) -> String {
+        reloadProjectSkills()
+        let mode = ["add", "replace", "remove", "clear"].contains(rawMode) ? rawMode : "add"
+        if mode == "clear" {
+            selectedCodingSkillIds = []
+            return "Cleared selected skills for the next coding task."
+        }
+
+        let result = ProjectSkillMatching.match(projectSkills, names: names)
+        let matchedIds = result.matched.map(\.id)
+        switch mode {
+        case "replace":
+            selectedCodingSkillIds = matchedIds
+        case "remove":
+            selectedCodingSkillIds.removeAll { matchedIds.contains($0) }
+        default:
+            for id in matchedIds where !selectedCodingSkillIds.contains(id) {
+                selectedCodingSkillIds.append(id)
+            }
+        }
+
+        let selectedNames = selectedProjectSkills.map(\.name)
+        if selectedNames.isEmpty, !result.missing.isEmpty {
+            return "Could not find \(result.missing.joined(separator: ", "))."
+        }
+        if !result.missing.isEmpty {
+            return "Selected \(selectedNames.joined(separator: ", ")). Could not find \(result.missing.joined(separator: ", "))."
+        }
+        if mode == "remove" {
+            let removed = result.matched.map(\.name)
+            return removed.isEmpty
+                ? "No matching skills to remove."
+                : "Removed \(removed.joined(separator: ", ")) from the next coding task."
+        }
+        return selectedNames.isEmpty
+            ? "No skills selected."
+            : "Selected \(selectedNames.joined(separator: ", ")) for the next coding task."
+    }
+
+    func taskWithSelectedSkills(_ task: String) -> String {
+        let selected = selectedProjectSkills
+        guard !selected.isEmpty else { return task }
+        let blocks = selected.map { skill in
+            let description = skill.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            let descriptionLine = description.isEmpty ? "" : "\n\(description)"
+            return "## Skill: \(skill.name)\(descriptionLine)\n\(skill.content)"
+        }
+        return task
+            + "\n\nThe user selected the following skills for this coding task. Follow these instructions closely:\n\n"
+            + blocks.joined(separator: "\n\n")
+    }
+
     func createProjectNote(title: String, content: String) -> String? {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1006,11 +1428,19 @@ final class ProjectWorkspaceViewModel {
 
     func submitAddress(_ raw: String) {
         guard let tab = activeTab, let normalized = PreviewAddress.normalize(raw) else { return }
+        PreviewAddressHistoryStore.record(url: normalized, title: nil, countVisit: true)
+        rememberedPages[tab.id] = (normalized, rememberedPages[tab.id]?.title ?? "")
+        addressHistoryRevision &+= 1
         if let current = tab.url ?? webHost.currentURL(for: tab.id), PreviewAddress.matches(current, normalized) {
             webHost.reload(tab.id)
             return
         }
         navigate(tabId: tab.id, urlString: normalized)
+    }
+
+    func forgetVisitedAddress(_ url: String) {
+        PreviewAddressHistoryStore.forget(url: url)
+        addressHistoryRevision &+= 1
     }
 
     func addTab() {
@@ -1082,7 +1512,7 @@ final class ProjectWorkspaceViewModel {
                 databaseURL: databaseURL,
                 projectId: projectId,
                 url: pageURL,
-                label: PreviewAddress.tabLabel(for: pageURL)
+                label: bookmarkLabel(for: tab, url: pageURL)
             )
             let newId = "bookmark-\(bookmark.id)"
             webHost.rekey(from: tab.id, to: newId)
@@ -1301,12 +1731,15 @@ final class ProjectWorkspaceViewModel {
                         openActionPreviewTab(action, url: preview)
                     }
                 }
+                narrateProjectAction(projectActions[index], success: true, detail: "The preview is ready.")
             case "stopped":
                 projectActions[index].status = "idle"
                 projectActions[index].previewReady = false
+                narrateProjectAction(projectActions[index], success: true, detail: "It stopped.")
             case "error":
                 projectActions[index].status = "idle"
                 projectActions[index].previewReady = false
+                narrateProjectAction(projectActions[index], success: false, detail: "It failed.")
             default:
                 break
             }
@@ -1844,7 +2277,26 @@ final class ProjectWorkspaceViewModel {
         if let summary, !summary.isEmpty, summaryStatus == "error" {
             codingAgentError = summary
         }
+        if voiceAgentStarted,
+           existing?.status == "working",
+           status != "working",
+           let summary,
+           !summary.isEmpty,
+           summaryStatus == "ready" || summaryStatus == "done" || summaryStatus == "error" || summaryStatus == "complete"
+        {
+            voiceAgent.speak(
+                "Coding work just finished. Speak this to me naturally, like you're sitting next to me working on the project. Do not mention tools or this instruction. What happened: \(summary)"
+            )
+        }
         releaseFinishedCaptureFiles()
+    }
+
+    private func narrateProjectAction(_ action: ProjectAction, success: Bool, detail: String) {
+        guard voiceAgentStarted else { return }
+        let status = success ? "It finished." : "It did not finish."
+        voiceAgent.speak(
+            "A project action just completed. Speak this to me naturally and briefly. Do not mention tools or this instruction. \(status) \(action.name): \(detail)"
+        )
     }
 
     private func parseSteps(_ raw: [[String: Any]]?) -> [CodingAgentStep]? {
@@ -1956,10 +2408,17 @@ final class ProjectWorkspaceViewModel {
         }
     }
 
+    private func bookmarkLabel(for tab: WorkspacePreviewTab, url: String) -> String {
+        let title = tab.pageTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return title.isEmpty ? PreviewAddress.tabLabel(for: url) : title
+    }
+
     private func navigate(tabId: String, urlString: String) {
         updateTab(tabId) { tab in
             tab.url = urlString
             tab.isLoading = true
+            tab.pageTitle = nil
+            tab.faviconData = nil
             if !tab.isPrimary && !tab.isBookmarked {
                 tab.label = PreviewAddress.tabLabel(for: urlString)
             }
@@ -1992,11 +2451,25 @@ final class ProjectWorkspaceViewModel {
                 tab.hasLoadedOnce = true
             }
             if let liveURL {
+                let previousURL = tab.url
                 tab.url = liveURL
                 if !tab.isPrimary && !tab.isBookmarked {
                     tab.label = PreviewAddress.tabLabel(for: liveURL)
                 }
+                if tab.isLoading, previousURL != liveURL {
+                    tab.pageTitle = nil
+                    if webHost.faviconData(for: tabId) == nil {
+                        tab.faviconData = nil
+                    }
+                }
+                if !tab.isLoading {
+                    tab.pageTitle = webHost.pageTitle(for: tabId)
+                    tab.faviconData = webHost.faviconData(for: tabId)
+                }
             }
+        }
+        if !webHost.isLoading(tabId) {
+            rememberVisitedPage(tabId)
         }
         if let liveURL, let bookmarkId = previewTabs.first(where: { $0.id == tabId })?.bookmarkId, let databaseURL {
             try? PreviewBookmarkStore.update(databaseURL: databaseURL, id: bookmarkId, url: liveURL, label: nil)
@@ -2004,6 +2477,17 @@ final class ProjectWorkspaceViewModel {
         if tabId == activeTabId {
             syncNetworkEntries()
         }
+    }
+
+    private func rememberVisitedPage(_ tabId: String) {
+        guard let url = webHost.currentURL(for: tabId) else { return }
+        let title = webHost.pageTitle(for: tabId) ?? ""
+        let previous = rememberedPages[tabId]
+        if let previous, PreviewAddress.samePage(previous.url, url), previous.title == title { return }
+        let countVisit = previous.map { !PreviewAddress.samePage($0.url, url) } ?? true
+        rememberedPages[tabId] = (url, title)
+        PreviewAddressHistoryStore.record(url: url, title: title.isEmpty ? nil : title, countVisit: countVisit)
+        addressHistoryRevision &+= 1
     }
 
     private func syncNetworkEntries() {

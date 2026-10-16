@@ -8,6 +8,9 @@ struct WorkspaceCodingChatBar: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
+            WorkspaceAgentOrb(viewModel: viewModel)
+                .frame(width: 28, height: 28)
+
             HStack(spacing: 8) {
                 if !viewModel.agentContextItems.isEmpty {
                     HStack(spacing: 6) {
@@ -26,6 +29,9 @@ struct WorkspaceCodingChatBar: View {
                 }
 
                 TextField("Send a coding task anytime...", text: $draft, axis: .vertical)
+                    .onChange(of: draft) { _, value in
+                        viewModel.codingChatDraft = value
+                    }
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .foregroundStyle(Color.white.opacity(0.92))
@@ -120,6 +126,7 @@ struct WorkspaceCodingChatBar: View {
         let task = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else { return }
         draft = ""
+        viewModel.codingChatDraft = ""
         Task {
             _ = await viewModel.sendCodingPrompt(task)
         }
@@ -136,8 +143,6 @@ struct WorkspaceCodingAgentPanel: View {
     @State private var panelSize = CGSize(width: 320, height: 280)
     @State private var isDragging = false
     @State private var didPlace = false
-    @State private var isLastCommandOpen = false
-    @State private var isSkillsOpen = false
     @FocusState private var isPanelFocused: Bool
 
     private var panelWidth: CGFloat {
@@ -220,10 +225,10 @@ struct WorkspaceCodingAgentPanel: View {
                 origin = clamped(origin)
             }
         }
-        .sheet(isPresented: $isSkillsOpen) {
-            CodingSkillsSheet()
-        }
-        .sheet(isPresented: $isLastCommandOpen) {
+        .sheet(isPresented: Binding(
+            get: { viewModel.isLastCommandOpen },
+            set: { viewModel.isLastCommandOpen = $0 }
+        )) {
             if let run = selectedRun {
                 CodingLastCommandSheet(
                     task: displayTask(run.lastCommand ?? run.task),
@@ -234,7 +239,7 @@ struct WorkspaceCodingAgentPanel: View {
                     onResend: { task in
                         Task {
                             let sent = await viewModel.sendCodingPrompt(task)
-                            if sent { isLastCommandOpen = false }
+                            if sent { viewModel.isLastCommandOpen = false }
                         }
                     },
                     onSaveNote: { title, content in
@@ -318,7 +323,7 @@ struct WorkspaceCodingAgentPanel: View {
                     foreground: Color(red: 221 / 255, green: 214 / 255, blue: 254 / 255),
                     background: Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255).opacity(0.18)
                 ) {
-                    isLastCommandOpen = true
+                    viewModel.isLastCommandOpen = true
                 }
             }
             ribbonButton(
@@ -545,8 +550,8 @@ struct WorkspaceCodingAgentPanel: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.72))
                 Spacer()
-                if !viewModel.agentContextItems.isEmpty {
-                    Text("\(viewModel.agentContextItems.count)")
+                if queuedCount > 0 {
+                    Text("\(queuedCount)")
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(Color(red: 167 / 255, green: 243 / 255, blue: 208 / 255))
                         .padding(.horizontal, 4)
@@ -569,8 +574,14 @@ struct WorkspaceCodingAgentPanel: View {
                         viewModel.addAgentContextText(pasted)
                     }
                 }
-                queueButton("Skills", systemImage: "sparkles", isActive: isSkillsOpen) {
-                    isSkillsOpen = true
+                queueButton(
+                    "Skills",
+                    systemImage: "sparkles",
+                    isActive: !viewModel.selectedProjectSkills.isEmpty,
+                    badge: viewModel.selectedProjectSkills.count
+                ) {
+                    viewModel.isSkillsOpen = true
+                    viewModel.reloadProjectSkills()
                 }
             }
 
@@ -592,12 +603,50 @@ struct WorkspaceCodingAgentPanel: View {
                 }
             }
 
-            if viewModel.agentContextItems.isEmpty {
-                Text("Preview captures, files, and notes attach on the next coding task. Click the panel, then Ctrl+V to paste text.")
+            if !viewModel.selectedProjectSkills.isEmpty {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 88), spacing: 4, alignment: .leading)],
+                    alignment: .leading,
+                    spacing: 4
+                ) {
+                    ForEach(viewModel.selectedProjectSkills) { skill in
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 8, weight: .semibold))
+                            Text(skill.name)
+                                .font(.system(size: 9, weight: .semibold))
+                                .lineLimit(1)
+                            Button {
+                                viewModel.deselectProjectSkill(skill.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 7, weight: .bold))
+                                    .frame(width: 12, height: 12)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Remove \(skill.name) from next task")
+                        }
+                        .foregroundStyle(Color(red: 221 / 255, green: 214 / 255, blue: 254 / 255))
+                        .padding(.leading, 6)
+                        .padding(.trailing, 3)
+                        .padding(.vertical, 2)
+                        .background(
+                            Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255).opacity(0.16),
+                            in: Capsule()
+                        )
+                        .overlay {
+                            Capsule().strokeBorder(Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.28), lineWidth: 1)
+                        }
+                    }
+                }
+            }
+
+            if viewModel.agentContextItems.isEmpty && viewModel.selectedProjectSkills.isEmpty {
+                Text("Files, notes, and selected skills attach on the next coding task. Click the panel, then Ctrl+V to paste text.")
                     .font(.system(size: 10))
                     .foregroundStyle(Color.white.opacity(0.45))
                     .fixedSize(horizontal: false, vertical: true)
-            } else {
+            } else if !viewModel.agentContextItems.isEmpty {
                 ForEach(viewModel.agentContextItems) { item in
                     HStack(spacing: 6) {
                         if item.kind == "image" {
@@ -719,10 +768,15 @@ struct WorkspaceCodingAgentPanel: View {
         .help(help)
     }
 
+    private var queuedCount: Int {
+        viewModel.agentContextItems.count + viewModel.selectedProjectSkills.count
+    }
+
     private func queueButton(
         _ title: String,
         systemImage: String,
         isActive: Bool = false,
+        badge: Int = 0,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -732,6 +786,14 @@ struct WorkspaceCodingAgentPanel: View {
                 Text(title)
                     .font(.system(size: 10, weight: .semibold))
                     .lineLimit(1)
+                if badge > 0 {
+                    Text("\(badge)")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(Color(red: 237 / 255, green: 233 / 255, blue: 254 / 255))
+                        .padding(.horizontal, 3)
+                        .frame(minWidth: 14, minHeight: 14)
+                        .background(Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.3), in: Capsule())
+                }
             }
             .foregroundStyle(isActive ? Color(red: 237 / 255, green: 233 / 255, blue: 254 / 255) : Color.white.opacity(0.88))
             .frame(maxWidth: .infinity)
@@ -829,30 +891,6 @@ struct WorkspaceCodingAgentPanel: View {
         let display = (cleaned?.isEmpty == false ? cleaned! : "Coding task")
         if display.count <= 22 { return display }
         return String(display.prefix(21)) + "…"
-    }
-}
-
-private struct CodingSkillsSheet: View {
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Image(systemName: "sparkles")
-                Text("Skills")
-                    .font(.system(size: 14, weight: .semibold))
-                Spacer()
-                Button { dismiss() } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.plain)
-            }
-            Text("No skills are saved for this project yet. Skills you select here attach extra instructions to the next coding task.")
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(16)
-        .frame(minWidth: 380, minHeight: 180)
     }
 }
 

@@ -19,6 +19,8 @@ struct AiSettingsRecord: Codable, Equatable {
     var voiceRealtimeProvider: String?
     var developerName: String
     var voiceAgentName: String
+    /// Spoken personality. Empty means the built-in voice-agent prompt.
+    var voiceAgentPersonality: String
     var credentials: [String: [String: String]]
 
     static let empty = AiSettingsRecord(
@@ -26,8 +28,54 @@ struct AiSettingsRecord: Codable, Equatable {
         voiceRealtimeProvider: nil,
         developerName: "",
         voiceAgentName: AiSettingsDefaults.voiceAgentName,
+        voiceAgentPersonality: "",
         credentials: [:]
     )
+
+    enum CodingKeys: String, CodingKey {
+        case voiceProvider
+        case voiceRealtimeProvider
+        case developerName
+        case voiceAgentName
+        case voiceAgentPersonality
+        case credentials
+    }
+
+    init(
+        voiceProvider: String,
+        voiceRealtimeProvider: String?,
+        developerName: String,
+        voiceAgentName: String,
+        voiceAgentPersonality: String = "",
+        credentials: [String: [String: String]]
+    ) {
+        self.voiceProvider = voiceProvider
+        self.voiceRealtimeProvider = voiceRealtimeProvider
+        self.developerName = developerName
+        self.voiceAgentName = voiceAgentName
+        self.voiceAgentPersonality = voiceAgentPersonality
+        self.credentials = credentials
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        voiceProvider = try container.decodeIfPresent(String.self, forKey: .voiceProvider) ?? "openai"
+        voiceRealtimeProvider = try container.decodeIfPresent(String.self, forKey: .voiceRealtimeProvider)
+        developerName = try container.decodeIfPresent(String.self, forKey: .developerName) ?? ""
+        voiceAgentName = try container.decodeIfPresent(String.self, forKey: .voiceAgentName) ?? AiSettingsDefaults.voiceAgentName
+        voiceAgentPersonality = try container.decodeIfPresent(String.self, forKey: .voiceAgentPersonality) ?? ""
+        credentials = try container.decodeIfPresent([String: [String: String]].self, forKey: .credentials) ?? [:]
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(voiceProvider, forKey: .voiceProvider)
+        try container.encodeIfPresent(voiceRealtimeProvider, forKey: .voiceRealtimeProvider)
+        try container.encode(developerName, forKey: .developerName)
+        try container.encode(voiceAgentName, forKey: .voiceAgentName)
+        try container.encode(voiceAgentPersonality, forKey: .voiceAgentPersonality)
+        try container.encode(credentials, forKey: .credentials)
+    }
 }
 
 struct AiSettingsDisplayData: Equatable {

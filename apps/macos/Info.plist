@@ -37,5 +37,7 @@
 	</dict>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Webuildfy uses the microphone so the voice agent can hear you and run project actions.</string>
 </dict>
 </plist>

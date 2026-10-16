@@ -23,6 +23,7 @@ struct ProjectTerminalHost: NSViewRepresentable {
         terminal.terminal.changeHistorySize(5000)
         terminal.processDelegate = context.coordinator
         context.coordinator.terminal = terminal
+        ProjectTerminalBridge.shared.attach(terminal)
         let container = TerminalContainerView(terminal: terminal)
         let launch = launch
         container.onReadyForProcess = { [weak coordinator = context.coordinator] ready in
@@ -45,6 +46,9 @@ struct ProjectTerminalHost: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: TerminalContainerView, coordinator: Coordinator) {
+        if let terminal = coordinator.terminal {
+            ProjectTerminalBridge.shared.detach(terminal)
+        }
         coordinator.ignoreExit = true
         coordinator.terminal = nil
         nsView.terminal.terminate()

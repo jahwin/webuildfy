@@ -40,6 +40,10 @@ struct WorkspaceProjectTerminalModal: View {
             }
         }
         .background(TerminalKeyMonitor(onEscape: onClose))
+        .onAppear(perform: registerTerminalRestart)
+        .onDisappear {
+            ProjectTerminalBridge.shared.restart = nil
+        }
         .task(id: sessionID) {
             await openSession()
         }
@@ -190,6 +194,12 @@ struct WorkspaceProjectTerminalModal: View {
     }
 
     @MainActor
+    private func registerTerminalRestart() {
+        ProjectTerminalBridge.shared.restart = {
+            sessionID = UUID()
+        }
+    }
+
     private func openSession() async {
         let requestedID = sessionID
         let folder = activeFolder

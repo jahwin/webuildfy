@@ -230,6 +230,7 @@ struct ProjectWorkspaceBrowserChrome: View {
     @FocusState private var urlFieldFocused: Bool
     @State private var isURLFocused = false
     @State private var urlDraft = ""
+    @State private var addressHighlightIndex = -1
     @State private var draggingTabId: String?
     @State private var dropHint: WorkspaceTabDropHint?
     @State private var tabFrames: [String: CGRect] = [:]
@@ -385,6 +386,15 @@ struct ProjectWorkspaceBrowserChrome: View {
         NSCursor.arrow.set()
     }
 
+    private var addressSuggestions: [PreviewAddressSuggestion] {
+        _ = viewModel.addressHistoryRevision
+        guard isURLFocused else { return [] }
+        return PreviewAddressSuggestions.make(
+            query: urlDraft,
+            history: PreviewAddressHistoryStore.entries()
+        )
+    }
+
     private var urlField: some View {
         let pageURL = viewModel.activeTab?.url ?? ""
         let secure = PreviewAddress.isSecure(isURLFocused ? urlDraft : pageURL)
@@ -404,7 +414,10 @@ struct ProjectWorkspaceBrowserChrome: View {
                 ProjectWorkspaceViewModel.defaultPreviewURL,
                 text: Binding(
                     get: { isURLFocused ? urlDraft : PreviewAddress.display(pageURL) },
-                    set: { urlDraft = $0 }
+                    set: { next in
+                        urlDraft = next
+                        addressHighlightIndex = next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? -1 : 0
+                    }
                 )
             )
                 .textFieldStyle(.plain)
@@ -414,18 +427,23 @@ struct ProjectWorkspaceBrowserChrome: View {
                 .padding(.trailing, 12)
                 .focused($urlFieldFocused)
                 .onSubmit {
-                    viewModel.submitAddress(urlDraft)
-                    urlFieldFocused = false
+                    let items = addressSuggestions
+                    if items.indices.contains(addressHighlightIndex) {
+                        acceptAddressSuggestion(items[addressHighlightIndex])
+                    } else if PreviewAddress.normalize(urlDraft) != nil {
+                        viewModel.submitAddress(urlDraft)
+                        closeAddressField()
+                    }
                 }
                 .onChange(of: urlFieldFocused) { _, focused in
                     isURLFocused = focused
                     if focused {
                         urlDraft = pageURL
+                        addressHighlightIndex = -1
                     }
                 }
                 .onChange(of: viewModel.activeTabId) { _, _ in
-                    isURLFocused = false
-                    urlFieldFocused = false
+                    closeAddressField()
                 }
         }
         .frame(height: 32)
@@ -435,8 +453,47 @@ struct ProjectWorkspaceBrowserChrome: View {
                 .fill(Color.white.opacity(0.06))
                 .overlay {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                        .strokeBorder(
+                            isURLFocused
+                                ? Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.8)
+                                : Color.white.opacity(0.12),
+                            lineWidth: 1
+                        )
                 }
+        }
+        .background {
+            WorkspaceAddressSuggestionWindow(
+                isActive: isURLFocused,
+                suggestions: addressSuggestions,
+                highlightedIndex: addressHighlightIndex,
+                onHighlight: { addressHighlightIndex = $0 },
+                onSelect: acceptAddressSuggestion,
+                onRemove: { viewModel.forgetVisitedAddress($0.url) },
+                onMove: moveAddressHighlight,
+                onEscape: closeAddressField
+            )
+        }
+    }
+
+    private func acceptAddressSuggestion(_ suggestion: PreviewAddressSuggestion) {
+        urlDraft = suggestion.url
+        viewModel.submitAddress(suggestion.url)
+        closeAddressField()
+    }
+
+    private func closeAddressField() {
+        isURLFocused = false
+        urlFieldFocused = false
+        addressHighlightIndex = -1
+    }
+
+    private func moveAddressHighlight(_ delta: Int) {
+        let count = addressSuggestions.count
+        guard count > 0 else { return }
+        if addressHighlightIndex < 0 {
+            addressHighlightIndex = delta > 0 ? 0 : count - 1
+        } else {
+            addressHighlightIndex = (addressHighlightIndex + delta + count) % count
         }
     }
 
@@ -641,17 +698,31 @@ private struct WorkspaceBrowserTab: View {
 
     private var tabLabel: some View {
         HStack(spacing: 6) {
+            if let image = tabFavicon {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 14, height: 14)
+                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            }
             if tab.isBookmarked {
                 WorkspaceChromeSymbol(systemImage: "star.fill", size: 10)
                     .foregroundStyle(Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255))
             }
-            Text(tab.label)
+            Text(tab.displayLabel)
                 .font(.system(size: 13, weight: tab.isPrimary ? .semibold : .medium))
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
+        .help(tab.displayLabel)
+    }
+
+    private var tabFavicon: NSImage? {
+        guard let data = tab.faviconData, let image = NSImage(data: data) else { return nil }
+        image.isTemplate = false
+        return image
     }
 
     private var fillColor: Color {
@@ -813,6 +884,9 @@ struct ProjectWorkspacePreviewArea: View {
                     previewMaxWidth: previewMaxWidth,
                     webHost: viewModel.webHost
                 )
+                if let computerUse = viewModel.previewComputerUse {
+                    WorkspaceComputerUseOverlay(state: computerUse)
+                }
                 if activeTab?.hasLoadedOnce != true {
                     ProjectWorkspacePreviewFallback(
                         projectName: viewModel.displayProjectName,
@@ -949,8 +1023,6 @@ struct ProjectWorkspaceBottomBar: View {
 
     @State private var deviceMenuOpen = false
     @State private var actionsMenuOpen = false
-    @State private var notesMenuOpen = false
-    @State private var isUserSpeaking = false
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
@@ -960,7 +1032,10 @@ struct ProjectWorkspaceBottomBar: View {
 
                     WorkspaceProjectActionsDropdown(viewModel: viewModel, isOpen: $actionsMenuOpen)
 
-                    WorkspaceProjectNotesDropdown(viewModel: viewModel, isOpen: $notesMenuOpen)
+                    WorkspaceProjectNotesDropdown(viewModel: viewModel, isOpen: Binding(
+                        get: { viewModel.isNotesMenuOpen },
+                        set: { viewModel.isNotesMenuOpen = $0 }
+                    ))
 
                     WorkspaceFooterToolButton(
                         title: "Progress",
@@ -1051,14 +1126,18 @@ struct ProjectWorkspaceBottomBar: View {
         HStack(spacing: 8) {
             if !viewModel.voiceAgentStarted {
                 WorkspaceVoiceCircleButton(systemImage: nil, showsSpark: true) {
-                    viewModel.voiceAgentStarted = true
-                    isUserSpeaking = false
+                    viewModel.startVoiceAgent()
+                }
+                .disabled(viewModel.isVoiceConnecting)
+                .overlay {
+                    if viewModel.isVoiceConnecting {
+                        ProgressView().controlSize(.small)
+                    }
                 }
             } else {
                 voiceCluster
                 WorkspaceVoiceCircleButton(systemImage: "phone.down", showsSpark: false) {
-                    viewModel.voiceAgentStarted = false
-                    isUserSpeaking = false
+                    viewModel.stopVoiceAgent()
                 }
             }
 
@@ -1082,18 +1161,21 @@ struct ProjectWorkspaceBottomBar: View {
 
     private var voiceCluster: some View {
         HStack(spacing: 1.6) {
-            voiceClusterButton(systemImage: viewModel.isMuted ? "mic.slash" : "mic", showsWaves: isUserSpeaking && !viewModel.isMuted) {
+            voiceClusterButton(systemImage: viewModel.isMuted ? "mic.slash" : "mic", showsWaves: !viewModel.isVoiceConnecting && viewModel.isUserSpeaking && !viewModel.isMuted) {
                 viewModel.isMuted.toggle()
+                viewModel.voiceAgent.setMicMuted(viewModel.isMuted)
                 if viewModel.isMuted {
-                    isUserSpeaking = false
+                    viewModel.isUserSpeaking = false
                 }
             }
+            .disabled(viewModel.isVoiceConnecting)
+            .help(viewModel.isMuted ? "Unmute microphone" : "Mute microphone")
 
             Capsule()
                 .fill(Color.white.opacity(0.16))
                 .frame(width: 1, height: 18.4)
 
-            WorkspaceAgentOrb()
+            WorkspaceAgentOrb(viewModel: viewModel)
                 .frame(width: 30.4, height: 30.4)
                 .padding(.horizontal, 2.4)
 
@@ -1103,7 +1185,10 @@ struct ProjectWorkspaceBottomBar: View {
 
             voiceClusterButton(systemImage: viewModel.isAgentMuted ? "speaker.slash" : "speaker.wave.2", showsWaves: false) {
                 viewModel.isAgentMuted.toggle()
+                viewModel.voiceAgent.setAgentMuted(viewModel.isAgentMuted)
+                if viewModel.isAgentMuted { viewModel.updateAgentAudioLevel(0) }
             }
+            .help(viewModel.isAgentMuted ? "Unmute agent" : "Mute agent")
         }
         .padding(.horizontal, 4.8)
         .frame(height: 40)
@@ -1179,80 +1264,5 @@ private struct WorkspaceVoiceCircleButton: View {
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .animation(.easeInOut(duration: 0.18), value: isHovering)
-    }
-}
-
-private struct WorkspaceAgentOrb: View {
-    @State private var spin = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Circle()
-            .fill(
-                RadialGradient(
-                    colors: [
-                        Color(red: 18 / 255, green: 25 / 255, blue: 48 / 255).opacity(0.96),
-                        Color(red: 4 / 255, green: 8 / 255, blue: 18 / 255),
-                    ],
-                    center: UnitPoint(x: 0.5, y: 0.45),
-                    startRadius: 1,
-                    endRadius: 16
-                )
-            )
-            .overlay {
-                Circle()
-                    .strokeBorder(Color(red: 98 / 255, green: 217 / 255, blue: 255 / 255).opacity(0.25), lineWidth: 1)
-            }
-            .overlay {
-                AngularGradient(
-                    colors: [
-                        .clear,
-                        Color(red: 98 / 255, green: 217 / 255, blue: 255 / 255).opacity(0.28),
-                        Color(red: 215 / 255, green: 248 / 255, blue: 255 / 255).opacity(0.52),
-                        .clear,
-                    ],
-                    center: .center
-                )
-                .rotationEffect(.degrees(spin ? 360 : 0))
-                .opacity(0.45)
-                .mask(Circle())
-            }
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.linear(duration: 6).repeatForever(autoreverses: false)) {
-                    spin = true
-                }
-            }
-    }
-}
-
-private struct WorkspaceMicWaves: View {
-    var body: some View {
-        ZStack {
-            ForEach(0..<3, id: \.self) { index in
-                WorkspaceMicWaveRing(delay: Double(index) * 0.48)
-            }
-        }
-        .allowsHitTesting(false)
-    }
-}
-
-private struct WorkspaceMicWaveRing: View {
-    let delay: Double
-    @State private var animate = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Circle()
-            .strokeBorder(Color.white.opacity(animate ? 0 : 0.72), lineWidth: 1.5)
-            .frame(width: 20, height: 20)
-            .shadow(color: Color(red: 191 / 255, green: 219 / 255, blue: 254 / 255).opacity(0.45), radius: 3)
-            .scaleEffect(reduceMotion ? 1.35 : (animate ? 0.28 : 2.05))
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeIn(duration: 1.45).delay(delay).repeatForever(autoreverses: false)) {
-                    animate = true
-                }
-            }
     }
 }

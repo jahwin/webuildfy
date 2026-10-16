@@ -187,10 +187,11 @@ struct SettingsAlertBanner: View {
 
 struct SettingsFieldRow<Content: View>: View {
     let label: String
+    var alignTop = false
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        HStack(alignment: .center, spacing: 32) {
+        HStack(alignment: alignTop ? .top : .center, spacing: 32) {
             Text(label)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Color.white.opacity(0.82))
@@ -230,6 +231,24 @@ struct SettingsStyledTextField: View {
                 .fill(Color(red: 17 / 255, green: 17 / 255, blue: 17 / 255))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.11), lineWidth: 1))
         )
+    }
+}
+
+struct SettingsPersonalityEditor: View {
+    @Binding var text: String
+
+    var body: some View {
+        TextEditor(text: $text)
+            .font(.system(size: 13))
+            .foregroundStyle(Color.white.opacity(0.92))
+            .scrollContentBackground(.hidden)
+            .padding(8)
+            .frame(minHeight: 220, maxHeight: 320)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color(red: 17 / 255, green: 17 / 255, blue: 17 / 255))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.11), lineWidth: 1))
+            )
     }
 }
 

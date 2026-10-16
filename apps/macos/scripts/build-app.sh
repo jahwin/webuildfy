@@ -46,11 +46,6 @@ done
 
 echo "==> Embedded helpers in $SWIFT_BIN"
 
-if [[ "$CONFIG" == "debug" ]]; then
-  echo "Done. Run: $SWIFT_BIN/Webuildfy"
-  exit 0
-fi
-
 APP_NAME="Webuildfy"
 DIST_DIR="$RUST_ROOT/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
@@ -93,6 +88,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Webuildfy uses the microphone so the voice agent can hear you and run project actions.</string>
 </dict>
 </plist>
 PLIST

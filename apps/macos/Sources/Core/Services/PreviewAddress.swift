@@ -92,6 +92,17 @@ enum PreviewAddress {
         url.lowercased().hasPrefix("https://")
     }
 
+    /// A typed address we can open as-is. Bare ports and single words stay suggestions, not a direct open.
+    static func canOfferDirectOpen(_ input: String) -> Bool {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let normalized = normalize(trimmed),
+              let host = URL(string: normalized)?.host?.lowercased()
+        else { return false }
+        if host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" { return true }
+        return host.contains(".")
+    }
+
     private static func defaultProtocol(for input: String) -> String {
         let host = input.split(separator: "/").first.map(String.init)?.split(separator: ":").first.map(String.init) ?? input
         let lowered = host.lowercased()

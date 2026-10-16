@@ -91,7 +91,7 @@ mod tests {
             })
             .expect("schema_meta row");
 
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         let _ = std::fs::remove_file(path);
     }

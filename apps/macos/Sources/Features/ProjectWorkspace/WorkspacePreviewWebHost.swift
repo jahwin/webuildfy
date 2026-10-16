@@ -40,6 +40,11 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     private var entryIdByNavigation: [ObjectIdentifier: String] = [:]
     private var requestedURL: [String: String] = [:]
     private var userReloadTabs: Set<String> = []
+    private var titleObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private var faviconByTab: [String: Data] = [:]
+    private var faviconOrigin: [String: String] = [:]
+    private var faviconByOrigin: [String: Data] = [:]
+    private var faviconTasks: [String: Task<Void, Never>] = [:]
     private(set) var entries: [WorkspaceNetworkEntry] = []
 
     private let maxEntriesPerTab = 300
@@ -74,7 +79,11 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         views[tabId] = webView
-        tabByView[ObjectIdentifier(webView)] = tabId
+        let key = ObjectIdentifier(webView)
+        tabByView[key] = tabId
+        titleObservations[key] = webView.observe(\.title, options: [.new]) { [weak self] webView, _ in
+            self?.publish(webView)
+        }
         return webView
     }
 
@@ -95,6 +104,7 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
             return
         }
         requestedURL[tabId] = target
+        clearFaviconIfOriginChanged(tabId: tabId, urlString: target)
         webView.load(URLRequest(url: url))
     }
 
@@ -137,6 +147,17 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         views[tabId]?.url?.absoluteString
     }
 
+    func pageTitle(for tabId: String) -> String? {
+        guard let title = views[tabId]?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+            return nil
+        }
+        return title
+    }
+
+    func faviconData(for tabId: String) -> Data? {
+        faviconByTab[tabId]
+    }
+
     func beginCrop(
         tabId: String,
         onComplete: @escaping (CGRect, CGSize) -> Void,
@@ -153,6 +174,42 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         cropComplete = nil
         cropCancel = nil
         removeCropOverlays()
+    }
+
+    @MainActor
+    func captureFullPage(tabId: String) async throws -> NSImage {
+        guard let webView = views[tabId] else {
+            throw WorkspacePreviewCaptureError.noPreview
+        }
+        let image: NSImage = try await withCheckedThrowingContinuation { continuation in
+            webView.takeSnapshot(with: nil) { image, error in
+                if let image {
+                    continuation.resume(returning: image)
+                } else {
+                    continuation.resume(throwing: error ?? WorkspacePreviewCaptureError.snapshotFailed)
+                }
+            }
+        }
+        guard image.size.width > 1, image.size.height > 1 else {
+            throw WorkspacePreviewCaptureError.snapshotFailed
+        }
+        return image
+    }
+
+    @MainActor
+    func evaluateJavaScript(tabId: String, source: String) async throws -> Any? {
+        guard let webView = views[tabId] else {
+            throw WorkspacePreviewCaptureError.noPreview
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            webView.evaluateJavaScript(source) { value, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: value)
+                }
+            }
+        }
     }
 
     /// Snapshot only the dragged region of the live web view. SwiftUI panels are not part of this image.
@@ -244,8 +301,13 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         guard let webView = views.removeValue(forKey: tabId) else { return }
         let key = ObjectIdentifier(webView)
         tabByView.removeValue(forKey: key)
+        titleObservations.removeValue(forKey: key)
         userReloadTabs.remove(tabId)
         requestedURL.removeValue(forKey: tabId)
+        faviconTasks[tabId]?.cancel()
+        faviconTasks.removeValue(forKey: tabId)
+        faviconByTab.removeValue(forKey: tabId)
+        faviconOrigin.removeValue(forKey: tabId)
         entries.removeAll { $0.tabId == tabId }
         if cropTabId == tabId {
             let cancel = cropCancel
@@ -263,6 +325,15 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         }
         if let url = requestedURL.removeValue(forKey: oldId) {
             requestedURL[newId] = url
+        }
+        if let task = faviconTasks.removeValue(forKey: oldId) {
+            faviconTasks[newId] = task
+        }
+        if let icon = faviconByTab.removeValue(forKey: oldId) {
+            faviconByTab[newId] = icon
+        }
+        if let origin = faviconOrigin.removeValue(forKey: oldId) {
+            faviconOrigin[newId] = origin
         }
         for index in entries.indices where entries[index].tabId == oldId {
             entries[index].tabId = newId
@@ -341,6 +412,9 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if let tabId = tabByView[ObjectIdentifier(webView)] {
+            clearFaviconIfOriginChanged(tabId: tabId, urlString: requestedURL[tabId] ?? webView.url?.absoluteString ?? "")
+        }
         let began = Date()
         if let navigation {
             let navKey = ObjectIdentifier(navigation)
@@ -493,7 +567,113 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
                 )
             )
         }
+        if error == nil {
+            refreshPageIcon(webView)
+        }
         publish(webView)
+    }
+
+    private func refreshPageIcon(_ webView: WKWebView) {
+        guard let tabId = tabByView[ObjectIdentifier(webView)], let pageURL = webView.url else { return }
+        let script = """
+        (() => {
+          const links = Array.from(document.querySelectorAll("link[href]"));
+          const icon = links.find((node) => String(node.rel || "").toLowerCase().includes("icon"));
+          if (icon && icon.href) return icon.href;
+          try { return new URL("/favicon.ico", location.origin).href; } catch (error) { return ""; }
+        })()
+        """
+        webView.evaluateJavaScript(script) { [weak self] result, _ in
+            let href = (result as? String) ?? ""
+            DispatchQueue.main.async {
+                self?.fetchFavicon(href: href, tabId: tabId, pageURL: pageURL)
+            }
+        }
+    }
+
+    private func fetchFavicon(href: String, tabId: String, pageURL: URL) {
+        guard let origin = originKey(for: pageURL.absoluteString) else { return }
+        if let cached = faviconByOrigin[origin] {
+            faviconByTab[tabId] = cached
+            faviconOrigin[tabId] = origin
+            if let webView = views[tabId] { publish(webView) }
+            return
+        }
+        if href.hasPrefix("data:image"), let data = Self.imageData(fromDataURL: href) {
+            storeFavicon(data, tabId: tabId, origin: origin)
+            return
+        }
+
+        let fallback = pageURL.scheme.flatMap { scheme in
+            var components = URLComponents()
+            components.scheme = scheme
+            components.host = pageURL.host
+            components.port = pageURL.port
+            components.path = "/favicon.ico"
+            return components.url
+        }
+        let primary = URL(string: href)
+        let candidates = [primary, fallback].compactMap { $0 }.reduce(into: [URL]()) { urls, url in
+            if !urls.contains(url) { urls.append(url) }
+        }
+        guard !candidates.isEmpty else { return }
+
+        faviconTasks[tabId]?.cancel()
+        faviconTasks[tabId] = Task { [weak self] in
+            for candidate in candidates {
+                if Task.isCancelled { return }
+                guard let data = await Self.downloadImage(candidate) else { continue }
+                await MainActor.run {
+                    guard let self else { return }
+                    self.storeFavicon(data, tabId: tabId, origin: origin)
+                }
+                return
+            }
+        }
+    }
+
+    private func storeFavicon(_ data: Data, tabId: String, origin: String) {
+        faviconByOrigin[origin] = data
+        faviconByTab[tabId] = data
+        faviconOrigin[tabId] = origin
+        if let webView = views[tabId] { publish(webView) }
+    }
+
+    private func clearFaviconIfOriginChanged(tabId: String, urlString: String) {
+        guard let next = originKey(for: urlString) else { return }
+        if let current = faviconOrigin[tabId], current != next {
+            faviconByTab.removeValue(forKey: tabId)
+            faviconOrigin.removeValue(forKey: tabId)
+        }
+    }
+
+    private func originKey(for urlString: String) -> String? {
+        guard let url = URL(string: urlString), let host = url.host?.lowercased() else { return nil }
+        let scheme = url.scheme?.lowercased() ?? "http"
+        let port = url.port.map { ":\($0)" } ?? ""
+        return "\(scheme)://\(host)\(port)"
+    }
+
+    private static func downloadImage(_ url: URL) async -> Data? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              data.count > 16,
+              data.count < 512_000,
+              NSImage(data: data) != nil
+        else { return nil }
+        return data
+    }
+
+    private static func imageData(fromDataURL href: String) -> Data? {
+        guard let comma = href.firstIndex(of: ",") else { return nil }
+        let payload = String(href[href.index(after: comma)...])
+        guard let data = Data(base64Encoded: payload, options: .ignoreUnknownCharacters),
+              NSImage(data: data) != nil
+        else { return nil }
+        return data
     }
 
     private func pendingDocumentIndex(tabId: String) -> Int? {

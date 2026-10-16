@@ -27,7 +27,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .general:
             "Choose how you and your assistant are identified, and how interface sounds behave."
         case .voice:
-            "Configure the models and credentials used for voice conversations."
+            "Configure the voice model, credentials, and the personality prompt the agent speaks with."
         case .commitMessages:
             "Configure the model used to write commit messages and task summaries."
         case .previewAutomation:
@@ -72,6 +72,7 @@ final class SettingsViewModel {
 
     var developerName = ""
     var voiceAgentName = AiSettingsDefaults.voiceAgentName
+    var voiceAgentPersonality = VoiceAgentPersonality.defaultPrompt(developerName: "")
     var credentials: [String: [String: String]] = [:]
     var backendKeyConfigured = false
 
@@ -102,6 +103,7 @@ final class SettingsViewModel {
             let display = try AiSettingsStore.loadForDisplay(databaseURL: databaseURL)
             developerName = display.settings.developerName
             voiceAgentName = display.settings.voiceAgentName
+            voiceAgentPersonality = Self.displayedPersonality(display.settings)
             credentials = display.settings.credentials
             backendKeyConfigured = display.backendKeyConfigured
             previewDevices = try PreviewDevicesStore.load(databaseURL: databaseURL)
@@ -132,6 +134,19 @@ final class SettingsViewModel {
         bucketValues[field] = value
         credentials[bucket] = bucketValues
         savedMessage = nil
+    }
+
+    func resetVoiceAgentPersonality() {
+        voiceAgentPersonality = VoiceAgentPersonality.defaultPrompt(developerName: developerName)
+        savedMessage = nil
+    }
+
+    private static func displayedPersonality(_ settings: AiSettingsRecord) -> String {
+        let saved = settings.voiceAgentPersonality.trimmingCharacters(in: .whitespacesAndNewlines)
+        if saved.isEmpty {
+            return VoiceAgentPersonality.defaultPrompt(developerName: settings.developerName)
+        }
+        return settings.voiceAgentPersonality
     }
 
     func setVoiceApiMode(_ mode: VoiceApiMode) {
@@ -165,6 +180,7 @@ final class SettingsViewModel {
             voiceRealtimeProvider: nil,
             developerName: developerName,
             voiceAgentName: voiceAgentName,
+            voiceAgentPersonality: voiceAgentPersonality,
             credentials: credentials
         )
 
@@ -172,6 +188,7 @@ final class SettingsViewModel {
             let display = try AiSettingsStore.save(databaseURL: databaseURL, payload: payload)
             developerName = display.settings.developerName
             voiceAgentName = display.settings.voiceAgentName
+            voiceAgentPersonality = Self.displayedPersonality(display.settings)
             credentials = display.settings.credentials
             backendKeyConfigured = display.backendKeyConfigured
             savedMessage = "Settings saved."

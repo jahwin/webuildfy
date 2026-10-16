@@ -19,6 +19,7 @@ enum SQLiteDatabaseBootstrap {
         try applyV4WorkspacesAndSummaries(on: database)
         try exec(DatabaseMigrations.v5PreviewBookmarks, on: database)
         try applyV6ProjectActionFields(on: database)
+        try exec(DatabaseMigrations.v7ProjectSkills, on: database)
     }
 
     private static func applyV6ProjectActionFields(on database: OpaquePointer?) throws {
