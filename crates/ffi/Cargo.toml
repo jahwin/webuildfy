@@ -1,0 +1,11 @@
+[package]
+name = "webuildfy-db-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "C FFI for Webuildfy database bootstrap"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+webuildfy-db = { path = "../db" }

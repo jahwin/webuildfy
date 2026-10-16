@@ -1,0 +1,240 @@
+import SwiftUI
+
+struct ProjectWorkspacePageView: View {
+    @Environment(AppState.self) private var appState
+    let projectId: Int
+
+    @State private var viewModel: ProjectWorkspaceViewModel
+    @State private var previewSize = CGSize(width: 1280, height: 800)
+
+    init(projectId: Int) {
+        self.projectId = projectId
+        _viewModel = State(initialValue: ProjectWorkspaceViewModel(projectId: projectId))
+    }
+
+    var body: some View {
+        Group {
+            if viewModel.isLoading {
+                loadingState
+            } else if viewModel.project == nil {
+                errorState
+            } else {
+                workspaceContent
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(red: 5 / 255, green: 5 / 255, blue: 5 / 255))
+        .extendUnderWindowTitleBar()
+        .task(id: appState.databaseStatus) {
+            await syncDatabaseAndRefresh()
+        }
+    }
+
+    private var workspaceContent: some View {
+        VStack(spacing: 0) {
+            ProjectWorkspaceBrowserChrome(viewModel: viewModel)
+                .zIndex(1)
+
+            ProjectWorkspacePreviewArea(viewModel: viewModel)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: WorkspacePreviewSizeKey.self, value: proxy.size)
+                }
+            }
+            .onPreferenceChange(WorkspacePreviewSizeKey.self) { size in
+                if size.width > 1, size.height > 1 {
+                    previewSize = size
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if viewModel.isFilesOpen, let project = viewModel.project {
+                    WorkspaceFileExplorerPanel(
+                        model: viewModel.fileExplorer,
+                        project: project,
+                        isHiddenForCapture: viewModel.isCaptureMode,
+                        previewSize: previewSize,
+                        onClose: { viewModel.isFilesOpen = false },
+                        onAddContext: { viewModel.addAgentContext($0) }
+                    )
+                }
+            }
+            .overlay {
+                GeometryReader { proxy in
+                    ZStack {
+                        if viewModel.isProgressPanelVisible, !viewModel.isCaptureMode {
+                            WorkspaceCodingAgentPanel(viewModel: viewModel, bounds: proxy.size)
+                        }
+                        if viewModel.isCheckpointReviewOpen {
+                            CodingChangesOverlay(viewModel: viewModel, bounds: proxy.size)
+                        }
+                    }
+                }
+            }
+
+            if viewModel.isCodingChatVisible {
+                WorkspaceCodingChatBar(viewModel: viewModel)
+            }
+
+            ProjectWorkspaceBottomBar(viewModel: viewModel) {
+                endSession()
+            }
+        }
+        .overlay {
+            if viewModel.projectActionLogsActionId != nil {
+                WorkspaceProjectActionLogsModal(viewModel: viewModel)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: viewModel.projectActionLogsActionId)
+        .overlay {
+            if viewModel.isSettingsPresented {
+                WorkspaceSettingsOverlay {
+                    viewModel.isSettingsPresented = false
+                }
+            }
+        }
+        .overlay {
+            if viewModel.isGitOpen, let project = viewModel.project {
+                WorkspaceGitManagementModal(
+                    project: project,
+                    databaseURL: viewModel.workspaceDatabaseURL,
+                    onClose: {
+                        viewModel.isGitOpen = false
+                        Task { await viewModel.refreshGitBadge() }
+                    },
+                    onProjectBadge: { branch, count in
+                        viewModel.applyGitBadge(branch: branch, changeCount: count)
+                    }
+                )
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: viewModel.isGitOpen)
+        .overlay {
+            if viewModel.isTerminalOpen, let project = viewModel.project {
+                WorkspaceProjectTerminalModal(project: project) {
+                    viewModel.isTerminalOpen = false
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: viewModel.isTerminalOpen)
+        .overlay {
+            if viewModel.isNetworkPresented {
+                WorkspaceNetworkModal(
+                    tabId: viewModel.activeTabId,
+                    tabLabel: viewModel.activeTab?.label ?? "Preview tab",
+                    projectName: viewModel.displayProjectName,
+                    entries: viewModel.networkEntries,
+                    onClose: { viewModel.isNetworkPresented = false },
+                    onClear: { viewModel.clearNetworkLog() },
+                    onFetchResponseBody: { requestId in
+                        await viewModel.fetchNetworkResponseBody(requestId)
+                    },
+                    onSendToCodingAgent: { prompt in
+                        await viewModel.sendNetworkRequestToCodingAgent(prompt)
+                    }
+                )
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: viewModel.isNetworkPresented)
+        .overlay {
+            if viewModel.isPlanOpen {
+                WorkspaceProjectPlanOverlay(viewModel: viewModel)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: viewModel.isPlanOpen)
+        .overlay {
+            if viewModel.isFilesOpen, viewModel.fileExplorer.presentsModal {
+                WorkspaceFileExplorerModals(model: viewModel.fileExplorer)
+            }
+        }
+        .overlay {
+            if let captureID = viewModel.captureEditorItemId,
+               viewModel.agentContextItems.contains(where: { $0.id == captureID && $0.kind == "image" }) {
+                WorkspaceCaptureEditor(itemID: captureID, viewModel: viewModel) {
+                    viewModel.captureEditorItemId = nil
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: viewModel.captureEditorItemId)
+    }
+
+    private var loadingState: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+            Text("Loading project...")
+                .font(.system(size: 14))
+                .foregroundStyle(Color.white.opacity(0.72))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var errorState: some View {
+        VStack(spacing: 12) {
+            Text(viewModel.error ?? "Project not found.")
+                .font(.system(size: 14))
+                .foregroundStyle(Color.white.opacity(0.72))
+            Button("Back to projects") {
+                endSession()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(StarterTheme.violet)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @MainActor
+    private func syncDatabaseAndRefresh() async {
+        switch appState.databaseStatus {
+        case .bootstrapping:
+            viewModel.isLoading = true
+        case .failed(let message):
+            viewModel.error = message
+            viewModel.isLoading = false
+            viewModel.setDatabaseURL(nil)
+        case .ready(let path):
+            viewModel.setDatabaseURL(URL(fileURLWithPath: path))
+            await viewModel.refresh()
+            appState.notifyProjectsDidChange()
+        }
+    }
+
+    @MainActor
+    private func endSession() {
+        Task {
+            await viewModel.prepareEndSession()
+            if let spaceId = viewModel.endSessionSpaceId() {
+                appState.navigate(to: .projects(spaceId: spaceId))
+            } else {
+                appState.navigate(to: .starter)
+            }
+        }
+    }
+}
+
+private struct WorkspaceSettingsOverlay: View {
+    let onClose: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.55)
+                .ignoresSafeArea()
+                .onTapGesture(perform: onClose)
+
+            SettingsPageView(showsAppSidebar: false, onClose: onClose)
+                .frame(minWidth: 860, maxWidth: 1080, minHeight: 560, maxHeight: 760)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                }
+        }
+    }
+}
+

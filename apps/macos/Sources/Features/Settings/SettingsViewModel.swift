@@ -1,0 +1,231 @@
+import Foundation
+import Observation
+
+enum SettingsSection: String, CaseIterable, Identifiable {
+    case general
+    case voice
+    case commitMessages
+    case previewAutomation
+    case codingAgent
+    case previewSizes
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .voice: "Voice AI"
+        case .commitMessages: "Commit Messages"
+        case .previewAutomation: "Preview Automation"
+        case .codingAgent: "Coding Agent"
+        case .previewSizes: "Preview Sizes"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .general:
+            "Choose how you and your assistant are identified, and how interface sounds behave."
+        case .voice:
+            "Configure the models and credentials used for voice conversations."
+        case .commitMessages:
+            "Configure the model used to write commit messages and task summaries."
+        case .previewAutomation:
+            "Configure the model that interacts with your live project preview."
+        case .codingAgent:
+            "Connect the coding assistant to Cursor."
+        case .previewSizes:
+            "Manage the device widths available in project previews."
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .general: "person.crop.circle"
+        case .voice: "waveform"
+        case .commitMessages: "text.bubble"
+        case .previewAutomation: "cpu"
+        case .codingAgent: "chevron.left.forwardslash.chevron.right"
+        case .previewSizes: "iphone.and.arrow.forward"
+        }
+    }
+
+    var categoryLabel: String? {
+        switch self {
+        case .general: "Personal"
+        case .voice, .commitMessages, .previewAutomation, .codingAgent: "AI & Models"
+        case .previewSizes: "Workspace"
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class SettingsViewModel {
+    var activeSection: SettingsSection = .general
+    var isLoading = true
+    var isSaving = false
+    var isSavingPreviewDevice = false
+    var error: String?
+    var savedMessage: String?
+    var previewDeviceError: String?
+
+    var developerName = ""
+    var voiceAgentName = AiSettingsDefaults.voiceAgentName
+    var credentials: [String: [String: String]] = [:]
+    var backendKeyConfigured = false
+
+    var previewDevices: [CustomPreviewDevice] = []
+    var newPreviewLabel = ""
+    var newPreviewWidth = "1024"
+
+    var uiSoundsMuted = UiSoundsPreferences.isMuted
+    var uiSoundsVolume = UiSoundsPreferences.volume
+
+    private var databaseURL: URL?
+
+    func setDatabaseURL(_ url: URL?) {
+        databaseURL = url
+    }
+
+    func refresh() async {
+        guard let databaseURL else {
+            isLoading = false
+            error = "Database is not ready."
+            return
+        }
+
+        isLoading = true
+        error = nil
+
+        do {
+            let display = try AiSettingsStore.loadForDisplay(databaseURL: databaseURL)
+            developerName = display.settings.developerName
+            voiceAgentName = display.settings.voiceAgentName
+            credentials = display.settings.credentials
+            backendKeyConfigured = display.backendKeyConfigured
+            previewDevices = try PreviewDevicesStore.load(databaseURL: databaseURL)
+            uiSoundsMuted = UiSoundsPreferences.isMuted
+            uiSoundsVolume = UiSoundsPreferences.volume
+        } catch {
+            self.error = error.localizedDescription
+        }
+
+        isLoading = false
+    }
+
+    var voiceApiMode: VoiceApiMode {
+        let openai = credentials[AiSettingsCredentialKeys.voice] ?? [:]
+        return AiSettingsSchema.normalizeVoiceApiMode(
+            storedValue: openai["openaiVoiceApi"],
+            liveModel: openai["openaiLiveModel"],
+            realtimeModel: openai["openaiRealtimeModel"]
+        )
+    }
+
+    func credentialBucket(_ key: String) -> [String: String] {
+        credentials[key] ?? [:]
+    }
+
+    func updateCredential(bucket: String, field: String, value: String) {
+        var bucketValues = credentials[bucket] ?? [:]
+        bucketValues[field] = value
+        credentials[bucket] = bucketValues
+        savedMessage = nil
+    }
+
+    func setVoiceApiMode(_ mode: VoiceApiMode) {
+        updateCredential(bucket: AiSettingsCredentialKeys.voice, field: "openaiVoiceApi", value: mode.rawValue)
+    }
+
+    func setUiSoundsMuted(_ muted: Bool) {
+        uiSoundsMuted = muted
+        UiSoundsPreferences.isMuted = muted
+        savedMessage = nil
+    }
+
+    func setUiSoundsVolume(_ volume: Double) {
+        uiSoundsVolume = volume
+        UiSoundsPreferences.volume = volume
+        savedMessage = nil
+    }
+
+    func saveAiSettings() async -> Bool {
+        guard let databaseURL else {
+            error = "Database is not ready."
+            return false
+        }
+
+        isSaving = true
+        error = nil
+        savedMessage = nil
+
+        let payload = AiSettingsRecord(
+            voiceProvider: "openai",
+            voiceRealtimeProvider: nil,
+            developerName: developerName,
+            voiceAgentName: voiceAgentName,
+            credentials: credentials
+        )
+
+        do {
+            let display = try AiSettingsStore.save(databaseURL: databaseURL, payload: payload)
+            developerName = display.settings.developerName
+            voiceAgentName = display.settings.voiceAgentName
+            credentials = display.settings.credentials
+            backendKeyConfigured = display.backendKeyConfigured
+            savedMessage = "Settings saved."
+            isSaving = false
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            isSaving = false
+            return false
+        }
+    }
+
+    func addPreviewDevice() async -> Bool {
+        guard let databaseURL else {
+            previewDeviceError = "Database is not ready."
+            return false
+        }
+
+        guard let width = Int(newPreviewWidth.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            previewDeviceError = "Enter a valid width in pixels."
+            return false
+        }
+
+        isSavingPreviewDevice = true
+        previewDeviceError = nil
+
+        do {
+            previewDevices = try PreviewDevicesStore.add(
+                databaseURL: databaseURL,
+                label: newPreviewLabel,
+                width: width
+            )
+            newPreviewLabel = ""
+            newPreviewWidth = "1024"
+            isSavingPreviewDevice = false
+            return true
+        } catch {
+            previewDeviceError = error.localizedDescription
+            isSavingPreviewDevice = false
+            return false
+        }
+    }
+
+    func removePreviewDevice(id: String) async {
+        guard let databaseURL else {
+            previewDeviceError = "Database is not ready."
+            return
+        }
+
+        previewDeviceError = nil
+        do {
+            previewDevices = try PreviewDevicesStore.remove(databaseURL: databaseURL, deviceId: id)
+        } catch {
+            previewDeviceError = error.localizedDescription
+        }
+    }
+}

@@ -1,0 +1,263 @@
+import SwiftUI
+
+struct WorkspaceProjectActionsDropdown: View {
+    @Bindable var viewModel: ProjectWorkspaceViewModel
+    @Binding var isOpen: Bool
+
+    @State private var editingAction: ProjectAction?
+    @State private var showingCreate = false
+    @State private var formName = ""
+    @State private var formCommand = ""
+    @State private var formPreviewURL = ""
+    @State private var formWorkingDirectory = ""
+    @State private var formRunOnStartup = false
+    @State private var formRunOnClose = false
+    @State private var formIsLongRunning = true
+
+    private var runningActionsCount: Int {
+        viewModel.projectActions.filter(\.isRunning).count
+    }
+
+    private let runningBadgeText = Color(red: 134 / 255, green: 239 / 255, blue: 172 / 255)
+    private let runningBadgeBackground = Color(red: 34 / 255, green: 197 / 255, blue: 94 / 255).opacity(0.25)
+
+    var body: some View {
+        WorkspaceFooterToolButton(
+            title: "Actions",
+            systemImage: "terminal",
+            tone: .actions,
+            isActive: isOpen,
+            showsChevron: true,
+            chevronOpen: isOpen,
+            badge: runningActionsCount > 0 ? runningActionsCount : nil,
+            badgeForeground: runningBadgeText,
+            badgeBackground: runningBadgeBackground
+        ) {
+            isOpen.toggle()
+        }
+        .popover(isPresented: $isOpen, arrowEdge: .top) {
+            panel
+                .padding(6)
+                .onAppear {
+                    formWorkingDirectory = viewModel.project?.path ?? ""
+                    Task { await viewModel.reloadProjectActions() }
+                }
+                .onDisappear {
+                    showingCreate = false
+                    editingAction = nil
+                }
+        }
+    }
+
+    private var panel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            if showingCreate || editingAction != nil {
+                formSection
+            } else {
+                actionList
+            }
+        }
+        .padding(14)
+        .frame(width: 360)
+        .background(Color(red: 18 / 255, green: 18 / 255, blue: 20 / 255).opacity(0.98))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            Text("Project actions")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+            Spacer()
+            Button {
+                resetForm()
+                showingCreate = true
+                editingAction = nil
+            } label: {
+                Image(systemName: "plus")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.white.opacity(0.8))
+        }
+    }
+
+    private var actionList: some View {
+        Group {
+            if viewModel.projectActions.isEmpty {
+                Text("Save commands like `pnpm dev` and open the preview when the server is ready.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.white.opacity(0.55))
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(viewModel.projectActions) { action in
+                            actionRow(action)
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+        }
+    }
+
+    private func actionRow(_ action: ProjectAction) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Button {
+                openLogs(action)
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(action.name)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white)
+                        if action.isRunning {
+                            Text("Running")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.2))
+                                .clipShape(Capsule())
+                        }
+                    }
+                    Text(action.command)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                        .lineLimit(2)
+                    HStack(spacing: 4) {
+                        Image(systemName: "scroll")
+                        Text("View logs")
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.42))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("View logs")
+
+            VStack(spacing: 8) {
+                Button {
+                    beginEdit(action)
+                } label: {
+                    Image(systemName: "pencil")
+                }
+                .disabled(action.isRunning)
+                if action.isRunning {
+                    Button {
+                        Task { await viewModel.stopProjectAction(action) }
+                    } label: {
+                        Image(systemName: "stop.fill")
+                    }
+                } else {
+                    Button {
+                        Task { await viewModel.runProjectAction(action) }
+                    } label: {
+                        Image(systemName: "play.fill")
+                    }
+                }
+                if !action.isRunning {
+                    Button(role: .destructive) {
+                        Task { await viewModel.deleteProjectAction(action) }
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.white.opacity(0.75))
+            .font(.system(size: 12))
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.04))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private var formSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Action name", text: $formName)
+            TextField("Command (e.g. pnpm dev)", text: $formCommand)
+            TextField("Preview URL (optional)", text: $formPreviewURL)
+            if viewModel.project?.isWorkspace == true {
+                TextField("Working directory", text: $formWorkingDirectory)
+            }
+            Toggle("Run on project open", isOn: $formRunOnStartup)
+                .toggleStyle(.switch)
+            Toggle("Run on project close", isOn: $formRunOnClose)
+                .toggleStyle(.switch)
+            Toggle("Long-running (dev server)", isOn: $formIsLongRunning)
+                .toggleStyle(.switch)
+            HStack {
+                Button("Cancel") {
+                    showingCreate = false
+                    editingAction = nil
+                }
+                .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button {
+                    Task { await submitForm() }
+                } label: {
+                    if viewModel.isSavingProjectAction {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("Save")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(viewModel.isSavingProjectAction || formName.isEmpty || formCommand.isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .font(.system(size: 12))
+    }
+
+    private func beginEdit(_ action: ProjectAction) {
+        editingAction = action
+        showingCreate = false
+        formName = action.name
+        formCommand = action.command
+        formPreviewURL = action.previewUrl ?? ""
+        formWorkingDirectory = action.workingDirectory ?? viewModel.project?.path ?? ""
+        formRunOnStartup = action.runOnStartup
+        formRunOnClose = action.runOnClose
+        formIsLongRunning = action.isLongRunning
+    }
+
+    private func resetForm() {
+        formName = ""
+        formCommand = ""
+        formPreviewURL = ""
+        formWorkingDirectory = viewModel.project?.path ?? ""
+        formRunOnStartup = false
+        formRunOnClose = false
+        formIsLongRunning = true
+    }
+
+    private func submitForm() async {
+        let saved = await viewModel.saveProjectAction(
+            id: editingAction?.id,
+            name: formName,
+            command: formCommand,
+            previewUrl: formPreviewURL,
+            workingDirectory: formWorkingDirectory,
+            runOnStartup: formRunOnStartup,
+            runOnClose: formRunOnClose,
+            isLongRunning: formIsLongRunning
+        )
+        if saved {
+            showingCreate = false
+            editingAction = nil
+        }
+    }
+
+    private func openLogs(_ action: ProjectAction) {
+        viewModel.projectActionLogsActionId = action.id
+        isOpen = false
+    }
+}

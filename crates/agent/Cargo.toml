@@ -1,0 +1,17 @@
+[package]
+name = "webuildfy-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Coding agent host that drives Cursor's official sdk-bridge"
+
+[[bin]]
+name = "webuildfy-agent"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+hex = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+ureq = { version = "2", features = ["json"] }

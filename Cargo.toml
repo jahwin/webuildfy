@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/db",
+    "crates/ffi",
+    "crates/agent",
+    "crates/actions",
+]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

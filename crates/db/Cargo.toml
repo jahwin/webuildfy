@@ -1,0 +1,15 @@
+[package]
+name = "webuildfy-db"
+version = "0.1.0"
+edition = "2021"
+description = "SQLite storage and migrations for Webuildfy"
+
+[dependencies]
+dirs = "6"
+refinery = { version = "0.8", features = ["rusqlite"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = "2"
+
+[[bin]]
+name = "webuildfy-db"
+path = "src/bin/webuildfy_db.rs"

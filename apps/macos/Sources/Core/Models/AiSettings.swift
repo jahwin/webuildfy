@@ -1,0 +1,218 @@
+import Foundation
+
+enum VoiceApiMode: String, CaseIterable, Identifiable, Hashable {
+    case gptLive = "gpt-live"
+    case realtime = "realtime"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .gptLive: "GPT-Live (gpt-live-1)"
+        case .realtime: "OpenAI Realtime"
+        }
+    }
+}
+
+struct AiSettingsRecord: Codable, Equatable {
+    var voiceProvider: String
+    var voiceRealtimeProvider: String?
+    var developerName: String
+    var voiceAgentName: String
+    var credentials: [String: [String: String]]
+
+    static let empty = AiSettingsRecord(
+        voiceProvider: "openai",
+        voiceRealtimeProvider: nil,
+        developerName: "",
+        voiceAgentName: AiSettingsDefaults.voiceAgentName,
+        credentials: [:]
+    )
+}
+
+struct AiSettingsDisplayData: Equatable {
+    var settings: AiSettingsRecord
+    var backendKeyConfigured: Bool
+}
+
+enum AiSettingsDefaults {
+    static let voiceAgentName = "Ivy"
+    static let liveModel = "gpt-live-1"
+    static let liveBackendModel = "deepseek-chat"
+    static let liveBackendBaseURL = "https://api.deepseek.com"
+    static let realtimeModel = "gpt-realtime"
+    static let realtimeVoice = "marin"
+    static let defaultVoiceApiMode: VoiceApiMode = .realtime
+}
+
+enum AiSettingsCredentialKeys {
+    static let voice = "openai"
+    static let openAiText = "openaiText"
+    static let previewComputerUse = "previewComputerUse"
+    static let coding = "coding"
+    static let backendApiKey = "openaiLiveBackendApiKey"
+}
+
+struct AiCredentialField: Identifiable {
+    let id: String
+    let key: String
+    let label: String
+    let placeholder: String?
+    let isSecure: Bool
+    let help: String?
+}
+
+enum AiSettingsSchema {
+    private static let voiceShared: [AiCredentialField] = [
+        AiCredentialField(id: "openaiApiKey", key: "openaiApiKey", label: "OpenAI API Key", placeholder: nil, isSecure: true, help: nil),
+        AiCredentialField(
+            id: "openaiRealtimeVoice",
+            key: "openaiRealtimeVoice",
+            label: "Voice",
+            placeholder: AiSettingsDefaults.realtimeVoice,
+            isSecure: false,
+            help: "Output voice for GPT-Live and Realtime sessions (e.g. marin, gleam, quartz)."
+        ),
+    ]
+
+    private static let gptLiveFields: [AiCredentialField] = [
+        AiCredentialField(
+            id: "openaiLiveModel",
+            key: "openaiLiveModel",
+            label: "GPT-Live Model",
+            placeholder: AiSettingsDefaults.liveModel,
+            isSecure: false,
+            help: nil
+        ),
+        AiCredentialField(
+            id: "openaiLiveBackendBaseUrl",
+            key: "openaiLiveBackendBaseUrl",
+            label: "Backend Base URL",
+            placeholder: AiSettingsDefaults.liveBackendBaseURL,
+            isSecure: false,
+            help: "OpenAI-compatible backend endpoint. For DeepSeek, use https://api.deepseek.com."
+        ),
+        AiCredentialField(
+            id: "openaiLiveBackendApiKey",
+            key: "openaiLiveBackendApiKey",
+            label: "Backend API Key",
+            placeholder: nil,
+            isSecure: true,
+            help: "Stored locally and never shown again after save. Leave blank to keep the existing key."
+        ),
+        AiCredentialField(
+            id: "openaiLiveBackendModel",
+            key: "openaiLiveBackendModel",
+            label: "Backend Model",
+            placeholder: AiSettingsDefaults.liveBackendModel,
+            isSecure: false,
+            help: "OpenAI-compatible model used for delegated reasoning and coding tools."
+        ),
+    ]
+
+    private static let realtimeOnly: [AiCredentialField] = [
+        AiCredentialField(
+            id: "openaiRealtimeModel",
+            key: "openaiRealtimeModel",
+            label: "Realtime Model",
+            placeholder: AiSettingsDefaults.realtimeModel,
+            isSecure: false,
+            help: nil
+        ),
+    ]
+
+    static let openAiTextFields: [AiCredentialField] = [
+        AiCredentialField(id: "openaiTextBaseUrl", key: "openaiTextBaseUrl", label: "Base URL", placeholder: "https://api.openai.com/v1", isSecure: false, help: nil),
+        AiCredentialField(id: "openaiTextApiKey", key: "openaiTextApiKey", label: "API Key", placeholder: nil, isSecure: true, help: nil),
+        AiCredentialField(
+            id: "openaiTextModel",
+            key: "openaiTextModel",
+            label: "Model",
+            placeholder: "gpt-4.1-mini",
+            isSecure: false,
+            help: "Used for generated commit messages and short task summaries."
+        ),
+    ]
+
+    static let previewComputerUseFields: [AiCredentialField] = [
+        AiCredentialField(
+            id: "previewComputerUseBaseUrl",
+            key: "previewComputerUseBaseUrl",
+            label: "Base URL",
+            placeholder: "https://api.openai.com/v1",
+            isSecure: false,
+            help: "OpenAI-compatible endpoint used only by preview computer use."
+        ),
+        AiCredentialField(id: "previewComputerUseApiKey", key: "previewComputerUseApiKey", label: "API Key", placeholder: nil, isSecure: true, help: nil),
+        AiCredentialField(
+            id: "previewComputerUseModel",
+            key: "previewComputerUseModel",
+            label: "Model",
+            placeholder: "gpt-4.1-mini",
+            isSecure: false,
+            help: "Text model that reads a DOM snapshot and interacts with the live preview."
+        ),
+    ]
+
+    static let codingAgentFields: [AiCredentialField] = [
+        AiCredentialField(id: "cursorApiKey", key: "cursorApiKey", label: "Cursor API Key", placeholder: nil, isSecure: true, help: nil),
+        AiCredentialField(id: "cursorAgentModel", key: "cursorAgentModel", label: "Cursor Agent Model", placeholder: "composer-2.5", isSecure: false, help: nil),
+    ]
+
+    static func voiceCredentialFields(mode: VoiceApiMode) -> [AiCredentialField] {
+        switch mode {
+        case .realtime:
+            return voiceShared + realtimeOnly
+        case .gptLive:
+            return voiceShared + gptLiveFields
+        }
+    }
+
+    static func normalizeVoiceApiMode(
+        storedValue: String?,
+        liveModel: String?,
+        realtimeModel: String?
+    ) -> VoiceApiMode {
+        let mode = (storedValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if mode == VoiceApiMode.realtime.rawValue { return .realtime }
+        if mode == VoiceApiMode.gptLive.rawValue { return .gptLive }
+
+        let live = (liveModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let realtime = (realtimeModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if live.hasPrefix("gpt-live") { return .gptLive }
+        if !realtime.isEmpty, !realtime.hasPrefix("gpt-live") { return .realtime }
+        return AiSettingsDefaults.defaultVoiceApiMode
+    }
+
+    static func migrateCredentials(_ raw: [String: [String: String]]) -> [String: [String: String]] {
+        var openai = raw[AiSettingsCredentialKeys.voice] ?? [:]
+        var openaiText = raw[AiSettingsCredentialKeys.openAiText] ?? [:]
+        let preview = raw[AiSettingsCredentialKeys.previewComputerUse] ?? [:]
+        let coding = raw[AiSettingsCredentialKeys.coding] ?? [:]
+
+        for legacyKey in ["livekit", "full_duplex_live", "sesame"] {
+            let legacy = raw[legacyKey] ?? [:]
+            for (fieldKey, value) in legacy {
+                guard openai[fieldKey]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false else { continue }
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    openai[fieldKey] = trimmed
+                }
+            }
+        }
+
+        if openaiText["openaiTextModel"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+           let legacySmall = openai["openaiSmallModel"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacySmall.isEmpty
+        {
+            openaiText["openaiTextModel"] = legacySmall
+        }
+
+        return [
+            AiSettingsCredentialKeys.voice: openai,
+            AiSettingsCredentialKeys.openAiText: openaiText,
+            AiSettingsCredentialKeys.previewComputerUse: preview,
+            AiSettingsCredentialKeys.coding: coding,
+        ]
+    }
+}

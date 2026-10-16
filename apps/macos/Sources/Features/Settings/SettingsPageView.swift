@@ -1,0 +1,339 @@
+import SwiftUI
+
+struct SettingsPageView: View {
+    @Environment(AppState.self) private var appState
+    var showsAppSidebar = true
+    var onClose: (() -> Void)?
+    @State private var viewModel = SettingsViewModel()
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            if showsAppSidebar {
+                AppSidebarView(activeItem: .settings) { item in
+                    switch item {
+                    case .projects:
+                        appState.navigate(to: .starter)
+                    case .spaces:
+                        appState.navigate(to: .spaces)
+                    case .settings:
+                        break
+                    }
+                } footer: {
+                    Color.clear.frame(height: 1)
+                }
+            }
+
+                HStack(alignment: .top, spacing: 0) {
+                    SettingsCategoriesSidebar(activeSection: Binding(
+                        get: { viewModel.activeSection },
+                        set: { viewModel.activeSection = $0 }
+                    ))
+
+                    VStack(spacing: 0) {
+                        SettingsPageHeader(
+                            section: viewModel.activeSection,
+                            isSaving: viewModel.isSaving,
+                            isSaveDisabled: viewModel.isLoading,
+                            onClose: onClose
+                        ) {
+                            Task { _ = await viewModel.saveAiSettings() }
+                        }
+
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                if let error = viewModel.error {
+                                    SettingsAlertBanner(message: error, isError: true)
+                                }
+                                if let saved = viewModel.savedMessage {
+                                    SettingsAlertBanner(message: saved, isError: false)
+                                }
+
+                                if viewModel.isLoading {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Loading settings...")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(Color.white.opacity(0.55))
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 160)
+                                } else {
+                                    sectionContent
+                                }
+                            }
+                            .padding(.horizontal, 32)
+                            .padding(.top, 28)
+                            .padding(.bottom, 48)
+                            .frame(maxWidth: 896, alignment: .leading)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            ZStack {
+                RadialGradient(
+                    colors: [StarterTheme.violet.opacity(0.055), .clear],
+                    center: UnitPoint(x: 0.72, y: 0),
+                    startRadius: 0,
+                    endRadius: 400
+                )
+                StarterTheme.background
+            }
+        }
+        .task(id: appState.databaseStatus) {
+            await syncDatabaseAndRefresh()
+        }
+    }
+
+    @ViewBuilder
+    private var sectionContent: some View {
+        switch viewModel.activeSection {
+        case .general:
+            generalSection
+        case .voice:
+            voiceSection
+        case .commitMessages:
+            credentialFieldsSection(
+                bucket: AiSettingsCredentialKeys.openAiText,
+                fields: AiSettingsSchema.openAiTextFields
+            )
+        case .previewAutomation:
+            credentialFieldsSection(
+                bucket: AiSettingsCredentialKeys.previewComputerUse,
+                fields: AiSettingsSchema.previewComputerUseFields
+            )
+        case .codingAgent:
+            credentialFieldsSection(
+                bucket: AiSettingsCredentialKeys.coding,
+                fields: AiSettingsSchema.codingAgentFields
+            )
+        case .previewSizes:
+            previewSizesSection
+        }
+    }
+
+    private var generalSection: some View {
+        VStack(spacing: 0) {
+            SettingsFieldRow(label: "Your name") {
+                SettingsStyledTextField(text: Binding(
+                    get: { viewModel.developerName },
+                    set: {
+                        viewModel.developerName = $0
+                        viewModel.savedMessage = nil
+                    }
+                ), placeholder: "Alex")
+            }
+            SettingsFieldRow(label: "Assistant name") {
+                SettingsStyledTextField(text: Binding(
+                    get: { viewModel.voiceAgentName },
+                    set: {
+                        viewModel.voiceAgentName = $0
+                        viewModel.savedMessage = nil
+                    }
+                ), placeholder: AiSettingsDefaults.voiceAgentName)
+            }
+            SettingsFieldRow(label: "Interface sounds") {
+                SettingsSoundToggle(isOn: Binding(
+                    get: { !viewModel.uiSoundsMuted },
+                    set: { viewModel.setUiSoundsMuted(!$0) }
+                ))
+            }
+            SettingsFieldRow(label: "Sound volume") {
+                HStack(spacing: 12) {
+                    Slider(
+                        value: Binding(
+                            get: { viewModel.uiSoundsVolume },
+                            set: { viewModel.setUiSoundsVolume($0) }
+                        ),
+                        in: 0...1
+                    )
+                    .disabled(viewModel.uiSoundsMuted)
+                    Text("\(Int(viewModel.uiSoundsVolume * 100))%")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.white.opacity(0.72))
+                        .frame(width: 44, alignment: .trailing)
+                        .monospacedDigit()
+                }
+            }
+        }
+    }
+
+    private var voiceSection: some View {
+        VStack(spacing: 0) {
+            SettingsFieldRow(label: "Voice API") {
+                Picker("", selection: Binding(
+                    get: { viewModel.voiceApiMode },
+                    set: { viewModel.setVoiceApiMode($0) }
+                )) {
+                    ForEach(VoiceApiMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 320, alignment: .leading)
+            }
+
+            ForEach(AiSettingsSchema.voiceCredentialFields(mode: viewModel.voiceApiMode)) { field in
+                SettingsFieldRow(label: field.label) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        SettingsStyledTextField(
+                            text: credentialBinding(bucket: AiSettingsCredentialKeys.voice, field: field.key),
+                            placeholder: field.placeholder ?? "",
+                            isSecure: field.isSecure
+                        )
+                        if field.key == AiSettingsCredentialKeys.backendApiKey, viewModel.backendKeyConfigured {
+                            Text("A key is configured. Leave blank to keep it.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color(red: 134 / 255, green: 239 / 255, blue: 172 / 255))
+                        } else if let help = field.help {
+                            Text(help)
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.white.opacity(0.42))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func credentialFieldsSection(bucket: String, fields: [AiCredentialField]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(fields) { field in
+                SettingsFieldRow(label: field.label) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        SettingsStyledTextField(
+                            text: credentialBinding(bucket: bucket, field: field.key),
+                            placeholder: field.placeholder ?? "",
+                            isSecure: field.isSecure
+                        )
+                        if let help = field.help {
+                            Text(help)
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.white.opacity(0.42))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var previewSizesSection: some View {
+        VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: 10) {
+                SettingsSubsectionHeader(title: "Built-in sizes")
+                VStack(spacing: 0) {
+                    ForEach(BuiltInPreviewDeviceOption.all) { device in
+                        SettingsListRow(
+                            title: device.label,
+                            meta: device.width.map { "\($0)px" } ?? "Full width"
+                        )
+                    }
+                }
+            }
+
+            if !viewModel.previewDevices.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    SettingsSubsectionHeader(title: "Custom sizes")
+                    VStack(spacing: 0) {
+                        ForEach(viewModel.previewDevices) { device in
+                            SettingsListRow(title: device.label, meta: "\(device.width)px") {
+                                Task { await viewModel.removePreviewDevice(id: device.id) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                SettingsSubsectionHeader(title: "Add a custom size")
+                HStack(alignment: .bottom, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Name")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.5))
+                        SettingsStyledTextField(
+                            text: Binding(
+                                get: { viewModel.newPreviewLabel },
+                                set: { viewModel.newPreviewLabel = $0 }
+                            ),
+                            placeholder: "Large tablet"
+                        )
+                    }
+                    .frame(maxWidth: .infinity)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Width (px)")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.5))
+                        SettingsStyledTextField(
+                            text: Binding(
+                                get: { viewModel.newPreviewWidth },
+                                set: { viewModel.newPreviewWidth = $0 }
+                            ),
+                            placeholder: "1024"
+                        )
+                        .frame(width: 120)
+                    }
+
+                    Button {
+                        Task { _ = await viewModel.addPreviewDevice() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if viewModel.isSavingPreviewDevice {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "plus")
+                            }
+                            Text("Add size")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.white.opacity(0.88))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isSavingPreviewDevice)
+                }
+
+                if let previewDeviceError = viewModel.previewDeviceError {
+                    Text(previewDeviceError)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color(red: 252 / 255, green: 165 / 255, blue: 165 / 255))
+                }
+            }
+        }
+    }
+
+    private func credentialBinding(bucket: String, field: String) -> Binding<String> {
+        Binding(
+            get: { viewModel.credentialBucket(bucket)[field] ?? "" },
+            set: { viewModel.updateCredential(bucket: bucket, field: field, value: $0) }
+        )
+    }
+
+    @MainActor
+    private func syncDatabaseAndRefresh() async {
+        switch appState.databaseStatus {
+        case .bootstrapping:
+            viewModel.isLoading = true
+        case .failed(let message):
+            viewModel.error = message
+            viewModel.isLoading = false
+            viewModel.setDatabaseURL(nil)
+        case .ready(let path):
+            viewModel.setDatabaseURL(URL(fileURLWithPath: path))
+            await viewModel.refresh()
+        }
+    }
+}
+
+#Preview {
+    SettingsPageView()
+        .environment(AppState(databaseStatus: .ready(path: "/tmp/preview.db")))
+}

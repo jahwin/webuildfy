@@ -1,0 +1,777 @@
+import AppKit
+import Foundation
+import Observation
+
+struct WorkspaceFileEntry: Identifiable, Equatable, Sendable {
+    let name: String
+    let path: String
+    let isDirectory: Bool
+
+    var id: String { path }
+}
+
+struct WorkspaceFileTarget: Equatable, Sendable {
+    var path: String
+    var name: String
+}
+
+enum WorkspaceFileNameDialog: Equatable, Identifiable {
+    case rename(WorkspaceFileEntry)
+    case createFile
+    case createFolder
+
+    var id: String {
+        switch self {
+        case .rename(let entry):
+            "rename:\(entry.path)"
+        case .createFile:
+            "create-file"
+        case .createFolder:
+            "create-folder"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .rename: "Rename item"
+        case .createFile: "New file"
+        case .createFolder: "New folder"
+        }
+    }
+
+    var fieldLabel: String {
+        switch self {
+        case .rename: "New name"
+        case .createFile: "File name"
+        case .createFolder: "Folder name"
+        }
+    }
+
+    var confirmLabel: String {
+        switch self {
+        case .rename: "Rename"
+        case .createFile: "Create file"
+        case .createFolder: "Create folder"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .rename: "pencil"
+        case .createFile: "doc.badge.plus"
+        case .createFolder: "folder.badge.plus"
+        }
+    }
+
+    var initialValue: String {
+        switch self {
+        case .rename(let entry): entry.name
+        case .createFile, .createFolder: ""
+        }
+    }
+}
+
+struct ProjectDirectoryListing: Sendable {
+    var path: String
+    var entries: [WorkspaceFileEntry]
+}
+
+struct ProjectFileContents: Sendable {
+    var target: WorkspaceFileTarget
+    var content: String
+}
+
+struct ProjectFileExplorerError: Error, Sendable {
+    var message: String
+}
+
+enum ProjectFileExplorerService {
+    static let maxReadBytes = 2 * 1024 * 1024
+
+    private static let skippedDirectoryNames: Set<String> = [
+        "node_modules",
+        ".git",
+        "dist",
+        "build",
+        ".next",
+        "coverage",
+        ".turbo",
+        "__pycache__",
+        ".cache",
+        "out",
+    ]
+
+    private static let nonTextExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp",
+        "mp4", "mov", "webm", "mp3", "wav", "ogg",
+        "zip", "tar", "gz", "7z", "rar",
+        "pdf", "doc", "docx", "xls", "xlsx",
+        "woff", "woff2", "ttf", "eot",
+        "exe", "dll", "so", "dylib", "bin", "wasm",
+    ]
+
+    static func expandedPath(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        return (trimmed as NSString).expandingTildeInPath
+    }
+
+    /// Collapse `.` / `..` and trim trailing slashes without following symlinks or firmlinks.
+    /// Matches Node `path.resolve` / `path.join`, not `fs.realpath`.
+    static func normalizePath(_ path: String) -> String {
+        let expanded = expandedPath(path)
+        guard !expanded.isEmpty else { return expanded }
+
+        let components = (expanded as NSString).pathComponents
+        var stack: [String] = []
+        for component in components {
+            if component == "." { continue }
+            if component == ".." {
+                if stack.count > 1 { stack.removeLast() }
+                continue
+            }
+            stack.append(component)
+        }
+        if stack.isEmpty { return "/" }
+        return trimTrailingSlash(NSString.path(withComponents: stack))
+    }
+
+    static func canonicalPath(_ path: String) -> String {
+        let normalized = normalizePath(path)
+        guard !normalized.isEmpty else { return normalized }
+        return trimTrailingSlash((normalized as NSString).resolvingSymlinksInPath)
+    }
+
+    static func standardize(_ path: String) -> String {
+        normalizePath(path)
+    }
+
+    static func isPath(_ path: String, within roots: [String]) -> Bool {
+        let pathVariants = containmentVariants(path)
+        return roots.contains { root in
+            containmentVariants(root).contains { base in
+                pathVariants.contains { candidate in
+                    isContained(candidate, in: base)
+                }
+            }
+        }
+    }
+
+    static func join(_ parentDirectory: String, _ name: String) -> String {
+        normalizePath((parentDirectory as NSString).appendingPathComponent(name))
+    }
+
+    private static func trimTrailingSlash(_ path: String) -> String {
+        if path.count > 1, path.hasSuffix("/") {
+            return String(path.dropLast())
+        }
+        return path
+    }
+
+    private static func isContained(_ path: String, in root: String) -> Bool {
+        if root == "/" { return path.hasPrefix("/") }
+        return path == root || path.hasPrefix(root + "/")
+    }
+
+    private static func containmentVariants(_ path: String) -> [String] {
+        var seen = Set<String>()
+        var variants: [String] = []
+
+        func add(_ raw: String) {
+            let value = normalizePath(raw)
+            guard !value.isEmpty, !seen.contains(value) else { return }
+            seen.insert(value)
+            variants.append(value)
+        }
+
+        add(path)
+        add(canonicalPath(path))
+        add((path as NSString).standardizingPath)
+
+        for current in variants {
+            if current.hasPrefix("/private/") {
+                add(String(current.dropFirst("/private".count)))
+            } else if current.hasPrefix("/") {
+                add("/private" + current)
+            }
+
+            let dataPrefix = "/System/Volumes/Data"
+            if current.hasPrefix(dataPrefix) {
+                add(String(current.dropFirst(dataPrefix.count)))
+            } else if current.hasPrefix("/") {
+                add(dataPrefix + current)
+            }
+        }
+
+        return variants
+    }
+
+    static func folders(for project: Project) -> [ProjectWorkspaceMember] {
+        if let members = project.workspace?.projects, !members.isEmpty {
+            return members
+        }
+        guard !project.path.isEmpty else { return [] }
+        return [
+            ProjectWorkspaceMember(
+                id: project.id,
+                name: project.name,
+                path: project.path,
+                createdAt: project.createdAt
+            ),
+        ]
+    }
+
+    static func roots(for project: Project) -> [String] {
+        var paths = [String]()
+        if !project.path.isEmpty {
+            paths.append(project.path)
+        }
+        for member in project.workspace?.projects ?? [] where !member.path.isEmpty {
+            paths.append(member.path)
+        }
+
+        var unique = [String]()
+        for path in paths {
+            let normalized = normalizePath(path)
+            if !normalized.isEmpty, !unique.contains(normalized) {
+                unique.append(normalized)
+            }
+        }
+        return unique
+    }
+
+    static func listDirectory(directoryPath: String, roots: [String], showHidden: Bool) throws -> ProjectDirectoryListing {
+        guard !roots.isEmpty else {
+            throw ProjectFileExplorerError(message: "Project path is not configured.")
+        }
+
+        let targetPath = normalizePath(directoryPath.isEmpty ? roots[0] : directoryPath)
+        guard isPath(targetPath, within: roots) else {
+            throw ProjectFileExplorerError(message: "Path is outside the project workspace.")
+        }
+
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: targetPath, isDirectory: &isDirectory)
+        if !exists {
+            throw ProjectFileExplorerError(message: "Directory not found.")
+        }
+        if !isDirectory.boolValue {
+            throw ProjectFileExplorerError(message: "Path is not a directory.")
+        }
+
+        let names = try FileManager.default.contentsOfDirectory(atPath: targetPath)
+        var entries = [WorkspaceFileEntry]()
+        for name in names {
+            let childPath = join(targetPath, name)
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: childPath, isDirectory: &isDirectory) else {
+                continue
+            }
+            var isLink = false
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: childPath) {
+                isLink = (attrs[.type] as? FileAttributeType) == .typeSymbolicLink
+            }
+            let isDir = isDirectory.boolValue && !isLink
+            if shouldSkip(name: name, isDirectory: isDir, showHidden: showHidden) {
+                continue
+            }
+            entries.append(
+                WorkspaceFileEntry(
+                    name: name,
+                    path: childPath,
+                    isDirectory: isDir
+                )
+            )
+        }
+
+        entries.sort { left, right in
+            if left.isDirectory != right.isDirectory {
+                return left.isDirectory && !right.isDirectory
+            }
+            return left.name.localizedStandardCompare(right.name) == .orderedAscending
+        }
+
+        return ProjectDirectoryListing(path: targetPath, entries: entries)
+    }
+
+    static func readFile(filePath: String, roots: [String]) throws -> ProjectFileContents {
+        let targetPath = try assertEntry(filePath, roots: roots, requireExists: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: targetPath, isDirectory: &isDirectory) else {
+            throw ProjectFileExplorerError(message: "File not found.")
+        }
+        if isDirectory.boolValue {
+            throw ProjectFileExplorerError(message: "Path is not a file.")
+        }
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: targetPath)
+        let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
+        if size > maxReadBytes {
+            throw ProjectFileExplorerError(
+                message: "File is too large to open (\(Int(ceil(Double(size) / 1024))) KB). Max size is \(maxReadBytes / 1024) KB."
+            )
+        }
+
+        let data = try Data(contentsOf: URL(fileURLWithPath: targetPath))
+        let name = URL(fileURLWithPath: targetPath).lastPathComponent
+        if isLikelyBinary(name: name, data: data) {
+            throw ProjectFileExplorerError(message: "This file looks binary and cannot be edited here.")
+        }
+
+        return ProjectFileContents(
+            target: WorkspaceFileTarget(path: targetPath, name: name),
+            content: String(decoding: data, as: UTF8.self)
+        )
+    }
+
+    static func writeFile(filePath: String, roots: [String], content: String) throws -> WorkspaceFileTarget {
+        let targetPath = try assertEntry(filePath, roots: roots, requireExists: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: targetPath, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            throw ProjectFileExplorerError(message: "Path is not a file.")
+        }
+        try content.write(to: URL(fileURLWithPath: targetPath), atomically: true, encoding: .utf8)
+        return WorkspaceFileTarget(path: targetPath, name: URL(fileURLWithPath: targetPath).lastPathComponent)
+    }
+
+    static func rename(entryPath: String, newName: String, roots: [String]) throws -> WorkspaceFileTarget {
+        let name = try sanitize(newName)
+        let targetPath = try assertEntry(entryPath, roots: roots, requireExists: true)
+        if isProjectRoot(targetPath, roots: roots) {
+            throw ProjectFileExplorerError(message: "Cannot rename the project root folder.")
+        }
+
+        let destination = join((targetPath as NSString).deletingLastPathComponent, name)
+
+        if destination == targetPath {
+            return WorkspaceFileTarget(path: targetPath, name: name)
+        }
+        if FileManager.default.fileExists(atPath: destination) {
+            throw ProjectFileExplorerError(message: "An item with that name already exists.")
+        }
+
+        try FileManager.default.moveItem(atPath: targetPath, toPath: destination)
+        return WorkspaceFileTarget(path: destination, name: name)
+    }
+
+    static func delete(entryPath: String, roots: [String]) throws {
+        let targetPath = try assertEntry(entryPath, roots: roots, requireExists: true)
+        if isProjectRoot(targetPath, roots: roots) {
+            throw ProjectFileExplorerError(message: "Cannot delete the project root folder.")
+        }
+        try FileManager.default.removeItem(atPath: targetPath)
+    }
+
+    static func createFile(directoryPath: String, fileName: String, roots: [String]) throws -> WorkspaceFileTarget {
+        let name = try sanitize(fileName)
+        let parent = try assertDirectory(directoryPath, roots: roots)
+        let destination = join(parent, name)
+        if FileManager.default.fileExists(atPath: destination) {
+            throw ProjectFileExplorerError(message: "An item with that name already exists.")
+        }
+        try Data().write(to: URL(fileURLWithPath: destination), options: .atomic)
+        return WorkspaceFileTarget(path: destination, name: name)
+    }
+
+    static func createFolder(directoryPath: String, folderName: String, roots: [String]) throws -> WorkspaceFileTarget {
+        let name = try sanitize(folderName)
+        let parent = try assertDirectory(directoryPath, roots: roots)
+        let destination = join(parent, name)
+        if FileManager.default.fileExists(atPath: destination) {
+            throw ProjectFileExplorerError(message: "An item with that name already exists.")
+        }
+        try FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: false)
+        return WorkspaceFileTarget(path: destination, name: name)
+    }
+
+    static func parentPath(of path: String) -> String? {
+        let normalized = normalizePath(path)
+        guard !normalized.isEmpty, normalized != "/" else { return nil }
+        let parent = normalizePath((normalized as NSString).deletingLastPathComponent)
+        if parent.isEmpty || parent == normalized { return nil }
+        return parent
+    }
+
+    private static func isProjectRoot(_ path: String, roots: [String]) -> Bool {
+        let normalized = normalizePath(path)
+        let canonical = canonicalPath(path)
+        return roots.contains { root in
+            normalized == normalizePath(root) || canonical == canonicalPath(root)
+        }
+    }
+
+    private static func shouldSkip(name: String, isDirectory: Bool, showHidden: Bool) -> Bool {
+        if !showHidden, name.hasPrefix(".") {
+            return true
+        }
+        return isDirectory && skippedDirectoryNames.contains(name)
+    }
+
+    private static func sanitize(_ name: String) throws -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "." || trimmed == ".." {
+            throw ProjectFileExplorerError(message: "Invalid name.")
+        }
+        if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("\0") {
+            throw ProjectFileExplorerError(message: "Name cannot contain path separators.")
+        }
+        return trimmed
+    }
+
+    private static func assertEntry(_ path: String, roots: [String], requireExists: Bool) throws -> String {
+        guard !roots.isEmpty else {
+            throw ProjectFileExplorerError(message: "Project path is not configured.")
+        }
+        let targetPath = normalizePath(path)
+        guard isPath(targetPath, within: roots) else {
+            throw ProjectFileExplorerError(message: "Path is outside the project workspace.")
+        }
+        if requireExists, !FileManager.default.fileExists(atPath: targetPath) {
+            throw ProjectFileExplorerError(message: "Path not found.")
+        }
+        return targetPath
+    }
+
+    private static func assertDirectory(_ path: String, roots: [String]) throws -> String {
+        let targetPath = try assertEntry(path, roots: roots, requireExists: false)
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: targetPath, isDirectory: &isDirectory)
+        if !exists {
+            throw ProjectFileExplorerError(message: "Directory not found.")
+        }
+        if !isDirectory.boolValue {
+            throw ProjectFileExplorerError(message: "Path is not a directory.")
+        }
+        return targetPath
+    }
+
+    private static func isLikelyBinary(name: String, data: Data) -> Bool {
+        let extensionName = fileExtension(name)
+        if !extensionName.isEmpty, nonTextExtensions.contains(extensionName) {
+            return true
+        }
+        return data.prefix(4096).contains(0)
+    }
+
+    private static func fileExtension(_ name: String) -> String {
+        let lastDot = name.lastIndex(of: ".")
+        guard let lastDot, lastDot != name.startIndex, name.index(after: lastDot) != name.endIndex else {
+            return ""
+        }
+        return name[name.index(after: lastDot)...].lowercased()
+    }
+}
+
+@MainActor
+@Observable
+final class WorkspaceFileExplorerModel {
+    var projectDisplayName = "Project"
+    var folders: [ProjectWorkspaceMember] = []
+    var activeFolderId: Int = 0
+    var currentPath = ""
+    var entries: [WorkspaceFileEntry] = []
+    var isLoading = false
+    var error: String?
+    var showHidden = false
+
+    var nameDialog: WorkspaceFileNameDialog?
+    var nameDialogError: String?
+    var isNameSubmitting = false
+
+    var openFile: WorkspaceFileTarget?
+    var editorContent = ""
+    var editorSavedContent = ""
+    var isEditorLoading = false
+    var isEditorSaving = false
+    var editorError: String?
+    var confirmDiscardEdits = false
+
+    var pendingDelete: WorkspaceFileEntry?
+
+    private var roots: [String] = []
+    private var loadToken = 0
+
+    var activeFolder: ProjectWorkspaceMember? {
+        folders.first { $0.id == activeFolderId }
+    }
+
+    var showsFolderSwitcher: Bool {
+        folders.count > 1
+    }
+
+    var canGoUp: Bool {
+        guard let root = activeFolder?.path, !currentPath.isEmpty else { return false }
+        return ProjectFileExplorerService.standardize(currentPath) != ProjectFileExplorerService.standardize(root)
+    }
+
+    var currentFolderLabel: String {
+        guard let folder = activeFolder else { return "" }
+        let current = ProjectFileExplorerService.standardize(currentPath)
+        let root = ProjectFileExplorerService.standardize(folder.path)
+        if current.isEmpty || current == root {
+            return folder.name
+        }
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        guard current.hasPrefix(prefix) else { return folder.name }
+        let relative = String(current.dropFirst(prefix.count))
+        return relative.isEmpty ? folder.name : relative
+    }
+
+    var isEditorDirty: Bool {
+        editorContent != editorSavedContent
+    }
+
+    var presentsModal: Bool {
+        nameDialog != nil || openFile != nil || pendingDelete != nil
+    }
+
+    func activate(_ project: Project) {
+        let nextFolders = ProjectFileExplorerService.folders(for: project)
+        let nextRoots = ProjectFileExplorerService.roots(for: project)
+        let sameWorkspace = folders == nextFolders && roots == nextRoots && !currentPath.isEmpty
+        projectDisplayName = ProjectDisplayLogic.displayName(for: project)
+        folders = nextFolders
+        roots = nextRoots
+
+        guard let folder = folders.first(where: { $0.id == project.id }) ?? folders.first else {
+            error = "Project path is not configured."
+            entries = []
+            currentPath = ""
+            return
+        }
+
+        if sameWorkspace, folders.contains(where: { $0.id == activeFolderId }) {
+            return
+        }
+
+        nameDialog = nil
+        nameDialogError = nil
+        isNameSubmitting = false
+        openFile = nil
+        editorError = nil
+        confirmDiscardEdits = false
+        pendingDelete = nil
+        activeFolderId = folder.id
+        let root = ProjectFileExplorerService.normalizePath(folder.path)
+        currentPath = root
+        Task { await load(root) }
+    }
+
+    func setShowHidden(_ show: Bool) {
+        showHidden = show
+        Task { await load(currentPath) }
+    }
+
+    func selectFolder(_ id: Int) {
+        guard let folder = folders.first(where: { $0.id == id }) else { return }
+        activeFolderId = id
+        Task { await load(ProjectFileExplorerService.normalizePath(folder.path)) }
+    }
+
+    func openDirectory(_ path: String) {
+        Task { await load(path) }
+    }
+
+    func openParentDirectory() {
+        guard canGoUp, let parent = ProjectFileExplorerService.parentPath(of: currentPath) else { return }
+        Task { await load(parent) }
+    }
+
+    func refresh() {
+        Task { await load(currentPath) }
+    }
+
+    func openEditor(for entry: WorkspaceFileEntry) {
+        guard !entry.isDirectory else {
+            openDirectory(entry.path)
+            return
+        }
+        Task { await loadEditor(WorkspaceFileTarget(path: entry.path, name: entry.name)) }
+    }
+
+    func requestCloseEditor() {
+        guard !isEditorSaving else { return }
+        if isEditorDirty {
+            confirmDiscardEdits = true
+            return
+        }
+        openFile = nil
+    }
+
+    func discardEditor() {
+        confirmDiscardEdits = false
+        openFile = nil
+    }
+
+    func saveEditor() async {
+        guard let openFile, !isEditorLoading, !isEditorSaving else { return }
+        isEditorSaving = true
+        editorError = nil
+        let content = editorContent
+        let path = openFile.path
+        let roots = roots
+        let result = await Self.perform {
+            try ProjectFileExplorerService.writeFile(filePath: path, roots: roots, content: content)
+        }
+        isEditorSaving = false
+        switch result {
+        case .success:
+            editorSavedContent = content
+            self.openFile = nil
+        case .failure(let failure):
+            editorError = failure.message
+        }
+    }
+
+    func beginRename(_ entry: WorkspaceFileEntry) {
+        nameDialogError = nil
+        nameDialog = .rename(entry)
+    }
+
+    func beginCreateFile() {
+        nameDialogError = nil
+        nameDialog = .createFile
+    }
+
+    func beginCreateFolder() {
+        nameDialogError = nil
+        nameDialog = .createFolder
+    }
+
+    func cancelNameDialog() {
+        guard !isNameSubmitting else { return }
+        nameDialog = nil
+        nameDialogError = nil
+    }
+
+    func submitName(_ rawName: String) async {
+        guard let dialog = nameDialog, !isNameSubmitting else { return }
+        isNameSubmitting = true
+        nameDialogError = nil
+        let parent = currentPath
+        let roots = roots
+
+        let result: Result<WorkspaceFileTarget, ProjectFileExplorerError>
+        switch dialog {
+        case .rename(let entry):
+            result = await Self.perform {
+                try ProjectFileExplorerService.rename(entryPath: entry.path, newName: rawName, roots: roots)
+            }
+            if case .success(let renamed) = result, openFile?.path == entry.path {
+                openFile = renamed
+            }
+        case .createFile:
+            result = await Self.perform {
+                try ProjectFileExplorerService.createFile(directoryPath: parent, fileName: rawName, roots: roots)
+            }
+        case .createFolder:
+            result = await Self.perform {
+                try ProjectFileExplorerService.createFolder(directoryPath: parent, folderName: rawName, roots: roots)
+            }
+        }
+
+        switch result {
+        case .success(let created):
+            nameDialog = nil
+            nameDialogError = nil
+            isNameSubmitting = false
+            await load(currentPath)
+            if case .createFile = dialog {
+                await loadEditor(created)
+            }
+        case .failure(let failure):
+            nameDialogError = failure.message
+            isNameSubmitting = false
+        }
+    }
+
+    func delete(_ entry: WorkspaceFileEntry) async {
+        let roots = roots
+        let result = await Self.perform {
+            try ProjectFileExplorerService.delete(entryPath: entry.path, roots: roots)
+        }
+        switch result {
+        case .success:
+            if openFile?.path == entry.path {
+                openFile = nil
+            }
+            await load(currentPath)
+        case .failure(let failure):
+            error = failure.message
+        }
+    }
+
+    func reveal(_ entry: WorkspaceFileEntry) {
+        guard ProjectFileExplorerService.isPath(entry.path, within: roots) else {
+            error = "Path is outside the project workspace."
+            return
+        }
+        guard FileManager.default.fileExists(atPath: entry.path) else {
+            error = "Path not found."
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
+    }
+
+    private func load(_ path: String) async {
+        loadToken += 1
+        let token = loadToken
+        isLoading = true
+        error = nil
+        let roots = roots
+        let showHidden = showHidden
+        let result = await Self.perform {
+            try ProjectFileExplorerService.listDirectory(directoryPath: path, roots: roots, showHidden: showHidden)
+        }
+        guard token == loadToken else { return }
+        isLoading = false
+        switch result {
+        case .success(let listing):
+            currentPath = listing.path
+            entries = listing.entries
+            error = nil
+        case .failure(let failure):
+            error = failure.message
+            entries = []
+        }
+    }
+
+    private func loadEditor(_ target: WorkspaceFileTarget) async {
+        openFile = target
+        isEditorLoading = true
+        editorError = nil
+        editorContent = ""
+        editorSavedContent = ""
+        let roots = roots
+        let result = await Self.perform {
+            try ProjectFileExplorerService.readFile(filePath: target.path, roots: roots)
+        }
+        guard openFile?.path == target.path else { return }
+        isEditorLoading = false
+        switch result {
+        case .success(let file):
+            openFile = file.target
+            editorContent = file.content
+            editorSavedContent = file.content
+            editorError = nil
+        case .failure(let failure):
+            editorError = failure.message
+            editorContent = ""
+            editorSavedContent = ""
+        }
+    }
+
+    private static func perform<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async -> Result<T, ProjectFileExplorerError> {
+        await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try work())
+            } catch let error as ProjectFileExplorerError {
+                return .failure(error)
+            } catch {
+                return .failure(ProjectFileExplorerError(message: error.localizedDescription))
+            }
+        }.value
+    }
+}

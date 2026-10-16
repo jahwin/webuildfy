@@ -1,0 +1,457 @@
+import Foundation
+
+struct CodingCheckpointFile: Identifiable, Equatable, Hashable, Sendable {
+    var workTree: String
+    var folderName: String
+    var path: String
+    var oldPath: String?
+    var absolutePath: String
+    var status: String
+
+    var id: String { "\(workTree)::\(path)" }
+}
+
+struct CodingCheckpoint: Identifiable, Equatable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var task: String
+    var createdAt: Double
+    var files: [CodingCheckpointFile]
+}
+
+struct CodingCheckpointDiff: Equatable, Sendable {
+    var path: String
+    var absolutePath: String
+    var folderName: String
+    var status: String
+    var diff: String
+    var isBinary: Bool
+}
+
+struct CodingAgentCommandResult: Sendable {
+    var ok: Bool
+    var error: String?
+    var runId: String?
+    var checkpoints: [CodingCheckpoint] = []
+    var pendingCount: Int = 0
+    var diff: CodingCheckpointDiff?
+}
+
+struct CodingAgentStep: Identifiable, Equatable, Sendable {
+    var id: String
+    var label: String
+    var status: String
+}
+
+struct CodingAgentRunState: Identifiable, Equatable, Sendable {
+    var runId: String
+    var task: String
+    var status: String
+    var startedAt: Double
+    var items: [CodingAgentStep]
+    var lastCommand: String?
+    var summary: String?
+    var summaryStatus: String
+
+    var id: String { runId }
+}
+
+struct CodingAgentContextUsage: Equatable, Sendable {
+    var inputTokens: Int
+    var contextWindow: Int
+    var percent: Int
+    var hasData: Bool
+
+    static let empty = CodingAgentContextUsage(inputTokens: 0, contextWindow: 200_000, percent: 0, hasData: false)
+}
+
+struct CodingBridgeSetupState: Equatable, Sendable {
+    var phase: String
+    var received: Int64
+    var total: Int64?
+    var percent: Int?
+    var version: String
+
+    var label: String {
+        switch phase {
+        case "downloading":
+            if let total, total > 0, let percent {
+                return "Downloading Cursor bridge \(version) · \(percent)%"
+            }
+            if received > 0 {
+                return "Downloading Cursor bridge \(version) · \(formatBytes(received))"
+            }
+            return "Downloading Cursor bridge \(version)…"
+        case "unpacking":
+            return "Installing Cursor bridge \(version)…"
+        default:
+            return "Preparing coding agent…"
+        }
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        let mb = Double(bytes) / 1_048_576
+        if mb >= 1 { return String(format: "%.1f MB", mb) }
+        let kb = Double(bytes) / 1024
+        return String(format: "%.0f KB", kb)
+    }
+}
+
+enum CodingAgentLaunchError: LocalizedError {
+    case agentMissing
+    case timedOut
+    case failed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .agentMissing:
+            "The coding agent is missing from this app. Rebuild with apps/macos/scripts/build-app.sh."
+        case .timedOut:
+            "The coding agent took too long to start."
+        case .failed(let message):
+            message
+        }
+    }
+}
+
+/// Talks to the in-app Rust host, which drives Cursor's official `cursor-sdk-bridge`.
+@MainActor
+final class CodingAgentClient {
+    static let shared = CodingAgentClient()
+
+    var onEvent: ((Int, [String: Any]) -> Void)?
+
+    private var process: Process?
+    private var stdinHandle: FileHandle?
+    private var stdoutBuffer = ""
+    private var pending: [String: CheckedContinuation<CodingAgentCommandResult, Never>] = [:]
+    private var startContinuation: CheckedContinuation<Void, Error>?
+    private var startTask: Task<Void, Error>?
+    private var isReady = false
+    private var timeoutTask: Task<Void, Never>?
+
+    private init() {}
+
+    func configure(project: [String: Any], credentials: [String: String]) async -> CodingAgentCommandResult {
+        await send([
+            "cmd": "configure",
+            "project": project,
+            "credentials": credentials,
+        ])
+    }
+
+    func run(
+        projectId: Int,
+        task: String,
+        contextItems: [[String: String]],
+        previewUrl: String?
+    ) async -> CodingAgentCommandResult {
+        var payload: [String: Any] = [
+            "cmd": "run",
+            "projectId": projectId,
+            "task": task,
+            "contextItems": contextItems,
+        ]
+        if let previewUrl, !previewUrl.isEmpty {
+            payload["previewUrl"] = previewUrl
+        }
+        return await send(payload)
+    }
+
+    func stop(projectId: Int, runId: String?, reason: String) async -> CodingAgentCommandResult {
+        var payload: [String: Any] = [
+            "cmd": "stop",
+            "projectId": projectId,
+            "reason": reason,
+        ]
+        if let runId {
+            payload["runId"] = runId
+        }
+        return await send(payload)
+    }
+
+    func reset(projectId: Int) async -> CodingAgentCommandResult {
+        await send(["cmd": "reset", "projectId": projectId])
+    }
+
+    func info(projectId: Int) async -> CodingAgentCommandResult {
+        await send(["cmd": "info", "projectId": projectId])
+    }
+
+    func checkpoints(project: [String: Any]) async -> CodingAgentCommandResult {
+        var payload: [String: Any] = ["cmd": "checkpoints", "project": project]
+        if let projectId = project["projectId"] as? Int {
+            payload["projectId"] = projectId
+        }
+        return await send(payload)
+    }
+
+    func checkpointDiff(projectId: Int, checkpointId: String, path: String, workTree: String) async -> CodingAgentCommandResult {
+        await send([
+            "cmd": "checkpointDiff",
+            "projectId": projectId,
+            "checkpointId": checkpointId,
+            "path": path,
+            "workTree": workTree,
+        ])
+    }
+
+    func checkpointDecide(
+        projectId: Int,
+        decision: String,
+        checkpointId: String? = nil,
+        path: String? = nil,
+        workTree: String? = nil
+    ) async -> CodingAgentCommandResult {
+        var payload: [String: Any] = [
+            "cmd": "checkpointDecide",
+            "projectId": projectId,
+            "decision": decision,
+        ]
+        if let checkpointId, !checkpointId.isEmpty { payload["checkpointId"] = checkpointId }
+        if let path, !path.isEmpty { payload["path"] = path }
+        if let workTree, !workTree.isEmpty { payload["workTree"] = workTree }
+        return await send(payload)
+    }
+
+    func release(projectId: Int) {
+        Task {
+            _ = await send(["cmd": "release", "projectId": projectId])
+        }
+    }
+
+    private func send(_ payload: [String: Any]) async -> CodingAgentCommandResult {
+        do {
+            try await ensureStarted()
+        } catch {
+            return CodingAgentCommandResult(ok: false, error: error.localizedDescription)
+        }
+
+        let id = UUID().uuidString.lowercased()
+        var message = payload
+        message["id"] = id
+
+        return await withCheckedContinuation { continuation in
+            pending[id] = continuation
+            do {
+                try write(message)
+            } catch {
+                pending.removeValue(forKey: id)
+                continuation.resume(
+                    returning: CodingAgentCommandResult(ok: false, error: error.localizedDescription)
+                )
+            }
+        }
+    }
+
+    private func ensureStarted() async throws {
+        if isReady, process?.isRunning == true {
+            return
+        }
+        if let startTask {
+            try await startTask.value
+            return
+        }
+
+        let task = Task { @MainActor in
+            try await self.launch()
+        }
+        startTask = task
+        do {
+            try await task.value
+        } catch {
+            startTask = nil
+            throw error
+        }
+    }
+
+    private func launch() async throws {
+        guard let agent = Self.agentExecutable() else {
+            throw CodingAgentLaunchError.agentMissing
+        }
+
+        let process = Process()
+        process.executableURL = agent
+        process.currentDirectoryURL = agent.deletingLastPathComponent()
+
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardInput = stdinPipe
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor in
+                self?.consume(text)
+            }
+        }
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            _ = handle.availableData
+        }
+
+        process.terminationHandler = { [weak self] _ in
+            Task { @MainActor in
+                self?.handleTermination()
+            }
+        }
+
+        self.process = process
+        stdinHandle = stdinPipe.fileHandleForWriting
+        isReady = false
+
+        try process.run()
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            if self.isReady {
+                continuation.resume()
+                return
+            }
+            self.startContinuation = continuation
+            self.timeoutTask?.cancel()
+            self.timeoutTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard !Task.isCancelled, let waiting = self.startContinuation else { return }
+                self.startContinuation = nil
+                waiting.resume(throwing: CodingAgentLaunchError.timedOut)
+            }
+        }
+    }
+
+    private func write(_ message: [String: Any]) throws {
+        guard let stdinHandle else {
+            throw CodingAgentLaunchError.failed("Coding agent is not running.")
+        }
+        guard JSONSerialization.isValidJSONObject(message),
+              var data = try? JSONSerialization.data(withJSONObject: message)
+        else {
+            throw CodingAgentLaunchError.failed("Could not encode the coding agent command.")
+        }
+        data.append(0x0A)
+        try stdinHandle.write(contentsOf: data)
+    }
+
+    private func consume(_ text: String) {
+        stdoutBuffer.append(text)
+        while let newline = stdoutBuffer.firstIndex(of: "\n") {
+            let line = String(stdoutBuffer[..<newline]).trimmingCharacters(in: .whitespacesAndNewlines)
+            stdoutBuffer.removeSubrange(...newline)
+            guard !line.isEmpty else { continue }
+            guard let data = line.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let kind = object["kind"] as? String
+            else {
+                continue
+            }
+            handle(kind: kind, object: object)
+        }
+    }
+
+    private func handle(kind: String, object: [String: Any]) {
+        switch kind {
+        case "ready":
+            isReady = true
+            timeoutTask?.cancel()
+            startContinuation?.resume()
+            startContinuation = nil
+        case "fatal":
+            let message = object["error"] as? String ?? "Coding agent failed to start."
+            failStartup(CodingAgentLaunchError.failed(message))
+            failPending(message)
+        case "reply":
+            let id = object["id"] as? String
+            let ok = object["ok"] as? Bool ?? false
+            let error = object["error"] as? String
+            if let id, let continuation = pending.removeValue(forKey: id) {
+                let data = object["data"] as? [String: Any]
+                let listed = Self.parseCheckpointList(data)
+                continuation.resume(
+                    returning: CodingAgentCommandResult(
+                        ok: ok,
+                        error: error,
+                        runId: (data?["runId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                        checkpoints: listed.checkpoints,
+                        pendingCount: listed.pendingCount,
+                        diff: Self.parseCheckpointDiff(data)
+                    )
+                )
+            }
+        case "event":
+            let projectId = object["projectId"] as? Int ?? (object["projectId"] as? NSNumber)?.intValue
+            if let projectId, let payload = object["payload"] as? [String: Any] {
+                onEvent?(projectId, payload)
+            }
+        default:
+            break
+        }
+    }
+
+    private func handleTermination() {
+        isReady = false
+        process = nil
+        stdinHandle = nil
+        startTask = nil
+        failStartup(CodingAgentLaunchError.failed("Coding agent stopped."))
+        failPending("Coding agent stopped.")
+    }
+
+    private func failStartup(_ error: Error) {
+        timeoutTask?.cancel()
+        startContinuation?.resume(throwing: error)
+        startContinuation = nil
+    }
+
+    private func failPending(_ message: String) {
+        let waiting = pending
+        pending.removeAll()
+        for continuation in waiting.values {
+            continuation.resume(returning: CodingAgentCommandResult(ok: false, error: message))
+        }
+    }
+
+    static func parseCheckpointList(_ data: [String: Any]?) -> (checkpoints: [CodingCheckpoint], pendingCount: Int) {
+        let rows = data?["checkpoints"] as? [[String: Any]] ?? []
+        let checkpoints = rows.compactMap { row -> CodingCheckpoint? in
+            guard let id = row["id"] as? String, !id.isEmpty else { return nil }
+            let files = (row["files"] as? [[String: Any]] ?? []).compactMap { file -> CodingCheckpointFile? in
+                guard let path = file["path"] as? String, !path.isEmpty else { return nil }
+                return CodingCheckpointFile(
+                    workTree: file["workTree"] as? String ?? "",
+                    folderName: file["folderName"] as? String ?? "",
+                    path: path,
+                    oldPath: file["oldPath"] as? String,
+                    absolutePath: file["absolutePath"] as? String ?? "",
+                    status: file["status"] as? String ?? "modified"
+                )
+            }
+            return CodingCheckpoint(
+                id: id,
+                title: (row["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Coding task",
+                task: row["task"] as? String ?? "",
+                createdAt: (row["createdAt"] as? NSNumber)?.doubleValue ?? 0,
+                files: files
+            )
+        }
+        let pendingCount = (data?["pendingCount"] as? NSNumber)?.intValue ?? checkpoints.reduce(0) { $0 + $1.files.count }
+        return (checkpoints, pendingCount)
+    }
+
+    private static func parseCheckpointDiff(_ data: [String: Any]?) -> CodingCheckpointDiff? {
+        guard let data, data["diff"] != nil || data["isBinary"] != nil else { return nil }
+        guard data["path"] is String || data["diff"] is String else { return nil }
+        return CodingCheckpointDiff(
+            path: data["path"] as? String ?? "",
+            absolutePath: data["absolutePath"] as? String ?? "",
+            folderName: data["folderName"] as? String ?? "",
+            status: data["status"] as? String ?? "modified",
+            diff: data["diff"] as? String ?? "",
+            isBinary: data["isBinary"] as? Bool ?? false
+        )
+    }
+
+    private static func agentExecutable() -> URL? {
+        WebuildfySidecarLocator.url(for: .agent)
+    }
+}

@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Builds a self-contained Webuildfy.app with webuildfy-agent and webuildfy-actions embedded.
+set -euo pipefail
+
+CONFIG="${1:-release}"
+if [[ "$CONFIG" != "debug" && "$CONFIG" != "release" ]]; then
+  echo "Usage: $0 [debug|release]" >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+RUST_ROOT="$(cd "$MACOS_DIR/../.." && pwd)"
+CARGO_TARGET_DIR="$RUST_ROOT/target"
+
+export PATH="${HOME}/.cargo/bin:${PATH}"
+export CARGO_TARGET_DIR
+
+echo "==> Building Rust sidecars ($CONFIG)…"
+(
+  cd "$RUST_ROOT"
+  if [[ "$CONFIG" == "release" ]]; then
+    cargo build --release -p webuildfy-agent -p webuildfy-actions
+  else
+    cargo build -p webuildfy-agent -p webuildfy-actions
+  fi
+)
+
+echo "==> Building Webuildfy ($CONFIG)…"
+(
+  cd "$MACOS_DIR"
+  swift build -c "$CONFIG"
+)
+
+SWIFT_BIN="$(cd "$MACOS_DIR" && swift build -c "$CONFIG" --show-bin-path)"
+RUST_BIN="$CARGO_TARGET_DIR/$CONFIG"
+
+for helper in webuildfy-agent webuildfy-actions; do
+  if [[ ! -f "$RUST_BIN/$helper" ]]; then
+    echo "Missing $RUST_BIN/$helper" >&2
+    exit 1
+  fi
+  cp "$RUST_BIN/$helper" "$SWIFT_BIN/"
+  chmod +x "$SWIFT_BIN/$helper"
+done
+
+echo "==> Embedded helpers in $SWIFT_BIN"
+
+if [[ "$CONFIG" == "debug" ]]; then
+  echo "Done. Run: $SWIFT_BIN/Webuildfy"
+  exit 0
+fi
+
+APP_NAME="Webuildfy"
+DIST_DIR="$RUST_ROOT/dist"
+APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
+MACOS_EXE="$APP_BUNDLE/Contents/MacOS"
+RES_DIR="$APP_BUNDLE/Contents/Resources"
+
+rm -rf "$APP_BUNDLE"
+mkdir -p "$MACOS_EXE" "$RES_DIR"
+
+cp "$SWIFT_BIN/Webuildfy" "$MACOS_EXE/"
+cp "$SWIFT_BIN/webuildfy-agent" "$MACOS_EXE/"
+cp "$SWIFT_BIN/webuildfy-actions" "$MACOS_EXE/"
+chmod +x "$MACOS_EXE/Webuildfy" "$MACOS_EXE/webuildfy-agent" "$MACOS_EXE/webuildfy-actions"
+
+BUNDLE_ID="com.webuildfy.macos"
+VERSION="0.1.0"
+
+cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>Webuildfy</string>
+  <key>CFBundleIdentifier</key>
+  <string>${BUNDLE_ID}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+
+ICON_SRC="$MACOS_DIR/Sources/Resources/app-icon.png"
+if [[ -f "$ICON_SRC" ]]; then
+  cp "$ICON_SRC" "$RES_DIR/app-icon.png"
+fi
+
+echo "==> Created $APP_BUNDLE"
+echo "    Share this .app — coding agent and project actions are in Contents/MacOS/"
