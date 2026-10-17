@@ -83,6 +83,38 @@ struct ProjectsEmptyStateView: View {
     }
 }
 
+private struct ProjectEmblem: View {
+    let project: Project
+    var size: CGFloat = 46
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                .fill(LinearGradient(colors: [accent.opacity(0.25), accent.opacity(0.06)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .overlay {
+                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                        .strokeBorder(accent.opacity(0.25), lineWidth: 1)
+                }
+            Text(String(ProjectDisplayLogic.displayName(for: project).prefix(1)).uppercased())
+                .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
+                .foregroundStyle(accent)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if project.isWorkspace {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .padding(4)
+                    .background(Circle().fill(StarterTheme.cardBackground))
+                    .offset(x: 4, y: 4)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    private var accent: Color { StarterTheme.purpleSoft }
+}
+
 struct ProjectsPageProjectCard: View {
     let project: Project
     let summary: ProjectSummary?
@@ -94,162 +126,222 @@ struct ProjectsPageProjectCard: View {
     let onTogglePin: () -> Void
     var onDropFolder: ((String) -> Void)?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
     @State private var isDropTarget = false
 
+    private var accent: Color { StarterTheme.purpleSoft }
+    private var displayName: String { ProjectDisplayLogic.displayName(for: project) }
+
     var body: some View {
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    HStack(spacing: 6) {
-                        if project.isPinned {
-                            badge("Pinned", color: StarterTheme.purpleSoft)
-                        }
-                        if project.isWorkspace {
-                            badge("Workspace", color: Color(red: 147 / 255, green: 197 / 255, blue: 253 / 255))
-                        }
-                        if let projectType = project.projectType {
-                            badge(projectType, color: Color(hex: ProjectTypeColors.color(for: projectType)))
-                        }
-                        if !project.pathExists {
-                            badge("Missing", color: Color(red: 252 / 255, green: 165 / 255, blue: 165 / 255))
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    Button(action: onTogglePin) {
-                        Image(systemName: project.isPinned ? "pin.fill" : "pin")
-                            .font(.system(size: 12))
-                            .foregroundStyle(project.isPinned ? StarterTheme.purpleSoft : Color.white.opacity(0.45))
-                    }
-                    .buttonStyle(.plain)
+        ZStack(alignment: .topTrailing) {
+            Button(action: onSelect) {
+                Group {
+                    if viewMode == .grid { gridContent }
+                    else { listContent }
                 }
-                .frame(height: 28)
-                .padding(.bottom, 12)
-
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: "folder")
-                        .font(.system(size: 22))
-                        .foregroundStyle(StarterTheme.purpleSoft)
-                        .frame(width: 40, height: 40)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(StarterTheme.violet.opacity(0.12)))
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(ProjectDisplayLogic.displayName(for: project))
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.92))
-                            .lineLimit(viewMode == .list ? 1 : 2)
-                        Text(metaLine)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.white.opacity(0.48))
-                        if viewMode == .list {
-                            Text(project.path)
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color.white.opacity(0.35))
-                                .lineLimit(1)
-                        }
-
-                        if let summary {
-                            HStack(spacing: 10) {
-                                if let git = summary.git, git.isRepo {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "arrow.triangle.branch")
-                                            .font(.system(size: 10))
-                                        Text(git.branch ?? "detached")
-                                        if git.hasChanges {
-                                            Text("\(git.changeCount)")
-                                                .padding(.horizontal, 5)
-                                                .background(Capsule().fill(Color.orange.opacity(0.25)))
-                                        }
-                                    }
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(Color.white.opacity(0.5))
-                                }
-                                if summary.noteCount > 0 {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "note.text")
-                                        Text("\(summary.noteCount) \(summary.noteCount == 1 ? "note" : "notes")")
-                                    }
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(Color.white.opacity(0.5))
-                                }
-                                if summary.actionCount > 0 {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "bolt.fill")
-                                        Text("\(summary.actionCount)")
-                                    }
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(Color.white.opacity(0.5))
-                                }
-                            }
-                            .padding(.top, 4)
-                        }
-                    }
-                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(RoundedRectangle(cornerRadius: 18))
             }
+            .buttonStyle(.plain)
+            .simultaneousGesture(TapGesture(count: 2).onEnded { onOpen() })
+            .accessibilityLabel("\(displayName), \(project.isWorkspace ? "workspace" : "project")")
+            .accessibilityHint("Show project details")
+
+            Button(action: onTogglePin) {
+                Image(systemName: project.isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(project.isPinned ? accent : Color.white.opacity(isHovering ? 0.75 : 0.35))
+                    .frame(width: 30, height: 30)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(project.isPinned ? 0.08 : 0.03)))
+            }
+            .buttonStyle(.plain)
+            .help(project.isPinned ? "Unpin project" : "Pin project")
+            .accessibilityLabel(project.isPinned ? "Unpin \(displayName)" : "Pin \(displayName)")
             .padding(16)
-            .frame(maxWidth: .infinity, minHeight: viewMode == .list ? 96 : 184, alignment: .topLeading)
-            .background {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                StarterTheme.violet.opacity(isSelected ? 0.18 : 0.08),
-                                Color.white.opacity(0.04),
-                            ],
-                            startPoint: .topTrailing,
-                            endPoint: .bottomLeading
-                        )
-                    )
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: isSelected ? 2 : 1)
-            }
-            .shadow(color: isFocused ? StarterTheme.violet.opacity(0.12) : .clear, radius: 0)
-            .offset(y: isHovering ? -1 : 0)
         }
-        .buttonStyle(.plain)
-        .simultaneousGesture(TapGesture(count: 2).onEnded { onOpen() })
+        .background {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(StarterTheme.cardBackground)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(Color.white.opacity(isHovering ? 0.025 : 0))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(LinearGradient(colors: [accent.opacity(isSelected ? 0.12 : 0.045), .clear], startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(isDropTarget || isSelected ? accent.opacity(0.65) : Color.white.opacity(isHovering ? 0.18 : 0.09), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .overlay {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 18).fill(StarterTheme.cardBackground.opacity(0.96))
+                    .overlay {
+                        Label("Add to workspace", systemImage: "folder.badge.plus")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(accent)
+                    }
+                    .allowsHitTesting(false)
+            }
+        }
+        .shadow(color: .black.opacity(isHovering ? 0.24 : 0), radius: 16, y: 6)
+        .offset(y: isHovering && !reduceMotion ? -2 : 0)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isHovering)
         .onHover { isHovering = $0 }
         .onDrop(of: [.fileURL], isTargeted: $isDropTarget) { providers in
-            guard let onDropFolder else { return false }
-            guard let provider = providers.first else { return false }
+            guard let onDropFolder, let provider = providers.first else { return false }
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                 guard let data = item as? Data,
                       let url = URL(dataRepresentation: data, relativeTo: nil),
-                      url.hasDirectoryPath
-                else { return }
+                      url.hasDirectoryPath else { return }
                 Task { @MainActor in onDropFolder(url.path) }
             }
             return true
         }
     }
 
-    private var metaLine: String {
-        if project.isWorkspace {
-            let count = project.workspace?.projectCount ?? 0
-            return count == 1 ? "1 folder" : "\(count) folders"
+    private var gridContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                ProjectEmblem(project: project)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(project.projectType ?? "Local project")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.70))
+                    Text(project.isWorkspace ? "Workspace · \(project.workspace?.projectCount ?? 0) folders" : "Project")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.white.opacity(0.42))
+                }
+                .lineLimit(1)
+                .padding(.trailing, 26)
+            }
+            .padding(.bottom, 20)
+
+            Text(displayName)
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.94))
+                .lineLimit(1)
+                .help(displayName)
+            Text(project.path)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.40))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.top, 6)
+                .help(project.path)
+
+            projectStats
+                .padding(.top, 18)
+                .padding(.bottom, 16)
+            Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1)
+            HStack(spacing: 8) {
+                Image(systemName: project.pathExists ? "clock" : "exclamationmark.circle")
+                    .font(.system(size: 10))
+                Text(project.pathExists ? activityLabel : "Folder unavailable")
+                    .font(.system(size: 10))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(isHovering ? accent : Color.white.opacity(0.35))
+            }
+            .foregroundStyle(project.pathExists ? Color.white.opacity(0.47) : StarterTheme.errorText)
+            .padding(.top, 13)
         }
+    }
+
+    private var listContent: some View {
+        HStack(spacing: 16) {
+            ProjectEmblem(project: project)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(displayName).font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.white.opacity(0.94))
+                    Text(project.projectType ?? (project.isWorkspace ? "Workspace" : "Project"))
+                        .font(.system(size: 10)).foregroundStyle(accent)
+                }
+                .lineLimit(1)
+                Text(project.path).font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.45)).lineLimit(1).truncationMode(.middle)
+                projectStats
+            }
+            Spacer(minLength: 8)
+            Text(project.pathExists ? activityLabel : "Folder unavailable")
+                .font(.system(size: 11))
+                .foregroundStyle(project.pathExists ? Color.white.opacity(0.45) : StarterTheme.errorText)
+                .lineLimit(1)
+                .frame(maxWidth: 190, alignment: .trailing)
+                .padding(.trailing, 36)
+        }
+    }
+
+    private var projectStats: some View {
+        HStack(spacing: 12) {
+            if let git = summary?.git, git.isRepo {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.branch")
+                    Text(git.branch ?? "detached").lineLimit(1).truncationMode(.middle)
+                    if git.hasChanges {
+                        Text("\(git.changeCount)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(StarterTheme.purpleSoft)
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(Capsule().fill(StarterTheme.violet.opacity(0.18)))
+                    }
+                }
+                .layoutPriority(-1)
+                .help("Branch: \(git.branch ?? "detached") · \(git.changeCount) changes")
+            } else {
+                Label(project.isWorkspace ? "Workspace" : "Local folder", systemImage: "folder")
+                    .lineLimit(1).layoutPriority(-1)
+            }
+            Spacer(minLength: 0)
+            if let summary, summary.noteCount > 0 {
+                Label("\(summary.noteCount)", systemImage: "note.text")
+                    .help("\(summary.noteCount) notes")
+                    .accessibilityLabel("\(summary.noteCount) notes")
+            }
+            if let summary, summary.actionCount > 0 {
+                Label("\(summary.actionCount)", systemImage: "bolt")
+                    .help("\(summary.actionCount) actions")
+                    .accessibilityLabel("\(summary.actionCount) actions")
+            }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(Color.white.opacity(0.60))
+        .frame(height: 20)
+    }
+
+    private var activityLabel: String {
         if let lastOpened = project.lastOpenedAt, !lastOpened.isEmpty {
-            return "Opened \(ProjectDateFormatting.formatOptional(lastOpened))"
+            return "Opened \(ProjectDateFormatting.format(lastOpened))"
         }
         return "Added \(ProjectDateFormatting.format(project.createdAt))"
     }
+}
 
-    private var borderColor: Color {
-        if !project.pathExists { return Color.red.opacity(0.28) }
-        if isSelected { return Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.65) }
-        if isHovering { return Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.4) }
-        return Color.white.opacity(0.08)
-    }
+private struct ProjectDetailButtonStyle: ButtonStyle {
+    var prominent = false
 
-    private func badge(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Capsule().strokeBorder(color.opacity(0.35), lineWidth: 1))
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(prominent ? Color.white : Color.white.opacity(0.8))
+            .padding(.horizontal, 14)
+            .frame(height: prominent ? 44 : 34)
+            .background {
+                RoundedRectangle(cornerRadius: prominent ? 12 : 9, style: .continuous)
+                    .fill(prominent ? StarterTheme.violet : Color.white.opacity(0.055))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: prominent ? 12 : 9, style: .continuous)
+                            .strokeBorder(Color.white.opacity(prominent ? 0.18 : 0.08), lineWidth: 1)
+                    }
+            }
+            .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
 
@@ -449,190 +541,310 @@ struct ProjectDetailPanelView: View {
         ProjectDisplayLogic.primaryProjectId(for: project)
     }
 
+    private var accent: Color { StarterTheme.purpleSoft }
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canSave: Bool {
+        !isUpdating && !isRenamingWorkspace && !trimmedName.isEmpty
+            && trimmedName != ProjectDisplayLogic.displayName(for: project)
+    }
+
     var body: some View {
-        ZStack(alignment: .trailing) {
-            Color.black.opacity(0.6).ignoresSafeArea().onTapGesture(perform: onClose)
+        GeometryReader { geometry in
+            ZStack(alignment: .trailing) {
+                Color.black.opacity(0.38)
+                    .ignoresSafeArea()
+                    .onTapGesture(perform: onClose)
+                    .transition(.opacity)
 
-            VStack(spacing: 0) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(project.isWorkspace ? "Workspace details" : "Project details")
-                            .font(.system(size: 11, weight: .semibold))
-                            .textCase(.uppercase)
-                            .foregroundStyle(Color.white.opacity(0.42))
-                        Text(ProjectDisplayLogic.displayName(for: project))
-                            .font(.system(size: 20, weight: .bold))
+                VStack(spacing: 0) {
+                    panelHeader
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 22) {
+                            identitySection
+                            locationSection
+                            workspaceSection
+                            downloadsSection
+                            HStack(spacing: 16) {
+                                metaItem("Created", ProjectDateFormatting.format(project.createdAt))
+                                metaItem("Last opened", ProjectDateFormatting.formatOptional(project.lastOpenedAt))
+                            }
+                            .padding(.top, 2)
+                        }
+                        .padding(24)
                     }
-                    Spacer()
-                    Button(action: onClose) { Image(systemName: "xmark") }
-                        .buttonStyle(.plain)
+                    panelFooter
                 }
-                .padding(20)
-                .overlay(alignment: .bottom) { Divider().opacity(0.12) }
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(project.isWorkspace ? "WORKSPACE NAME" : "PROJECT NAME")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color.white.opacity(0.42))
-                            HStack {
-                                TextField(project.isWorkspace ? "Name this workspace" : "Name this project", text: $name)
-                                    .textFieldStyle(.plain)
-                                    .padding(10)
-                                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.04)))
-                                Button("Save") {
-                                    Task {
-                                        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        if project.isWorkspace, project.workspaceId != nil {
-                                            await onRenameWorkspace(trimmed)
-                                        } else {
-                                            await onRenameProject(trimmed)
-                                        }
-                                    }
-                                }
-                                .disabled(isUpdating || isRenamingWorkspace || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("FOLDER PATH")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color.white.opacity(0.42))
-                            Text(project.path)
-                                .font(.system(size: 12))
-                                .foregroundStyle(project.pathExists ? Color.white.opacity(0.72) : Color.red.opacity(0.8))
-                            if project.pathExists {
-                                Button(action: onReveal) {
-                                    Label("Show in Finder", systemImage: "arrow.up.forward.square")
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        HStack {
-                            metaItem("Created", ProjectDateFormatting.format(project.createdAt))
-                            metaItem("Last opened", ProjectDateFormatting.formatOptional(project.lastOpenedAt))
-                        }
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("DOWNLOAD FOLDERS")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color.white.opacity(0.42))
-                            if project.downloadFolderPaths.isEmpty {
-                                Text("No folders selected")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color.white.opacity(0.45))
-                            } else {
-                                ForEach(project.downloadFolderPaths, id: \.self) { folderPath in
-                                    HStack {
-                                        Text(URL(fileURLWithPath: folderPath).lastPathComponent)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Button {
-                                            onRemoveDownloadFolder(folderPath)
-                                        } label: {
-                                            Image(systemName: "xmark")
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(isUpdatingDownloadFolder)
-                                    }
-                                    .font(.system(size: 12))
-                                    .padding(10)
-                                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.04)))
-                                }
-                            }
-                            Button(action: onAddDownloadFolder) {
-                                Label("Add folder", systemImage: "folder.badge.plus")
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isUpdatingDownloadFolder)
-                        }
-
-                        if project.isWorkspace, let members = project.workspace?.projects {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("WORKSPACE FOLDERS")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(Color.white.opacity(0.42))
-                                ForEach(members) { member in
-                                    HStack(alignment: .top) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(member.name)
-                                                .font(.system(size: 13, weight: .semibold))
-                                            Text(member.path)
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(Color.white.opacity(0.45))
-                                                .lineLimit(2)
-                                        }
-                                        Spacer()
-                                        if members.count > 1 {
-                                            Button {
-                                                onRemoveWorkspaceMember(member.id)
-                                            } label: {
-                                                Image(systemName: "xmark")
-                                            }
-                                            .buttonStyle(.plain)
-                                            .disabled(isRemovingFromWorkspace)
-                                        }
-                                    }
-                                    .padding(10)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 8)
-                                            .fill(member.id == primaryProjectId ? StarterTheme.violet.opacity(0.12) : Color.white.opacity(0.04))
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    .padding(20)
+                .frame(width: min(460, max(0, geometry.size.width - 32)))
+                .frame(maxHeight: .infinity)
+                .background(StarterTheme.cardBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.11), lineWidth: 1)
+                        .allowsHitTesting(false)
                 }
-
-                VStack(spacing: 10) {
-                    Button(action: onOpen) {
-                        Label(project.isWorkspace ? "Open workspace" : "Open project", systemImage: "folder")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(StarterTheme.violet))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button(action: onAddFolderToWorkspace) {
-                        Label("Add folder to workspace", systemImage: "folder.badge.plus")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.white.opacity(0.12)))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isAddingToWorkspace)
-
-                    Button(action: onDelete) {
-                        Label(project.isWorkspace ? "Remove workspace" : "Remove project", systemImage: "trash")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .foregroundStyle(Color.red.opacity(0.85))
-                            .background(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.red.opacity(0.28)))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(20)
+                .shadow(color: .black.opacity(0.45), radius: 30, x: -8, y: 8)
+                .padding(12)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
-            .frame(width: 384)
-            .background(Color(red: 10 / 255, green: 10 / 255, blue: 10 / 255))
         }
+        .foregroundStyle(Color.white.opacity(0.9))
+        .onExitCommand(perform: onClose)
         .onChange(of: project.id) { _, _ in
             name = ProjectDisplayLogic.displayName(for: project)
         }
     }
 
+    private var panelHeader: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            HStack {
+                Label(project.isWorkspace ? "Workspace overview" : "Project overview", systemImage: "square.grid.2x2")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.55))
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.65))
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(Color.white.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+                .help("Close details (Esc)")
+                .accessibilityLabel("Close project details")
+            }
+            HStack(alignment: .center, spacing: 16) {
+                ProjectEmblem(project: project, size: 58)
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(ProjectDisplayLogic.displayName(for: project))
+                        .font(.system(size: 24, weight: .semibold))
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                    HStack(spacing: 8) {
+                        Text(project.projectType ?? (project.isWorkspace ? "Workspace" : "Local project"))
+                            .foregroundStyle(accent)
+                        if project.isPinned {
+                            Image(systemName: "pin.fill").font(.system(size: 9))
+                            Text("Pinned")
+                        }
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.5))
+                }
+                Spacer(minLength: 0)
+            }
+            if !project.pathExists {
+                Label("This folder could not be found on your Mac.", systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(StarterTheme.errorText)
+            }
+        }
+        .padding(24)
+        .background {
+            LinearGradient(colors: [accent.opacity(0.09), .clear], startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+        .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1) }
+    }
+
+    private var identitySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle(project.isWorkspace ? "Workspace name" : "Project name", icon: "pencil.line")
+            HStack(spacing: 8) {
+                TextField("Name", text: $name)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 12)
+                    .frame(height: 38)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.20)))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.white.opacity(0.09), lineWidth: 1))
+                    .onSubmit { saveName() }
+                    .accessibilityLabel(project.isWorkspace ? "Workspace name" : "Project name")
+                Button(action: saveName) {
+                    if isUpdating || isRenamingWorkspace { ProgressView().controlSize(.small).frame(width: 30) }
+                    else { Text("Save") }
+                }
+                .buttonStyle(ProjectDetailButtonStyle())
+                .disabled(!canSave)
+                .opacity(canSave || isUpdating || isRenamingWorkspace ? 1 : 0.4)
+            }
+        }
+    }
+
+    private var locationSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Location", icon: "folder")
+            VStack(alignment: .leading, spacing: 14) {
+                Text(project.path)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(project.pathExists ? Color.white.opacity(0.65) : StarterTheme.errorText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if project.pathExists {
+                    Button(action: onReveal) {
+                        Label("Show in Finder", systemImage: "arrow.up.right.square")
+                    }
+                    .buttonStyle(ProjectDetailButtonStyle())
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(sectionBackground)
+        }
+    }
+
+    private var workspaceSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                sectionTitle("Workspace folders", icon: "square.stack.3d.up")
+                Spacer()
+                if project.isWorkspace {
+                    Text("\(project.workspace?.projectCount ?? 0)")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Capsule().fill(accent.opacity(0.10)))
+                }
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                if project.isWorkspace, let members = project.workspace?.projects {
+                    ForEach(members) { member in
+                        folderRow(name: member.name, path: member.path, isPrimary: member.id == primaryProjectId,
+                                  canRemove: members.count > 1, isBusy: isRemovingFromWorkspace) {
+                            onRemoveWorkspaceMember(member.id)
+                        }
+                    }
+                } else {
+                    Text("Bring related folders together in one workspace.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.white.opacity(0.48))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button(action: onAddFolderToWorkspace) {
+                    Label(isAddingToWorkspace ? "Adding folder…" : "Add folder to workspace", systemImage: "plus")
+                }
+                .buttonStyle(ProjectDetailButtonStyle())
+                .disabled(isAddingToWorkspace)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(sectionBackground)
+        }
+    }
+
+    private var downloadsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Download folders", icon: "arrow.down.to.line")
+            VStack(alignment: .leading, spacing: 12) {
+                if project.downloadFolderPaths.isEmpty {
+                    Text("No download folders added yet.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.white.opacity(0.48))
+                } else {
+                    ForEach(project.downloadFolderPaths, id: \.self) { path in
+                        folderRow(name: URL(fileURLWithPath: path).lastPathComponent, path: path,
+                                  isPrimary: false, canRemove: true, isBusy: isUpdatingDownloadFolder) {
+                            onRemoveDownloadFolder(path)
+                        }
+                    }
+                }
+                Button(action: onAddDownloadFolder) {
+                    Label(isUpdatingDownloadFolder ? "Updating folders…" : "Add download folder", systemImage: "plus")
+                }
+                .buttonStyle(ProjectDetailButtonStyle())
+                .disabled(isUpdatingDownloadFolder)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(sectionBackground)
+        }
+    }
+
+    private var panelFooter: some View {
+        VStack(spacing: 14) {
+            Button(action: onOpen) {
+                HStack {
+                    Image(systemName: "arrow.up.right.square")
+                    Text(project.isWorkspace ? "Open workspace" : "Open project")
+                    Spacer()
+                    Image(systemName: "arrow.right")
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(ProjectDetailButtonStyle(prominent: true))
+            Button(action: onDelete) {
+                Label(project.isWorkspace ? "Remove workspace" : "Remove project", systemImage: "trash")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(StarterTheme.errorText.opacity(0.8))
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(20)
+        .background(Color.black.opacity(0.12))
+        .overlay(alignment: .top) { Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1) }
+    }
+
+    private var sectionBackground: some View {
+        RoundedRectangle(cornerRadius: 13, style: .continuous)
+            .fill(Color.white.opacity(0.025))
+            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.065), lineWidth: 1))
+    }
+
+    private func sectionTitle(_ title: String, icon: String) -> some View {
+        Label(title, systemImage: icon)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(Color.white.opacity(0.75))
+    }
+
+    private func folderRow(name: String, path: String, isPrimary: Bool, canRemove: Bool, isBusy: Bool, onRemove: @escaping () -> Void) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "folder")
+                .foregroundStyle(accent)
+                .frame(width: 28, height: 32)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    if isPrimary {
+                        Text("Primary").font(.system(size: 9, weight: .medium)).foregroundStyle(accent)
+                    }
+                }
+                Text(path).font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.4)).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
+            if canRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "minus.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.white.opacity(0.4))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusy)
+                .help("Remove \(name)")
+                .accessibilityLabel("Remove folder \(name)")
+            }
+        }
+        .help(path)
+    }
+
     private func metaItem(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title.uppercased())
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.42))
-            Text(value)
-                .font(.system(size: 12))
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.system(size: 10)).foregroundStyle(Color.white.opacity(0.4))
+            Text(value).font(.system(size: 11)).foregroundStyle(Color.white.opacity(0.65))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func saveName() {
+        guard canSave else { return }
+        Task {
+            if project.isWorkspace, project.workspaceId != nil {
+                await onRenameWorkspace(trimmedName)
+            } else {
+                await onRenameProject(trimmedName)
+            }
+        }
     }
 }
 
@@ -679,26 +891,80 @@ struct ProjectsMainFooterView: View {
     let continueProject: Project?
     let onContinue: () -> Void
 
+    @State private var isContinueHovering = false
+
+    private static let footerBackground = Color(red: 7 / 255, green: 7 / 255, blue: 7 / 255)
+    private static let continueText = Color(red: 237 / 255, green: 233 / 255, blue: 254 / 255)
+
     var body: some View {
         if let continueProject, continueProject.lastOpenedAt != nil {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Pick up where you left off")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.42))
-                    Button(action: onContinue) {
-                        Label("Continue \(ProjectDisplayLogic.displayName(for: continueProject))", systemImage: "play.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(StarterTheme.purpleSoft)
-                }
-                Spacer()
+            HStack(spacing: 16) {
+                Spacer(minLength: 0)
+                Text("Pick up where you left off")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.white.opacity(0.42))
+                continueButton(for: continueProject)
             }
             .padding(.horizontal, 24)
-            .padding(.vertical, 14)
-            .overlay(alignment: .top) { Divider().opacity(0.12) }
+            .padding(.vertical, 12)
+            .frame(minHeight: 60)
+            .background {
+                LinearGradient(
+                    colors: [Self.footerBackground.opacity(0.94), Self.footerBackground],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.08))
+                    .frame(height: 1)
+            }
         }
+    }
+
+    private func continueButton(for project: Project) -> some View {
+        Button(action: onContinue) {
+            HStack(spacing: 8) {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                Text("Continue \(ProjectDisplayLogic.displayName(for: project))")
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Self.continueText)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background {
+                Capsule(style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                StarterTheme.violet.opacity(isContinueHovering ? 0.38 : 0.28),
+                                StarterTheme.indigo.opacity(isContinueHovering ? 0.28 : 0.18),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255)
+                                    .opacity(isContinueHovering ? 0.55 : 0.35),
+                                lineWidth: 1
+                            )
+                    }
+            }
+            .shadow(
+                color: isContinueHovering ? StarterTheme.violet.opacity(0.65) : .clear,
+                radius: 12,
+                y: 4
+            )
+            .offset(y: isContinueHovering ? -1 : 0)
+        }
+        .buttonStyle(.plain)
+        .onHover { isContinueHovering = $0 }
     }
 }
 

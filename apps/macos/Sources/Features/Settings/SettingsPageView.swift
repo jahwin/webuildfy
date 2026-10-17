@@ -146,7 +146,12 @@ struct SettingsPageView: View {
                             get: { viewModel.uiSoundsVolume },
                             set: { viewModel.setUiSoundsVolume($0) }
                         ),
-                        in: 0...1
+                        in: 0...1,
+                        onEditingChanged: { editing in
+                            if !editing, !viewModel.uiSoundsMuted {
+                                UiSounds.play(.modalOpen)
+                            }
+                        }
                     )
                     .disabled(viewModel.uiSoundsMuted)
                     Text("\(Int(viewModel.uiSoundsVolume * 100))%")

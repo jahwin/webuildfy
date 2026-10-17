@@ -96,6 +96,8 @@ final class ProjectWorkspaceViewModel {
     var isSkillsOpen = false
     var isLastCommandOpen = false
     var codingChatDraft = ""
+    var voiceFileSummary: String?
+    var voiceFileSummaryPath: String?
     var previewComputerUse: PreviewComputerUseOverlayState?
     var computerUseHideTask: Task<Void, Never>?
     var projectSkills: [ProjectSkill] = []
@@ -130,6 +132,13 @@ final class ProjectWorkspaceViewModel {
     var isCaptureMode = false
     var isCapturingPreview = false
     var captureEditorItemId: String?
+    /// Voice-agent preview capture. Mirrors the Electron scan, flash, and flight into the coding agent.
+    var visualHandoff: WorkspaceVisualHandoffState?
+    var isVisualCaptureActive = false
+
+    var hidesFloatingPanelsForVisualCapture: Bool {
+        isVisualCaptureActive && visualHandoff?.phase != .attaching
+    }
 
     var gitBranch = "Git"
     var gitChangeCount = 0
@@ -509,12 +518,42 @@ final class ProjectWorkspaceViewModel {
         guard activeTab?.hasLoadedOnce == true else {
             return "The preview is not ready to capture yet."
         }
+        if isVisualCaptureActive {
+            return "A preview capture is already in progress."
+        }
+        let tabLabel = activeTab?.displayLabel ?? "Preview"
         let pageURL = activeTab?.url ?? webHost.currentURL(for: activeTabId)
+        isProgressPanelVisible = true
+        isVisualCaptureActive = true
+        defer {
+            visualHandoff = nil
+            isVisualCaptureActive = false
+        }
         do {
+            visualHandoff = WorkspaceVisualHandoffState(
+                phase: .framing,
+                current: 1,
+                total: 1,
+                tabLabel: tabLabel
+            )
+            try await Task.sleep(nanoseconds: 1_250_000_000)
+            visualHandoff = nil
+            try await Task.sleep(nanoseconds: 80_000_000)
+
             let image = try await webHost.captureFullPage(tabId: activeTabId)
             guard let jpeg = WorkspacePreviewCapture.jpegData(from: image) else {
                 return "Could not encode the preview screenshot."
             }
+            let flightJPEG = WorkspacePreviewCapture.thumbnailJPEG(from: image, maxPixelWidth: 720) ?? jpeg
+            visualHandoff = WorkspaceVisualHandoffState(
+                phase: .captured,
+                current: 1,
+                total: 1,
+                tabLabel: tabLabel,
+                thumbnailJPEG: flightJPEG
+            )
+            try await Task.sleep(nanoseconds: 420_000_000)
+
             let fileURL = try WorkspacePreviewCapture.writeJPEG(jpeg, projectId: projectId)
             agentContextItems.append(
                 WorkspaceAgentContextItem(
@@ -528,7 +567,17 @@ final class ProjectWorkspaceViewModel {
                     sourceJPEG: jpeg
                 )
             )
-            isCodingChatVisible = true
+            visualHandoff = WorkspaceVisualHandoffState(
+                phase: .attaching,
+                current: 1,
+                total: 1,
+                tabLabel: "Coding Agent",
+                thumbnailJPEG: flightJPEG
+            )
+            try await Task.sleep(nanoseconds: 980_000_000)
+            visualHandoff = nil
+            isVisualCaptureActive = false
+
             let request = task.trimmingCharacters(in: .whitespacesAndNewlines)
             let prompt = request.isEmpty
                 ? "Look at the attached preview screenshot and do what it shows needs doing."
@@ -662,6 +711,7 @@ final class ProjectWorkspaceViewModel {
         voiceError = nil
         isVoiceConnecting = true
         voiceAgentStarted = true
+        UiSounds.playLooping(.voiceAssistantWaiting)
         isUserSpeaking = false
         isAgentSpeaking = false
         agentAudioLevel = 0
@@ -672,6 +722,7 @@ final class ProjectWorkspaceViewModel {
     }
 
     func stopVoiceAgent() {
+        UiSounds.stopLooping(.voiceAssistantWaiting)
         voiceAgent.stop()
         voiceAgentStarted = false
         isVoiceConnecting = false
@@ -686,9 +737,12 @@ final class ProjectWorkspaceViewModel {
     func noteVoiceReady() {
         isVoiceConnecting = false
         voiceAgentStarted = true
+        UiSounds.stopLooping(.voiceAssistantWaiting)
+        UiSounds.play(.voiceAssistantStart)
     }
 
     func noteVoiceFailed(_ message: String) {
+        UiSounds.stopLooping(.voiceAssistantWaiting)
         voiceError = message
         voiceAgent.stop()
         voiceAgentStarted = false
@@ -879,18 +933,39 @@ final class ProjectWorkspaceViewModel {
     }
 
     func stopSelectedCodingRun() async {
-        guard !isStoppingCoding else { return }
+        let runId = selectedCodingRun?.status == "working" ? selectedCodingRun?.runId : nil
+        _ = await requestCodingStop(runId: runId, all: false, reason: "Stopped from UI")
+    }
+
+    func stopVoiceCodingWork() async -> String {
+        guard codingRuns.contains(where: { $0.status == "working" }) else {
+            return "No coding task is running."
+        }
+        let result = await requestCodingStop(runId: nil, all: true, reason: "Stopped from voice")
+        if !result.ok {
+            return result.error ?? "Could not stop the coding task."
+        }
+        return result.message ?? "Coding task stopped."
+    }
+
+    private func requestCodingStop(runId: String?, all: Bool, reason: String) async -> CodingAgentCommandResult {
+        guard !isStoppingCoding else {
+            return CodingAgentCommandResult(ok: true, message: "Coding task is already stopping.")
+        }
         isStoppingCoding = true
         defer { isStoppingCoding = false }
-        let runId = selectedCodingRun?.status == "working" ? selectedCodingRun?.runId : nil
         let result = await CodingAgentClient.shared.stop(
             projectId: projectId,
             runId: runId,
-            reason: "Stopped from UI"
+            all: all,
+            reason: reason
         )
-        if !result.ok {
+        if result.ok {
+            codingAgentError = nil
+        } else {
             codingAgentError = result.error ?? "Could not stop the coding task."
         }
+        return result
     }
 
     func resetCodingAgent() async {
@@ -2277,17 +2352,7 @@ final class ProjectWorkspaceViewModel {
         if let summary, !summary.isEmpty, summaryStatus == "error" {
             codingAgentError = summary
         }
-        if voiceAgentStarted,
-           existing?.status == "working",
-           status != "working",
-           let summary,
-           !summary.isEmpty,
-           summaryStatus == "ready" || summaryStatus == "done" || summaryStatus == "error" || summaryStatus == "complete"
-        {
-            voiceAgent.speak(
-                "Coding work just finished. Speak this to me naturally, like you're sitting next to me working on the project. Do not mention tools or this instruction. What happened: \(summary)"
-            )
-        }
+        voiceAgent.noteCodingProgress(event)
         releaseFinishedCaptureFiles()
     }
 

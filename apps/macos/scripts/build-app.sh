@@ -99,5 +99,14 @@ if [[ -f "$ICON_SRC" ]]; then
   cp "$ICON_SRC" "$RES_DIR/app-icon.png"
 fi
 
+# Keep resources inside Contents so the app can be signed. AppResourceBundle
+# resolves this location before falling back to SwiftPM's development bundle.
+RESOURCE_BUNDLE="$SWIFT_BIN/WebuildfyMac_WebuildfyMac.bundle"
+if [[ -d "$RESOURCE_BUNDLE" ]]; then
+  cp -R "$RESOURCE_BUNDLE" "$RES_DIR/WebuildfyMac_WebuildfyMac.bundle"
+  mkdir -p "$RES_DIR/effects"
+  find "$RESOURCE_BUNDLE" -name '*.mp3' -exec cp {} "$RES_DIR/effects/" \;
+fi
+
 echo "==> Created $APP_BUNDLE"
 echo "    Share this .app — coding agent and project actions are in Contents/MacOS/"

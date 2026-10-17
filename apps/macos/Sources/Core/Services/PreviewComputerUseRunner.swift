@@ -1066,6 +1066,14 @@ extension ProjectWorkspaceViewModel {
         state.cursorTick += 1
         state.success = nil
         previewComputerUse = state
+        switch action {
+        case .click:
+            UiSounds.play(.computerUseClick)
+        case .type:
+            UiSounds.play(.computerUseTyping)
+        case .move, .idle:
+            break
+        }
     }
 
     func syncComputerUseBox(

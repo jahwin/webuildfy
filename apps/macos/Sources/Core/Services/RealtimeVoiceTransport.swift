@@ -81,9 +81,10 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
         sendJSON(["type": "response.create"])
     }
 
-    func updateAwareness(_ awareness: String) {
+    func updateAwareness(_ awareness: String, promptSpeech: Bool) {
         self.awareness = awareness
         sendSessionUpdate()
+        _ = promptSpeech
     }
 
     private func open() async throws {
@@ -240,10 +241,10 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
 
     private func queueTool(callID: String, name: String, arguments: String) {
         guard pendingCalls[callID] == nil, !name.isEmpty else { return }
-        // Computer use blocks the normal tool queue. Stop has to run beside it
-        // so the user can interrupt clicking and typing.
-        if name == "stopPreviewTask" {
-            Task { await runStopTool(callID: callID, arguments: arguments) }
+        // A long preview or capture tool holds the normal queue. Stop has to
+        // run beside it so the user can interrupt coding or computer use.
+        if name == "stopPreviewTask" || name == "stopCodingTask" {
+            Task { await runStopTool(callID: callID, name: name, arguments: arguments) }
             return
         }
         pendingCalls[callID] = (name, arguments)
@@ -251,8 +252,8 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
         Task { await runTools() }
     }
 
-    private func runStopTool(callID: String, arguments: String) async {
-        let output = await workspace.executeVoiceTool(name: "stopPreviewTask", arguments: Self.parse(arguments))
+    private func runStopTool(callID: String, name: String, arguments: String) async {
+        let output = await workspace.executeVoiceTool(name: name, arguments: Self.parse(arguments))
         sendJSON([
             "type": "conversation.item.create",
             "item": [

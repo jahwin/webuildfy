@@ -116,6 +116,54 @@ impl SdkBridge {
             let _ = child.wait();
         }
     }
+
+    /// CancelRun and CloseAgent leave local runs going (bridge 1.0.37), so a
+    /// real stop has to end the bridge. Agent shells start their own process
+    /// groups, so the whole descendant tree is signalled, not just the group.
+    pub fn kill_tree(&self) {
+        let Ok(mut child) = self.child.lock() else { return };
+        let root = child.id();
+        let tree = descendant_pids(root);
+        signal_pids(&tree, "-TERM");
+        let _ = child.kill();
+        std::thread::sleep(Duration::from_millis(300));
+        signal_pids(&descendant_pids(root).into_iter().chain(tree).collect::<Vec<_>>(), "-KILL");
+        let _ = child.wait();
+    }
+}
+
+fn descendant_pids(root: u32) -> Vec<u32> {
+    let Ok(output) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(Ok(pid)), Some(Ok(ppid))) = (parts.next().map(str::parse), parts.next().map(str::parse)) {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        for child in children.get(&pid).cloned().unwrap_or_default() {
+            found.push(child);
+            stack.push(child);
+        }
+    }
+    found
+}
+
+fn signal_pids(pids: &[u32], signal: &str) {
+    if pids.is_empty() {
+        return;
+    }
+    let _ = Command::new("kill")
+        .arg(signal)
+        .args(pids.iter().map(u32::to_string))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 impl Drop for SdkBridge {

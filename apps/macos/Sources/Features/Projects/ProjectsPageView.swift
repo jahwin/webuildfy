@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct ProjectsPageView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let spaceId: Int
 
     @State private var viewModel: ProjectsViewModel
@@ -98,13 +99,13 @@ struct ProjectsPageView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background {
                 ZStack {
+                    StarterTheme.background
                     RadialGradient(
                         colors: [StarterTheme.violet.opacity(0.08), .clear],
                         center: .topLeading,
                         startRadius: 0,
                         endRadius: 420
                     )
-                    StarterTheme.background
                 }
             }
 
@@ -195,6 +196,8 @@ struct ProjectsPageView: View {
                 }
             )
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: selectedProjectId)
+        .uiModalSounds(isPresented: deleteTargetId != nil)
         .onChange(of: viewMode) { _, newValue in ProjectsPagePreferences.viewMode = newValue }
         .onChange(of: sortKey) { _, newValue in ProjectsPagePreferences.sortKey = newValue }
         .onChange(of: filterKey) { _, newValue in ProjectsPagePreferences.filterKey = newValue }
@@ -334,9 +337,10 @@ struct ProjectsPageView: View {
             } else {
                 LazyVGrid(
                     columns: viewMode == .grid
-                        ? [GridItem(.adaptive(minimum: 248), spacing: 14)]
+                        ? [GridItem(.adaptive(minimum: 280, maximum: 380), spacing: 18)]
                         : [GridItem(.flexible())],
-                    spacing: 14
+                    alignment: .leading,
+                    spacing: 18
                 ) {
                     ForEach(Array(filteredProjects.enumerated()), id: \.element.id) { index, project in
                         ProjectsPageProjectCard(

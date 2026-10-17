@@ -31,6 +31,7 @@ struct CodingCheckpointDiff: Equatable, Sendable {
 struct CodingAgentCommandResult: Sendable {
     var ok: Bool
     var error: String?
+    var message: String?
     var runId: String?
     var checkpoints: [CodingCheckpoint] = []
     var pendingCount: Int = 0
@@ -158,11 +159,12 @@ final class CodingAgentClient {
         return await send(payload)
     }
 
-    func stop(projectId: Int, runId: String?, reason: String) async -> CodingAgentCommandResult {
+    func stop(projectId: Int, runId: String?, all: Bool = false, reason: String) async -> CodingAgentCommandResult {
         var payload: [String: Any] = [
             "cmd": "stop",
             "projectId": projectId,
             "reason": reason,
+            "all": all,
         ]
         if let runId {
             payload["runId"] = runId
@@ -367,10 +369,11 @@ final class CodingAgentClient {
             if let id, let continuation = pending.removeValue(forKey: id) {
                 let data = object["data"] as? [String: Any]
                 let listed = Self.parseCheckpointList(data)
-                continuation.resume(
+                    continuation.resume(
                     returning: CodingAgentCommandResult(
                         ok: ok,
                         error: error,
+                        message: (data?["message"] as? String).flatMap { $0.isEmpty ? nil : $0 },
                         runId: (data?["runId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
                         checkpoints: listed.checkpoints,
                         pendingCount: listed.pendingCount,

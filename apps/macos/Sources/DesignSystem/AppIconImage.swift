@@ -4,7 +4,7 @@ import SwiftUI
 enum AppIconImage {
     static var url: URL? {
 #if SWIFT_PACKAGE
-        if let url = Bundle.module.url(forResource: "app-icon", withExtension: "png") {
+        if let url = AppResourceBundle.bundle.url(forResource: "app-icon", withExtension: "png") {
             return url
         }
 #endif

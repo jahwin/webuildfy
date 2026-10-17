@@ -53,7 +53,7 @@ enum VoiceAgentToolCatalog {
             required: ["task"]
         ),
         tool("checkCodingTask", "Get a spoken status of the Cursor coding task: what is happening right now, or what just finished."),
-        tool("stopCodingTask", "Stop the currently running Cursor coding task."),
+        tool("stopCodingTask", "Stop every running Cursor coding task. Call this immediately when the user says stop coding, stop the coding agent, cancel the coding task, or kill the agent. Do not use this to stop preview computer use."),
         tool(
             "restartCodingTask",
             "Stop the current coding task, if any, and run it again.",

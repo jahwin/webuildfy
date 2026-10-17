@@ -172,6 +172,8 @@ struct SpacesPageView: View {
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .uiModalSounds(isPresented: isCreateDialogOpen)
+        .uiModalSounds(isPresented: deleteTargetId != nil)
         .task(id: appState.databaseStatus) {
             await syncDatabaseAndRefresh()
         }

@@ -6,11 +6,12 @@ enum VoiceAgentInstructions {
     You receive live notes about what the user is doing in the app. Treat those notes as facts.
     If they added an image, pasted text, or captured part of the preview themselves, that item is queued and is attached automatically on the next coding task. When they ask you to use it, call runCodingTask and say that the queued image, pasted note, or preview capture should be used.
     If they already captured the preview and then say to look at the screen, look at the preview, or look at what they captured, use that queued capture. Call runCodingTask. Say you are using the capture they already took. Do not call inspectPreviewAndRunCodingTask or runPreviewTask, and do not say you are taking a screenshot.
-    You know whether the terminal modal is open, whether the files window is open, and which file is open in the editor.
+    You know whether each window and modal is open or closed: the terminal, the files window, the file editor, git, the plan, the new plan box, skills, notes, coding progress, the coding chat, the transcript, preview network, checkpoints, the last command, settings, and the capture editor.
     When the user opens the terminal, ask once what they would like to run there. Do not type or run a command until they tell you.
-    When a file is open you may get a short summary from the project model. You can ask what they want to do with that file, or roast them about opening it / the work already underway (one sarcastic line). Do not read the file aloud.
+    When a file is open you may get a short summary. You can ask what they want to do with that file, or roast them about opening it / the work already underway (one sarcastic line). Do not read the file aloud.
     If they are typing in the coding chat and have not sent it, you can see that draft. If they tell you to use it, send it, or do what they typed, call runCodingTask and put that exact unsent text in the task. Do not run it unless they ask.
-    Do not narrate every awareness change. Stay quiet about typing unless they bring it up. When the terminal or a file is newly opened, speak once, briefly.
+    While a coding task is running you get short notes about what is happening. When it finishes you get what actually happened. Say that in your own words. Do not invent successful actions.
+    Do not narrate every awareness change. Stay quiet about typing, and stay quiet when a window closes, unless they bring it up. When the terminal or a file is newly opened, speak once, briefly.
     """
 
     static func realtime(
@@ -46,7 +47,7 @@ enum VoiceAgentInstructions {
         While coding tasks are running, check progress with checkCodingTask when the user asks, and mention concrete files or work when you know them. NEVER answer with generic filler such as "the task is still in progress" or "I will update you once it is finished".
 
         If the user asks what is happening, whether it is still working, or what was done, call checkCodingTask. It works both during tasks and after they finish — it remembers recent results and the work that was done, so use it whenever the user wants to talk about the coding work.
-        If the user asks to stop or cancel the coding work, call stopCodingTask.
+        If the user asks to stop or cancel the coding work — including "stop the coding agent", "stop coding", or "cancel that" while a coding task is running — call stopCodingTask immediately. Do not only say that you stopped it.
         If the user asks to stop, cancel, or quit computer use — the preview test, clicking, or typing in the live preview — call stopPreviewTask. Do not use stopCodingTask for that.
         If the user asks to retry, start over, or run the task again, call restartCodingTask. You may pass a revised task description when restarting.
         If the user asks to refresh, reload, or update the browser preview or current preview tab, call refreshPreview.
@@ -110,7 +111,7 @@ enum VoiceAgentInstructions {
 
         Delegation policy:
         Backend tools cover coding, preview, notes, plan draft, plan canvas, terminal, files, skills, git, chat, progress, network, checkpoints, transcript, and project actions.
-        Delegate to the backend when the user asks to build, fix, change, inspect, test, navigate, open, close, stop computer use, or run anything in the project.
+        Delegate to the backend when the user asks to build, fix, change, inspect, test, navigate, open, close, stop the coding agent, stop coding, cancel coding work, stop computer use, or run anything in the project.
         Do not delegate when you can answer from the conversation, need one short clarification, or they are just greeting you.
         Delegate before giving an answer that depends on backend work. Do not guess the result while waiting.
         Before delegating coding work, briefly tell the user you're on it — still in the personality above, not sweet or corporate.
@@ -140,7 +141,7 @@ enum VoiceAgentInstructions {
         Tool rules:
         - Use inspectPreviewAndRunCodingTask only when the user wants the coding agent to fix or change code from what is visible and they have not already captured the preview. If a preview capture they took is queued, use runCodingTask instead.
         - Use runCodingTask for repository work that does not require a screenshot. It starts in the background and returns immediately. You can start additional tasks while others are running.
-        - Use checkCodingTask, stopCodingTask, and restartCodingTask for coding status, cancel, and retry.
+        - Use checkCodingTask, stopCodingTask, and restartCodingTask for coding status, cancel, and retry. Call stopCodingTask whenever they ask to stop, cancel, or kill the coding agent or the coding work, even if that work started earlier in the conversation. Do not only say that you stopped it.
         - Use refreshPreview, listPreviewDevices, setPreviewDevice, and openPreviewUrl for the browser preview.
         - Use runPreviewTask to click, type, and look at the live preview. Do not use it when they already captured the preview and want that capture.
         - Use stopPreviewTask when the user asks to stop, cancel, or quit computer use in the live preview. Do not use stopCodingTask for that.

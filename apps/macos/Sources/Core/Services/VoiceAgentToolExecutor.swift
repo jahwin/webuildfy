@@ -10,8 +10,7 @@ extension ProjectWorkspaceViewModel {
         case "checkCodingTask":
             return codingTaskStatusMessage()
         case "stopCodingTask":
-            await stopSelectedCodingRun()
-            return codingAgentError ?? "Coding task stopped."
+            return await stopVoiceCodingWork()
         case "restartCodingTask":
             return await runVoiceCodingTask(arguments, restart: true)
         case "refreshPreview":
@@ -173,8 +172,17 @@ extension ProjectWorkspaceViewModel {
             ? "The terminal modal is open right now. The user can run a command there."
             : "The terminal modal is closed.")
         lines.append(isFilesOpen ? "The files window is open." : "The files window is closed.")
-        if let file = fileExplorer.openFile {
-            lines.append("Open file: \(file.name) (\(file.path)).")
+        lines.append(voiceSurfaceLine())
+        let visibleFile = isFilesOpen ? fileExplorer.openFile : nil
+        if let file = visibleFile {
+            let summary = voiceFileSummaryPath == file.path
+                ? voiceFileSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+            if let summary, !summary.isEmpty {
+                lines.append("Open file: \(file.name) (\(file.path)). Summary: \(summary)")
+            } else {
+                lines.append("Open file: \(file.name) (\(file.path)). A summary is still being prepared.")
+            }
         } else {
             lines.append("No file is open in the editor.")
         }
@@ -192,13 +200,14 @@ extension ProjectWorkspaceViewModel {
         } else {
             lines.append("The user is typing this in the coding chat and has not sent it: \(String(draft.prefix(700)))")
         }
-        if let task = codingRuns.last(where: { $0.status == "working" })?.task, !task.isEmpty {
-            lines.append("Coding task underway: \(String(task.prefix(240)))")
+        if let run = codingRuns.last(where: { $0.status == "working" }), !run.task.isEmpty {
+            lines.append("Coding task underway: \(String(run.task.prefix(240)))")
+            lines.append("If the user asks to stop, cancel, or kill the coding agent or this coding work, call stopCodingTask.")
         } else {
             lines.append("No coding task is running.")
         }
         if previewComputerUse?.phase == .running {
-            lines.append("Computer use is happening in the preview right now. If the user says stop, cancel, or that's enough, call stopPreviewTask.")
+            lines.append("Computer use is happening in the preview right now. If the user wants that clicking or typing to stop, call stopPreviewTask. If they want the coding agent to stop, call stopCodingTask.")
         }
         return lines.joined(separator: "\n")
     }
@@ -456,15 +465,50 @@ extension ProjectWorkspaceViewModel {
         )
     }
 
+    private func voiceSurfaceLine() -> String {
+        var open: [String] = []
+        if isGitOpen { open.append("Git") }
+        if isPlanOpen { open.append("Plan") }
+        if isPlanDraftOpen { open.append("New plan") }
+        if isSkillsOpen { open.append("Skills") }
+        if isNotesMenuOpen { open.append("Notes") }
+        if isProgressPanelVisible { open.append("Coding progress") }
+        if isCodingChatVisible { open.append("Coding chat") }
+        if isTranscriptOpen { open.append("Transcript") }
+        if isNetworkPresented { open.append("Preview network") }
+        if isCheckpointReviewOpen { open.append("Checkpoints") }
+        if isLastCommandOpen { open.append("Last command") }
+        if isSettingsPresented { open.append("Settings") }
+        if captureEditorItemId != nil { open.append("Capture editor") }
+        if fileExplorer.nameDialog != nil { open.append("File name dialog") }
+        if fileExplorer.pendingDelete != nil { open.append("Delete confirmation") }
+        if fileExplorer.confirmDiscardEdits { open.append("Discard edits confirmation") }
+        if projectActionLogsActionId != nil { open.append("Project action logs") }
+        if open.isEmpty {
+            return "No other window or modal is open."
+        }
+        return "Other open windows and modals: \(open.joined(separator: ", "))."
+    }
+
     private func applyChatDraftIfRequested(_ task: String) -> String {
         let draft = codingChatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmed = task.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !draft.isEmpty else { return trimmed }
-        let asks = trimmed.range(of: #"\b(draft|typed|what i typed|unsent|chat box|coding chat)\b"#, options: .regularExpression) != nil
-        if asks, !trimmed.contains(draft) {
-            return "\(trimmed)\n\nUnsent coding chat text: \(draft)"
-        }
-        return trimmed
+        guard !draft.isEmpty, !trimmed.isEmpty, !trimmed.contains(draft) else { return trimmed }
+        let mentionsDraft = trimmed.range(
+            of: #"\b(typ(?:e|ing|ed)|chat box|chat input|coding chat|unsent|draft|what i (?:just )?(?:typed|wrote|am writing|am typing))\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+        let mentionsAttachment = trimmed.range(
+            of: #"\b(image|screenshot|capture|paste|pasted|attachment|photo)\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+        let asksToUseUnspecified = trimmed.count < 180 && trimmed.range(
+            of: #"\buse (it|that|this)\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+        if mentionsAttachment && !mentionsDraft { return trimmed }
+        if !mentionsDraft && !asksToUseUnspecified { return trimmed }
+        return "\(trimmed)\n\nThe user asked to use this unsent coding-chat text:\n\(draft)"
     }
 
     private func asksForFreshScreenshot(_ text: String) -> Bool {

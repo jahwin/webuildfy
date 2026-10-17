@@ -20,6 +20,16 @@ else
   exit 1
 fi
 
+EFFECTS_SRC="$ELECTRON/public/effects"
+EFFECTS_DST="$MACOS/Sources/Resources/effects"
+if [[ -d "$EFFECTS_SRC" ]]; then
+  mkdir -p "$EFFECTS_DST"
+  cp "$EFFECTS_SRC"/*.mp3 "$EFFECTS_DST/"
+else
+  echo "Missing Electron UI sounds: $EFFECTS_SRC"
+  exit 1
+fi
+
 # SwiftPM build (SwiftTerm + app) and embed Rust sidecars — see apps/macos/scripts/build-app.sh
 "$MACOS/scripts/build-app.sh" release
 

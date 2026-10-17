@@ -84,6 +84,9 @@ struct WorkspaceCodingChatBar: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(Color(red: 8 / 255, green: 8 / 255, blue: 8 / 255).opacity(0.96))
+        .onDisappear {
+            viewModel.codingChatDraft = ""
+        }
         .overlay(alignment: .top) {
             Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
         }
@@ -143,6 +146,9 @@ struct WorkspaceCodingAgentPanel: View {
     @State private var panelSize = CGSize(width: 320, height: 280)
     @State private var isDragging = false
     @State private var didPlace = false
+    @State private var stepStatuses: [String: String] = [:]
+    @State private var hasObservedSteps = false
+    @State private var suppressRunChangeSound = false
     @FocusState private var isPanelFocused: Bool
 
     private var panelWidth: CGFloat {
@@ -188,6 +194,11 @@ struct WorkspaceCodingAgentPanel: View {
                 .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
         }
         .shadow(color: .black.opacity(0.3), radius: 16, y: 8)
+        .overlay {
+            if viewModel.visualHandoff?.phase == .attaching {
+                CodingAgentReceiveGlow()
+            }
+        }
         .background {
             GeometryReader { proxy in
                 Color.clear.preference(key: CodingPanelSizeKey.self, value: proxy.size)
@@ -212,6 +223,7 @@ struct WorkspaceCodingAgentPanel: View {
                 }
             }
         }
+        .anchorPreference(key: CodingAgentAnchorKey.self, value: .bounds) { $0 }
         .offset(x: origin.x, y: origin.y)
         .onAppear {
             if !didPlace {
@@ -225,28 +237,51 @@ struct WorkspaceCodingAgentPanel: View {
                 origin = clamped(origin)
             }
         }
-        .sheet(isPresented: Binding(
-            get: { viewModel.isLastCommandOpen },
-            set: { viewModel.isLastCommandOpen = $0 }
-        )) {
-            if let run = selectedRun {
-                CodingLastCommandSheet(
-                    task: displayTask(run.lastCommand ?? run.task),
-                    summary: run.summary,
-                    summaryStatus: run.summaryStatus,
-                    isWorking: isWorking,
-                    isSending: viewModel.isSendingCodingPrompt,
-                    onResend: { task in
-                        Task {
-                            let sent = await viewModel.sendCodingPrompt(task)
-                            if sent { viewModel.isLastCommandOpen = false }
-                        }
-                    },
-                    onSaveNote: { title, content in
-                        viewModel.saveCodingTaskNote(title: title, content: content)
-                    }
-                )
+        .onChange(of: stepTrackingToken) { _, _ in
+            handleStepSoundChanges()
+        }
+    }
+
+    private var stepTrackingToken: String {
+        let runId = viewModel.selectedCodingRunId ?? ""
+        let signature = (selectedRun?.items ?? []).map { "\($0.id):\($0.status)" }.joined(separator: "|")
+        return "\(runId)|\(signature)"
+    }
+
+    private func handleStepSoundChanges() {
+        let items = selectedRun?.items ?? []
+        if suppressRunChangeSound {
+            suppressRunChangeSound = false
+            hasObservedSteps = true
+            stepStatuses = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.status) })
+            return
+        }
+
+        if !hasObservedSteps {
+            hasObservedSteps = true
+            stepStatuses = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.status) })
+            return
+        }
+
+        var started = false
+        var completed = false
+        for item in items {
+            let before = stepStatuses[item.id]
+            if before == item.status { continue }
+            if item.status == "in_progress" {
+                started = true
             }
+            if item.status == "completed", before == "in_progress" {
+                completed = true
+            }
+            stepStatuses[item.id] = item.status
+        }
+
+        if started {
+            UiSounds.play(.codingAgentProgressStarted)
+        }
+        if completed {
+            UiSounds.play(.codingAgentProgressDone)
         }
     }
 
@@ -375,6 +410,9 @@ struct WorkspaceCodingAgentPanel: View {
                     .padding(.vertical, 8)
             }
             contextBar
+            if viewModel.visualHandoff?.phase == .attaching {
+                visualReceiveBar
+            }
             if let error = viewModel.codingAgentError, !error.isEmpty {
                 Text(error)
                     .font(.system(size: 10))
@@ -389,6 +427,43 @@ struct WorkspaceCodingAgentPanel: View {
                 taskSwitcher
             }
         }
+    }
+
+    private var visualReceiveBar: some View {
+        let count = viewModel.visualHandoff?.total ?? 1
+        return HStack(spacing: 6) {
+            Image(systemName: "photo.on.rectangle.angled")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(VisualMotion.cyan)
+                .shadow(color: VisualMotion.cyan.opacity(0.55), radius: 3)
+            Text("Receiving \(count) preview\(count == 1 ? "" : "s")")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Color(red: 207 / 255, green: 250 / 255, blue: 254 / 255))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            CodingAgentReceiveDots()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(red: 14 / 255, green: 116 / 255, blue: 144 / 255).opacity(0.2),
+                    Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255).opacity(0.14),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            ),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(VisualMotion.cyan.opacity(0.22), lineWidth: 1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 7)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Receiving \(count) preview\(count == 1 ? "" : "s")")
     }
 
     private func bridgeSetupBar(_ setup: CodingBridgeSetupState) -> some View {
@@ -491,10 +566,16 @@ struct WorkspaceCodingAgentPanel: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
-                CodingHugScroll(maxHeight: min(220, max(80, bounds.height * 0.4))) {
+                CodingHugScroll(
+                    maxHeight: min(220, max(80, bounds.height * 0.4)),
+                    scrollToken: items.map { "\($0.id):\($0.status)" }.joined(separator: "|"),
+                    shouldAutoScroll: isWorking,
+                    onAutoScroll: { UiSounds.play(.codingAgentAutoScroll) }
+                ) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(items) { item in
                             stepCard(item)
+                                .id(item.id)
                         }
                     }
                     .padding(.horizontal, 10)
@@ -904,17 +985,32 @@ private struct CodingContentHeightKey: PreferenceKey {
 
 private struct CodingHugScroll<Content: View>: View {
     var maxHeight: CGFloat
+    var scrollToken: String = ""
+    var shouldAutoScroll = false
+    var onAutoScroll: (() -> Void)?
     @ViewBuilder var content: Content
     @State private var contentHeight: CGFloat = 0
 
     var body: some View {
-        ScrollView {
-            content
-                .background {
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: CodingContentHeightKey.self, value: proxy.size.height)
+        ScrollViewReader { proxy in
+            ScrollView {
+                content
+                    .background {
+                        GeometryReader { reader in
+                            Color.clear.preference(key: CodingContentHeightKey.self, value: reader.size.height)
+                        }
                     }
+            }
+            .onChange(of: scrollToken) { _, token in
+                guard shouldAutoScroll else { return }
+                guard let lastPart = token.split(separator: "|").last else { return }
+                let id = String(lastPart.split(separator: ":", maxSplits: 1).first ?? "")
+                guard !id.isEmpty else { return }
+                onAutoScroll?()
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(id, anchor: .bottom)
                 }
+            }
         }
         .frame(height: contentHeight > 0 ? min(maxHeight, contentHeight) : nil)
         .onPreferenceChange(CodingContentHeightKey.self) { height in
@@ -922,6 +1018,58 @@ private struct CodingHugScroll<Content: View>: View {
                 contentHeight = height
             }
         }
+    }
+}
+
+private struct CodingAgentReceiveGlow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: reduceMotion ? 1 : 1.0 / 30.0)) { timeline in
+            let wave = Self.wave(at: timeline.date, reduceMotion: reduceMotion)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(VisualMotion.cyan.opacity(0.2 + 0.3 * wave), lineWidth: 1)
+                .shadow(
+                    color: Color(red: 14 / 255, green: 165 / 255, blue: 233 / 255).opacity(0.08 + 0.14 * wave),
+                    radius: 14
+                )
+        }
+        .allowsHitTesting(false)
+    }
+
+    private static func wave(at date: Date, reduceMotion: Bool) -> Double {
+        if reduceMotion { return 1 }
+        return 0.5 + 0.5 * sin(date.timeIntervalSinceReferenceDate / 0.9 * .pi)
+    }
+}
+
+private struct CodingAgentReceiveDots: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: reduceMotion ? 1 : 1.0 / 30.0)) { timeline in
+            HStack(spacing: 3) {
+                ForEach(0..<3, id: \.self) { index in
+                    let wave = Self.wave(at: timeline.date, index: index, reduceMotion: reduceMotion)
+                    Circle()
+                        .fill(VisualMotion.cyan)
+                        .frame(width: 3.2, height: 3.2)
+                        .opacity(0.3 + 0.7 * wave)
+                        .offset(y: 1 - 2 * wave)
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private static func wave(at date: Date, index: Int, reduceMotion: Bool) -> Double {
+        if reduceMotion { return 1 }
+        let cycle = 1.44
+        let raw = date.timeIntervalSinceReferenceDate - Double(index) * 0.12
+        let phase = raw.truncatingRemainder(dividingBy: cycle)
+        let positive = phase < 0 ? phase + cycle : phase
+        let half = positive < 0.72 ? positive / 0.72 : (cycle - positive) / 0.72
+        return half * half * (3 - 2 * half)
     }
 }
 
@@ -936,128 +1084,399 @@ private struct CodingPanelSizeKey: PreferenceKey {
     }
 }
 
-private struct CodingLastCommandSheet: View {
-    let task: String
-    let summary: String?
-    let summaryStatus: String
-    let isWorking: Bool
-    let isSending: Bool
-    let onResend: (String) -> Void
-    let onSaveNote: (String, String) -> String?
+struct CodingLastCommandOverlay: View {
+    @Bindable var viewModel: ProjectWorkspaceViewModel
 
-    @Environment(\.dismiss) private var dismiss
     @State private var noteSaved = false
     @State private var noteError: String?
+    @State private var didCopy = false
+
+    private var run: CodingAgentRunState? {
+        viewModel.selectedCodingRun
+    }
+
+    private var task: String {
+        guard let run else { return "" }
+        return Self.displayTask(run.lastCommand ?? run.task)
+    }
 
     private var displaySummary: String {
-        summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        run?.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var summaryStatus: String {
+        run?.summaryStatus ?? "idle"
+    }
+
+    private var isWorking: Bool {
+        run?.status == "working"
     }
 
     private var hasSummary: Bool {
         summaryStatus != "idle" || !displaySummary.isEmpty
     }
 
+    private var canResend: Bool {
+        !isWorking
+            && !viewModel.isSendingCodingPrompt
+            && !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Image(systemName: "scroll")
-                Text("Last coding task")
-                    .font(.system(size: 14, weight: .semibold))
-                Spacer()
-                Button {
-                    copyTask()
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                }
-                .buttonStyle(.plain)
-                .help("Copy task and summary")
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(.plain)
-                .help("Close")
+        GeometryReader { proxy in
+            ZStack {
+                Color.black.opacity(0.68)
+                    .ignoresSafeArea()
+                    .onTapGesture { close() }
+
+                panel
+                    .frame(
+                        width: min(560, max(320, proxy.size.width - 48)),
+                        height: min(520, max(360, proxy.size.height - 48))
+                    )
+                    .onTapGesture {}
             }
-            .padding(16)
+        }
+        .preferredColorScheme(.dark)
+        .onExitCommand { close() }
+    }
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("YOUR TASK")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Text(task)
-                        .font(.system(size: 13, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+    private var panel: some View {
+        VStack(spacing: 0) {
+            header
+            bodyContent
+            footer
+        }
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(red: 22 / 255, green: 22 / 255, blue: 26 / 255),
+                    Color(red: 12 / 255, green: 12 / 255, blue: 14 / 255),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
+        }
+        .shadow(color: Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255).opacity(0.08), radius: 0)
+        .shadow(color: .black.opacity(0.58), radius: 32, y: 24)
+    }
 
-                    if hasSummary {
-                        Text("WHAT HAPPENED")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Text(displaySummary.isEmpty ? "Waiting for summary..." : displaySummary)
-                            .font(.system(size: 13))
-                            .foregroundStyle(summaryStatus == "error" ? StarterTheme.errorText : .primary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+    private var header: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "doc.text")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color(red: 221 / 255, green: 214 / 255, blue: 254 / 255))
+                .frame(width: 32, height: 32)
+                .background(
+                    Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255).opacity(0.18),
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.22), lineWidth: 1)
+                }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("Last coding task")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.94))
+                        .lineLimit(1)
+                    if let badge = statusBadge {
+                        Text(badge.label)
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(badge.foreground)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(badge.background, in: Capsule())
+                            .fixedSize()
                     }
                 }
-                .padding(.horizontal, 16)
+                Text("The prompt you sent, and what the agent did with it.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.white.opacity(0.48))
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
+            Spacer(minLength: 8)
+
+            iconButton(
+                systemImage: didCopy ? "checkmark" : "doc.on.doc",
+                help: didCopy ? "Copied" : "Copy task and summary",
+                disabled: task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ) {
+                copyTask()
+            }
+            iconButton(systemImage: "xmark", help: "Close") {
+                close()
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(Color.white.opacity(0.025))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+        }
+    }
+
+    private var bodyContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("No coding task yet. Send one from the chat bar, then open it here.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.white.opacity(0.48))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 24)
+                } else {
+                    sectionCard(
+                        title: "Your task",
+                        systemImage: "text.quote",
+                        text: task,
+                        accent: Color(red: 196 / 255, green: 181 / 255, blue: 253 / 255)
+                    )
+                    if hasSummary {
+                        sectionCard(
+                            title: "What happened",
+                            systemImage: summaryStatus == "error" ? "exclamationmark.triangle" : "sparkles",
+                            text: displaySummary.isEmpty ? "Waiting for summary..." : displaySummary,
+                            accent: summaryStatus == "error"
+                                ? StarterTheme.errorText
+                                : Color(red: 167 / 255, green: 243 / 255, blue: 208 / 255),
+                            isError: summaryStatus == "error",
+                            rendersMarkdown: true
+                        )
+                    }
+                }
+            }
+            .padding(14)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(red: 8 / 255, green: 8 / 255, blue: 10 / 255).opacity(0.92))
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 10) {
             if let noteError, !noteError.isEmpty {
                 Text(noteError)
                     .font(.system(size: 12))
                     .foregroundStyle(StarterTheme.errorText)
-                    .padding(.horizontal, 16)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if isWorking {
+                Text("Wait for this task to finish before sending it again.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.white.opacity(0.48))
             }
 
-            HStack {
-                Button {
+            HStack(spacing: 8) {
+                footerButton(
+                    title: noteSaved ? "Saved to notes" : "Save to notes",
+                    systemImage: noteSaved ? "checkmark" : "note.text",
+                    prominent: false,
+                    disabled: noteSaved || task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ) {
                     saveNote()
-                } label: {
-                    Label(noteSaved ? "Saved to notes" : "Save to notes", systemImage: noteSaved ? "checkmark" : "note.text")
                 }
-                .disabled(noteSaved || task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                Spacer()
+                Spacer(minLength: 8)
 
-                if isWorking {
-                    Text("Wait for the current task to finish before resending.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Button {
-                        onResend(task)
-                    } label: {
-                        Label(isSending ? "Resending..." : "Resend task", systemImage: "arrow.counterclockwise")
-                    }
-                    .disabled(isSending || task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .buttonStyle(.borderedProminent)
-                    .tint(StarterTheme.violet)
+                footerButton(
+                    title: viewModel.isSendingCodingPrompt ? "Resending..." : "Resend task",
+                    systemImage: viewModel.isSendingCodingPrompt ? nil : "arrow.counterclockwise",
+                    prominent: true,
+                    showsProgress: viewModel.isSendingCodingPrompt,
+                    disabled: !canResend
+                ) {
+                    resend()
                 }
             }
-            .padding(16)
         }
-        .frame(minWidth: 420, minHeight: 320)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(Color.white.opacity(0.025))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+        }
+    }
+
+    private var statusBadge: (label: String, foreground: Color, background: Color)? {
+        if isWorking {
+            return (
+                "Working",
+                Color(red: 253 / 255, green: 230 / 255, blue: 138 / 255),
+                Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255).opacity(0.18)
+            )
+        }
+        switch summaryStatus {
+        case "streaming":
+            return (
+                "Summarizing",
+                Color(red: 221 / 255, green: 214 / 255, blue: 254 / 255),
+                Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255).opacity(0.24)
+            )
+        case "error":
+            return (
+                "Failed",
+                StarterTheme.errorText,
+                Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255).opacity(0.16)
+            )
+        case "done":
+            return (
+                "Done",
+                Color(red: 167 / 255, green: 243 / 255, blue: 208 / 255),
+                Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255).opacity(0.16)
+            )
+        default:
+            return nil
+        }
+    }
+
+    private func sectionCard(
+        title: String,
+        systemImage: String,
+        text: String,
+        accent: Color,
+        isError: Bool = false,
+        rendersMarkdown: Bool = false
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(accent)
+
+            if rendersMarkdown {
+                CodingMarkdownText(
+                    text: text,
+                    color: isError ? StarterTheme.errorText : Color.white.opacity(0.88),
+                    headingColor: isError ? StarterTheme.errorText : Color.white.opacity(0.96)
+                )
+            } else {
+                Text(text)
+                    .font(.system(size: 13))
+                    .foregroundStyle(isError ? StarterTheme.errorText : Color.white.opacity(0.88))
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(isError ? 0.02 : 0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isError ? StarterTheme.errorBorder : Color.white.opacity(0.06),
+                    lineWidth: 1
+                )
+        }
+    }
+
+    private func iconButton(systemImage: String, help: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(disabled ? 0.35 : 0.78))
+                .frame(width: 28, height: 28)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(help)
+    }
+
+    private func footerButton(
+        title: String,
+        systemImage: String?,
+        prominent: Bool,
+        showsProgress: Bool = false,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if showsProgress {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(prominent ? Color.white : Color.white.opacity(disabled ? 0.4 : 0.86))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background {
+                if prominent {
+                    LinearGradient(
+                        colors: [StarterTheme.violet, StarterTheme.indigo],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                } else {
+                    Color.white.opacity(0.06)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .opacity(disabled && prominent ? 0.45 : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+
+    private func close() {
+        viewModel.isLastCommandOpen = false
     }
 
     private func copyTask() {
         let text = displaySummary.isEmpty ? task : "\(task)\n\n---\n\n\(displaySummary)"
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        didCopy = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.4))
+            didCopy = false
+        }
     }
 
     private func saveNote() {
         let title = task.split(separator: "\n", maxSplits: 1).first.map(String.init)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Coding task"
         let content = displaySummary.isEmpty ? task : "Task:\n\(task)\n\nResponse:\n\(displaySummary)"
-        if let error = onSaveNote(title.isEmpty ? "Coding task" : title, content) {
+        if let error = viewModel.saveCodingTaskNote(title: title.isEmpty ? "Coding task" : title, content: content) {
             noteError = error
             noteSaved = false
         } else {
             noteError = nil
             noteSaved = true
         }
+    }
+
+    private func resend() {
+        let prompt = task
+        Task {
+            let sent = await viewModel.sendCodingPrompt(prompt)
+            if sent { viewModel.isLastCommandOpen = false }
+        }
+    }
+
+    private static func displayTask(_ task: String) -> String {
+        let marker = "[WeBuildfy workspace roots]"
+        guard let markerRange = task.range(of: marker) else { return task }
+        let tail = task[markerRange.lowerBound...]
+        guard let split = tail.range(of: "\n\n") else { return task }
+        let trimmed = task[split.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? task : trimmed
     }
 }

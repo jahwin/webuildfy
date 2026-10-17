@@ -1,7 +1,7 @@
 mod checkpoints;
 mod sdk_bridge;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -49,6 +49,8 @@ struct State {
     bridge_workspace: Option<String>,
     input_tokens: i64,
     checkpoint_sessions: HashMap<String, checkpoints::CheckpointSession>,
+    stop_requested: HashSet<String>,
+    force_send: HashSet<i64>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -65,6 +67,8 @@ fn main() {
         bridge_workspace: None,
         input_tokens: 0,
         checkpoint_sessions: HashMap::new(),
+        stop_requested: HashSet::new(),
+        force_send: HashSet::new(),
     }));
 
     let stdin = std::io::stdin();
@@ -177,11 +181,14 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
             None
         }
     };
-    let reader = match open_task_stream(&bridge, &agent_id, &prompt) {
+    // A run ended by a stop is still "active" in the bridge store, so the
+    // first send after a stop has to take over the agent.
+    let force = !ephemeral && state.lock().expect("coding agent state").force_send.remove(&project_id);
+    let reader = match open_task_stream(&bridge, &agent_id, &prompt, force) {
         Ok(reader) => reader,
         Err(error) if !ephemeral && session_expired(&error) => {
             agent_id = renew_primary(state, &bridge, project_id, &project, &api_key, &model, Some(&agent_id))?;
-            match open_task_stream(&bridge, &agent_id, &prompt) {
+            match open_task_stream(&bridge, &agent_id, &prompt, false) {
                 Ok(reader) => reader,
                 Err(error) => {
                     release_busy(state, project_id, &agent_id, false, &bridge);
@@ -265,18 +272,18 @@ fn drive_run(
 ) {
     let mut items = vec![step("start", "Starting coding task", "completed")];
     let mut renewed = false;
-    let (summary, failed) = loop {
+    let (summary, failed, cancelled) = loop {
         let outcome = consume_stream(&state, project_id, &run_id, &task, &mut items, &mut reader);
-        let retry = outcome.failed && !ephemeral && !renewed && session_expired(&outcome.summary);
+        let retry = outcome.failed && !outcome.cancelled && !ephemeral && !renewed && session_expired(&outcome.summary);
         if !retry {
-            break (outcome.summary, outcome.failed);
+            break (outcome.summary, outcome.failed, outcome.cancelled);
         }
         renewed = true;
         let Ok(new_id) = renew_primary(&state, &bridge, project_id, &project, &api_key, &model, Some(&agent_id)) else {
-            break (outcome.summary, outcome.failed);
+            break (outcome.summary, outcome.failed, outcome.cancelled);
         };
-        let Ok(next) = open_task_stream(&bridge, &new_id, &prompt) else {
-            break (outcome.summary, outcome.failed);
+        let Ok(next) = open_task_stream(&bridge, &new_id, &prompt, false) else {
+            break (outcome.summary, outcome.failed, outcome.cancelled);
         };
         agent_id = new_id;
         remember_run_agent(&state, project_id, &run_id, &agent_id);
@@ -284,7 +291,9 @@ fn drive_run(
     };
 
     let summary_status = if failed { "error" } else { "done" };
-    let label = if failed {
+    let label = if cancelled {
+        "Stopped".into()
+    } else if failed {
         if summary.is_empty() { "Task failed".into() } else { trim_text(&summary, 180) }
     } else {
         "Task completed".into()
@@ -317,40 +326,59 @@ fn drive_run(
             Err(error) => eprintln!("checkpoint finish failed: {error}"),
         }
     }
-    release_busy(&state, project_id, &agent_id, ephemeral, &bridge);
+    // After a stop the bridge is gone and the next run resumes the agent on
+    // a new one, so this run must not touch the agent slot.
+    if !cancelled {
+        release_busy(&state, project_id, &agent_id, ephemeral, &bridge);
+    }
 }
 
 fn stop_task(state: &Shared, message: &Value) -> Result<Value, String> {
     let project_id = number_id(message.get("projectId"));
     let requested = message.get("runId").and_then(Value::as_str).unwrap_or("");
-    let reason = message.get("reason").and_then(Value::as_str).unwrap_or("Stopped from UI");
-    let target = {
+    let stop_all = message.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let targets = {
         let guard = state.lock().expect("coding agent state");
-        guard.runs.get(&project_id).and_then(|runs| {
-            if !requested.is_empty() {
-                runs.iter().find(|run| run.run_id == requested).map(clone_run_ids)
+        guard.runs.get(&project_id).map(|runs| {
+            if stop_all {
+                runs.iter().filter(|run| run.status == "working").map(clone_run_ids).collect::<Vec<_>>()
+            } else if !requested.is_empty() {
+                runs.iter().filter(|run| run.run_id == requested).map(clone_run_ids).collect()
             } else {
-                runs.iter().rev().find(|run| run.status == "working").map(clone_run_ids)
+                runs.iter().rev().find(|run| run.status == "working").map(clone_run_ids).into_iter().collect()
             }
-        })
+        }).unwrap_or_default()
     };
-    let Some(target) = target else {
-        return Ok(json!({ "ok": true }));
+    let working: Vec<RunIds> = targets.into_iter().filter(|run| run.status == "working").collect();
+    if working.is_empty() {
+        return Ok(json!({ "ok": true, "stopped": false, "message": "No coding task is running." }));
+    }
+    // Ending the bridge ends every run it hosts, so every working run is
+    // marked as stopped rather than reported as a failed stream.
+    let (bridge, stopped_count) = {
+        let mut guard = state.lock().expect("coding agent state");
+        let ids: Vec<String> = guard
+            .runs
+            .get(&project_id)
+            .map(|runs| runs.iter().filter(|run| run.status == "working").map(|run| run.run_id.clone()).collect())
+            .unwrap_or_default();
+        let count = ids.len();
+        guard.stop_requested.extend(ids);
+        guard.agents.remove(&project_id);
+        guard.force_send.insert(project_id);
+        guard.bridge_workspace = None;
+        (guard.bridge.take(), count)
     };
-    if target.status != "working" {
-        return Ok(json!({ "ok": true, "runId": target.run_id }));
+    if let Some(bridge) = bridge {
+        bridge.kill_tree();
     }
-    if let Some(sdk_run_id) = target.sdk_run_id {
-        let bridge = state.lock().expect("coding agent state").bridge.clone();
-        if let Some(bridge) = bridge {
-            let body = json!({ "runId": sdk_run_id, "agentId": target.agent_id });
-            if let Err(error) = bridge.post_json("SdkAgentService", "CancelRun", body) {
-                return Err(error);
-            }
-        }
-    }
-    let _ = reason;
-    Ok(json!({ "ok": true, "runId": target.run_id, "message": "Coding task stopped." }))
+    let spoken = if stopped_count > 1 { "Coding tasks stopped." } else { "Coding task stopped." };
+    Ok(json!({
+        "ok": true,
+        "stopped": true,
+        "runId": working.last().map(|run| run.run_id.clone()).unwrap_or_default(),
+        "message": spoken
+    }))
 }
 
 fn reset_agent(state: &Shared, message: &Value) -> Result<Value, String> {
@@ -508,8 +536,8 @@ fn renew_primary(
     Ok(agent_id)
 }
 
-fn open_task_stream(bridge: &SdkBridge, agent_id: &str, prompt: &str) -> Result<Box<dyn std::io::Read + Send>, String> {
-    match bridge.open_stream("SdkAgentService", "Send", send_body(agent_id, prompt, false)) {
+fn open_task_stream(bridge: &SdkBridge, agent_id: &str, prompt: &str, force: bool) -> Result<Box<dyn std::io::Read + Send>, String> {
+    match bridge.open_stream("SdkAgentService", "Send", send_body(agent_id, prompt, force)) {
         Ok(reader) => Ok(reader),
         Err(error) if error.to_lowercase().contains("active run") => {
             bridge.open_stream("SdkAgentService", "Send", send_body(agent_id, prompt, true))
@@ -541,6 +569,7 @@ fn session_expired(error: &str) -> bool {
 
 struct StreamOutcome {
     failed: bool,
+    cancelled: bool,
     summary: String,
 }
 
@@ -554,13 +583,19 @@ fn consume_stream(
 ) -> StreamOutcome {
     let mut summary = String::new();
     let mut failed = false;
+    let mut cancelled = false;
     loop {
         let frame = match read_frame(&mut **reader) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(error) => {
-                failed = true;
-                summary = format!("The coding stream stopped: {error}");
+                if stop_was_requested(state, project_id, run_id) {
+                    cancelled = true;
+                    summary = "Stopped.".into();
+                } else {
+                    failed = true;
+                    summary = format!("The coding stream stopped: {error}");
+                }
                 break;
             }
         };
@@ -595,9 +630,12 @@ fn consume_stream(
                 publish_ui(state, project_id, run_id, "working", task, items.clone(), None, "idle");
             }
         } else if let Some(result) = value.get("result") {
-            let status = result.get("status").map(status_name).unwrap_or_default();
-            failed = status.contains("ERROR") || status.contains("CANCEL") || status.contains("EXPIRED");
-            if failed {
+            let status = result.get("status").map(status_name).unwrap_or_default().to_uppercase();
+            cancelled = status.contains("CANCEL");
+            failed = !cancelled && (status.contains("ERROR") || status.contains("EXPIRED"));
+            if cancelled {
+                summary = "Stopped.".into();
+            } else if failed {
                 if status.contains("EXPIRED") {
                     summary = "session expired".into();
                 } else if let Some(message) = result_failure_text(result) {
@@ -610,7 +648,16 @@ fn consume_stream(
             }
         }
     }
-    StreamOutcome { failed, summary }
+    if !cancelled && stop_was_requested(state, project_id, run_id) {
+        cancelled = true;
+        failed = false;
+        summary = "Stopped.".into();
+    }
+    StreamOutcome { failed, cancelled, summary }
+}
+
+fn stop_was_requested(state: &Shared, _project_id: i64, run_id: &str) -> bool {
+    state.lock().expect("coding agent state").stop_requested.contains(run_id)
 }
 
 fn result_failure_text(result: &Value) -> Option<String> {
@@ -988,6 +1035,7 @@ fn remember_sdk_run(state: &Shared, project_id: i64, run_id: &str, sdk_run_id: &
 
 fn finish_record(state: &Shared, project_id: i64, run_id: &str) {
     let mut guard = state.lock().expect("coding agent state");
+    guard.stop_requested.remove(run_id);
     if let Some(run) = guard.runs.get_mut(&project_id).and_then(|runs| runs.iter_mut().find(|run| run.run_id == run_id)) {
         run.status = "idle".into();
     }
@@ -1031,6 +1079,24 @@ fn publish_ui(
     summary: Option<&str>,
     summary_status: &str,
 ) {
+    let activities: Vec<Value> = items.iter().map(|item| {
+        let activity_status = match item.status.as_str() {
+            "in_progress" => "running",
+            "error" => "error",
+            _ => "done",
+        };
+        let kind = match item.id.as_str() {
+            "thinking" => "thought",
+            "status" | "start" | "done" => "status",
+            _ => "tool",
+        };
+        json!({
+            "id": item.id,
+            "kind": kind,
+            "title": item.label,
+            "status": activity_status
+        })
+    }).collect();
     let item_values: Vec<Value> = items.into_iter().map(|item| json!({
         "id": item.id,
         "label": item.label,
@@ -1045,7 +1111,7 @@ fn publish_ui(
             "runId": run_id,
             "lastCommand": task,
             "items": item_values,
-            "activities": [],
+            "activities": activities,
             "lastCommandSummary": summary,
             "lastCommandSummaryStatus": summary_status
         }
@@ -1195,16 +1261,12 @@ fn prune_runs(state: &mut State, project_id: i64) {
 
 struct RunIds {
     run_id: String,
-    sdk_run_id: Option<String>,
-    agent_id: String,
     status: String,
 }
 
 fn clone_run_ids(run: &RunRecord) -> RunIds {
     RunIds {
         run_id: run.run_id.clone(),
-        sdk_run_id: run.sdk_run_id.clone(),
-        agent_id: run.agent_id.clone(),
         status: run.status.clone(),
     }
 }

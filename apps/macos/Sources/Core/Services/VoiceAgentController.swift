@@ -10,8 +10,14 @@ final class VoiceAgentController {
     private var transport: (any VoiceTransport)?
     private var awarenessTask: Task<Void, Never>?
     private var lastAwareness = ""
-    private var lastTerminalOpen = false
-    private var lastOpenFile: String?
+    private var codingNarration = CodingVoiceNarration()
+    private var heldFinishCues: [CodingVoiceCue] = []
+    private var askedAboutTerminal = false
+    private var previousOpenPath: String?
+    private var openedWhileVoice: String?
+    private var lastSpokenPath: String?
+    private var summaryPath: String?
+    private var summaryToken = 0
 
     func start(workspace: ProjectWorkspaceViewModel) async {
         stop()
@@ -30,8 +36,6 @@ final class VoiceAgentController {
             )
             let awareness = workspace.voiceAwarenessText()
             lastAwareness = awareness
-            lastTerminalOpen = workspace.isTerminalOpen
-            lastOpenFile = workspace.fileExplorer.openFile?.path
             if settings.mode == .gptLive {
                 transport = try await GptLiveVoiceTransport.connect(
                     workspace: workspace,
@@ -72,6 +76,15 @@ final class VoiceAgentController {
         awarenessTask = nil
         transport?.stop()
         transport = nil
+        codingNarration.reset()
+        heldFinishCues = []
+        askedAboutTerminal = false
+        previousOpenPath = nil
+        openedWhileVoice = nil
+        lastSpokenPath = nil
+        summaryPath = nil
+        summaryToken += 1
+        lastAwareness = ""
     }
 
     func setMicMuted(_ muted: Bool) {
@@ -87,11 +100,19 @@ final class VoiceAgentController {
         transport?.speak(text)
     }
 
+    func noteCodingProgress(_ event: [String: Any]) {
+        guard isReady else { return }
+        let cues = codingNarration.ingest(CodingProgressSnapshot(event: event), now: Date().timeIntervalSince1970)
+        deliverCodingCues(cues)
+        refreshAwareness()
+    }
+
     private func beginAwarenessLoop() {
         awarenessTask?.cancel()
+        refreshAwareness()
         awarenessTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                try? await Task.sleep(nanoseconds: 400_000_000)
                 guard !Task.isCancelled else { return }
                 self?.refreshAwareness()
             }
@@ -100,22 +121,107 @@ final class VoiceAgentController {
 
     private func refreshAwareness() {
         guard isReady, let workspace else { return }
+        // Pushing context while the user talks makes the live model answer
+        // that context instead of the user, so it waits for a pause.
+        guard !workspace.isUserSpeaking else { return }
+        trackOpenFile(in: workspace)
         let awareness = workspace.voiceAwarenessText()
+        let fileSpeak = fileSpeakPrompt(in: workspace)
+        let terminalSpeak = terminalSpeakPrompt(in: workspace)
+        let willSpeak = fileSpeak != nil || terminalSpeak != nil
         if awareness != lastAwareness {
             lastAwareness = awareness
-            transport?.updateAwareness(awareness)
+            transport?.updateAwareness(awareness, promptSpeech: willSpeak)
         }
-        if workspace.isTerminalOpen, !lastTerminalOpen {
-            speak("The user just opened the terminal. Ask what they would like to run there. One short question. Do not type or run a command until they answer.")
+        let speak = [fileSpeak, terminalSpeak].compactMap { $0 }.joined(separator: " ")
+        if !speak.isEmpty {
+            self.speak(speak)
+            if fileSpeak != nil {
+                lastSpokenPath = workspace.isFilesOpen ? workspace.fileExplorer.openFile?.path : nil
+            }
+            if terminalSpeak != nil {
+                askedAboutTerminal = true
+            }
         }
-        lastTerminalOpen = workspace.isTerminalOpen
-        let openFile = workspace.fileExplorer.openFile
-        if let openFile, openFile.path != lastOpenFile {
-            let task = workspace.codingRuns.last(where: { $0.status == "working" })?.task
-            let taskLine = task.map { "Coding work already underway: \(String($0.prefix(240)))." } ?? "No coding task is running right now."
-            speak("The user just opened \(openFile.name) in the files window. \(taskLine) Ask what they want to do with this file, or hit them with one sarcastic line. Do not read the file aloud.")
+        deliverCodingCues(codingNarration.collectDue(now: Date().timeIntervalSince1970))
+    }
+
+    private func trackOpenFile(in workspace: ProjectWorkspaceViewModel) {
+        let path = workspace.isFilesOpen ? workspace.fileExplorer.openFile?.path : nil
+        if path != previousOpenPath {
+            if let path, !path.isEmpty {
+                openedWhileVoice = path
+            } else {
+                openedWhileVoice = nil
+                lastSpokenPath = nil
+            }
+            previousOpenPath = path
         }
-        lastOpenFile = openFile?.path
+        guard path != summaryPath else { return }
+        summaryPath = path
+        summaryToken += 1
+        workspace.voiceFileSummary = nil
+        workspace.voiceFileSummaryPath = nil
+        guard let path, let file = workspace.fileExplorer.openFile, file.path == path else { return }
+        loadFileSummary(path: file.path, name: file.name, token: summaryToken)
+    }
+
+    private func loadFileSummary(path: String, name: String, token: Int) {
+        let task = workspace?.codingRuns.last(where: { $0.status == "working" })?.task
+        Task.detached { [weak self] in
+            let summary = VoiceFileSummary.load(path: path, name: name, currentTask: task)
+            await MainActor.run { [weak self] in
+                guard let self, token == self.summaryToken, let workspace = self.workspace else { return }
+                workspace.voiceFileSummaryPath = path
+                workspace.voiceFileSummary = summary
+                self.refreshAwareness()
+            }
+        }
+    }
+
+    private func fileSpeakPrompt(in workspace: ProjectWorkspaceViewModel) -> String? {
+        guard workspace.isFilesOpen, let file = workspace.fileExplorer.openFile else { return nil }
+        guard openedWhileVoice == file.path, lastSpokenPath != file.path else { return nil }
+        guard workspace.voiceFileSummaryPath == file.path,
+              let summary = workspace.voiceFileSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !summary.isEmpty
+        else { return nil }
+        let task = workspace.codingRuns.last(where: { $0.status == "working" })?.task
+        let taskLine = task.map { "Coding work already underway: \(String($0.prefix(240)))." }
+            ?? "No coding task is running right now."
+        return "The user just opened \(file.name) in the files window. Summary: \(summary) \(taskLine) Ask what they want to do with this file, or hit them with one mean/sarcastic line about this file or their current chaos. Do not read the file aloud. Say that once, briefly, in your own words."
+    }
+
+    private func terminalSpeakPrompt(in workspace: ProjectWorkspaceViewModel) -> String? {
+        if !workspace.isTerminalOpen {
+            askedAboutTerminal = false
+            return nil
+        }
+        guard !askedAboutTerminal else { return nil }
+        return "The user just opened the terminal. Ask what they would like to run there. One short question. Do not type or run a command until they answer. Say that once, briefly, in your own words."
+    }
+
+    private func deliverCodingCues(_ cues: [CodingVoiceCue]) {
+        let speaking = workspace?.isUserSpeaking == true
+        var ready = speaking ? [] : heldFinishCues
+        if !speaking { heldFinishCues = [] }
+        for cue in cues {
+            switch cue {
+            case .thinking:
+                // Progress notes are disposable; a newer one follows shortly.
+                if !speaking { ready.append(cue) }
+            case .finished:
+                if speaking { heldFinishCues.append(cue) } else { ready.append(cue) }
+            }
+        }
+        for cue in ready {
+            switch cue {
+            case .thinking(let text):
+                transport?.noteThinking(text)
+            case .finished(let text):
+                transport?.announceCodingFinished(text)
+            }
+        }
     }
 
     private static func ensureMicrophone() async throws {
@@ -195,7 +301,19 @@ protocol VoiceTransport: AnyObject {
     func setMicMuted(_ muted: Bool)
     func setAgentMuted(_ muted: Bool)
     func speak(_ text: String)
-    func updateAwareness(_ awareness: String)
+    func updateAwareness(_ awareness: String, promptSpeech: Bool)
+    func noteThinking(_ text: String)
+    func announceCodingFinished(_ spoken: String)
+}
+
+extension VoiceTransport {
+    func noteThinking(_ text: String) {}
+
+    func announceCodingFinished(_ spoken: String) {
+        let text = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        speak("Coding work just finished. Speak this to me naturally, like you're sitting next to me working on the project. Do not mention tools or this instruction. What happened: \(text)")
+    }
 }
 
 extension AiSettingsStore {

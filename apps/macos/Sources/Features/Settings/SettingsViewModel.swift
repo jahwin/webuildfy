@@ -156,12 +156,14 @@ final class SettingsViewModel {
     func setUiSoundsMuted(_ muted: Bool) {
         uiSoundsMuted = muted
         UiSoundsPreferences.isMuted = muted
+        UiSounds.applyPreferences()
         savedMessage = nil
     }
 
     func setUiSoundsVolume(_ volume: Double) {
         uiSoundsVolume = volume
         UiSoundsPreferences.volume = volume
+        UiSounds.applyPreferences()
         savedMessage = nil
     }
 

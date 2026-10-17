@@ -17,6 +17,9 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     private var stopped = false
     private var inputRevision = 0
     private var transcript: [(role: String, text: String)] = []
+    private var stopCheckTask: Task<Void, Never>?
+    private var handledStopRevision = -1
+    private var lastStopReply: (text: String, at: Date)?
 
     static func connect(
         workspace: ProjectWorkspaceViewModel,
@@ -56,6 +59,8 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
 
     func stop() {
         stopped = true
+        stopCheckTask?.cancel()
+        stopCheckTask = nil
         finishOffer(.failure(VoiceAgentError("Voice session closed.")))
         if readyContinuation != nil {
             readyContinuation?.resume(throwing: VoiceAgentError("Voice session closed."))
@@ -88,8 +93,41 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         ])
     }
 
-    func updateAwareness(_ awareness: String) {
+    func updateAwareness(_ awareness: String, promptSpeech: Bool) {
         self.awareness = awareness
+        let trimmed = awareness.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let lead = promptSpeech
+            ? "Workspace awareness update. These facts are current. A separate note tells you to speak once."
+            : "Workspace awareness update. Do not speak about this unless the user asks."
+        sendSideband([
+            "type": "session.thinking.append",
+            "event_id": "aware_\(UUID().uuidString)",
+            "delegation_id": NSNull(),
+            "content": String("\(lead)\n\(trimmed)".prefix(3500)),
+        ])
+    }
+
+    func noteThinking(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sendSideband([
+            "type": "session.thinking.append",
+            "event_id": "think_\(UUID().uuidString)",
+            "delegation_id": NSNull(),
+            "content": String(trimmed.prefix(1500)),
+        ])
+    }
+
+    func announceCodingFinished(_ spoken: String) {
+        let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sendSideband([
+            "type": "session.commentary.append",
+            "event_id": "done_\(UUID().uuidString)",
+            "delegation_id": NSNull(),
+            "content": String(trimmed.prefix(1500)),
+        ])
     }
 
     private func finishOffer(_ result: Result<String, Error>) {
@@ -302,9 +340,64 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         transcript.append((role, delta))
         if transcript.count > 400 { transcript.removeFirst(transcript.count - 400) }
         workspace.appendVoiceTranscript(role: role, text: delta)
+        if role == "user" { scheduleStopCheck() }
+    }
+
+    /// The live model sometimes answers "stopped" without delegating, and a
+    /// delegation is dropped when more speech arrives. A spoken stop is acted
+    /// on directly once the user pauses.
+    private func scheduleStopCheck() {
+        stopCheckTask?.cancel()
+        let revision = inputRevision
+        stopCheckTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled, let self, !self.stopped, self.inputRevision == revision,
+                  self.handledStopRevision != revision,
+                  self.workspace.codingRuns.contains(where: { $0.status == "working" })
+            else { return }
+            guard let reply = await self.stopCodingIfAsked(revision: revision) else { return }
+            self.sendSideband([
+                "type": "session.commentary.append",
+                "event_id": "stop_\(UUID().uuidString)",
+                "delegation_id": NSNull(),
+                "content": "The user asked to stop the coding agent and it is done. Confirm it briefly: \(reply)",
+            ])
+        }
+    }
+
+    private func stopCodingIfAsked(revision: Int) async -> String? {
+        let utterance = latestUserUtterance()
+        let previewRunning = workspace.previewComputerUse?.phase == .running
+        guard VoiceStopIntent.asksToStopCoding(utterance, previewIsRunning: previewRunning) else { return nil }
+        guard workspace.codingRuns.contains(where: { $0.status == "working" }) else {
+            if let last = lastStopReply, Date().timeIntervalSince(last.at) < 10 { return last.text }
+            return nil
+        }
+        handledStopRevision = revision
+        let reply = await workspace.executeVoiceTool(name: "stopCodingTask", arguments: [:])
+        lastStopReply = (reply, Date())
+        return reply
+    }
+
+    private func latestUserUtterance() -> String {
+        var parts: [String] = []
+        for entry in transcript.reversed() {
+            if entry.role != "user" { break }
+            parts.append(entry.text)
+        }
+        return parts.reversed().joined()
     }
 
     private func runDelegation(id: String, transcript snapshot: [(role: String, text: String)], revision: Int) async {
+        if let reply = await stopCodingIfAsked(revision: inputRevision) {
+            sendSideband([
+                "type": "session.commentary.append",
+                "event_id": "result_\(UUID().uuidString)",
+                "delegation_id": id,
+                "content": reply,
+            ])
+            return
+        }
         sendSideband([
             "type": "session.thinking.append",
             "event_id": "think_\(UUID().uuidString)",
