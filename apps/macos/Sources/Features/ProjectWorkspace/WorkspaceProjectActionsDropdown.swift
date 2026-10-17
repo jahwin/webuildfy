@@ -30,8 +30,8 @@ struct WorkspaceProjectActionsDropdown: View {
             showsChevron: true,
             chevronOpen: isOpen,
             badge: runningActionsCount > 0 ? runningActionsCount : nil,
-            badgeForeground: runningBadgeText,
-            badgeBackground: runningBadgeBackground
+            badgeForeground: StarterTheme.purpleSoft,
+            badgeBackground: StarterTheme.violet.opacity(0.18)
         ) {
             isOpen.toggle()
         }

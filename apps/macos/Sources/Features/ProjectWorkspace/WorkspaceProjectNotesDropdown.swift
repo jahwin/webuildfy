@@ -29,8 +29,8 @@ struct WorkspaceProjectNotesDropdown: View {
             showsChevron: true,
             chevronOpen: isOpen,
             badge: viewModel.projectNotes.isEmpty ? nil : viewModel.projectNotes.count,
-            badgeForeground: amberText,
-            badgeBackground: amber.opacity(0.22)
+            badgeForeground: StarterTheme.purpleSoft,
+            badgeBackground: StarterTheme.violet.opacity(0.18)
         ) {
             isOpen.toggle()
         }

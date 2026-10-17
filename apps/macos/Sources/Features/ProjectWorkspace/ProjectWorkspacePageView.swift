@@ -5,6 +5,9 @@ struct ProjectWorkspacePageView: View {
     let projectId: Int
 
     @State private var viewModel: ProjectWorkspaceViewModel
+    @AppStorage("workspace.tabsSidebarExpanded") private var isTabSidebarExpanded = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     @State private var previewSize = CGSize(width: 1280, height: 800)
 
     init(projectId: Int) {
@@ -40,77 +43,28 @@ struct ProjectWorkspacePageView: View {
 
     private var workspaceContent: some View {
         VStack(spacing: 0) {
-            ProjectWorkspaceBrowserChrome(viewModel: viewModel)
+            ProjectWorkspaceBrowserChrome(viewModel: viewModel, isSidebarExpanded: $isTabSidebarExpanded)
                 .zIndex(1)
 
-            ProjectWorkspacePreviewArea(viewModel: viewModel)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(key: WorkspacePreviewSizeKey.self, value: proxy.size)
-                }
-            }
-            .onPreferenceChange(WorkspacePreviewSizeKey.self) { size in
-                if size.width > 1, size.height > 1 {
-                    previewSize = size
-                }
-            }
-            .overlay(alignment: .topLeading) {
-                if viewModel.isFilesOpen, let project = viewModel.project {
-                    WorkspaceFileExplorerPanel(
-                        model: viewModel.fileExplorer,
-                        project: project,
-                        isHiddenForCapture: viewModel.isCaptureMode || viewModel.hidesFloatingPanelsForVisualCapture,
-                        previewSize: previewSize,
-                        onClose: { viewModel.isFilesOpen = false },
-                        onAddContext: { viewModel.addAgentContext($0) }
-                    )
-                }
-            }
-            .overlay {
-                GeometryReader { proxy in
-                    ZStack {
-                        if viewModel.isProgressPanelVisible, !viewModel.isCaptureMode {
-                            WorkspaceCodingAgentPanel(viewModel: viewModel, bounds: proxy.size)
-                                .opacity(viewModel.hidesFloatingPanelsForVisualCapture ? 0 : 1)
-                                .allowsHitTesting(!viewModel.hidesFloatingPanelsForVisualCapture)
-                                .accessibilityHidden(viewModel.hidesFloatingPanelsForVisualCapture)
-                                .animation(nil, value: viewModel.hidesFloatingPanelsForVisualCapture)
+            HStack(spacing: 0) {
+                ProjectWorkspaceTabSidebar(viewModel: viewModel, isExpanded: isTabSidebarExpanded)
+                    .frame(width: isTabSidebarExpanded ? 232 : 56)
+                VStack(spacing: 0) {
+                    workspacePreview
+
+                    if viewModel.isCodingChatVisible {
+                        WorkspaceCodingChatBar(viewModel: viewModel)
+                    }
+
+                    if viewModel.isTranscriptOpen {
+                        VoiceTranscriptBar(turns: viewModel.voiceTranscript) {
+                            viewModel.isTranscriptOpen = false
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .overlay(alignment: .topLeading) {
-                if viewModel.isSkillsOpen {
-                    WorkspaceCodingSkillsPanel(
-                        viewModel: viewModel,
-                        bounds: previewSize,
-                        offsetLeft: viewModel.isFilesOpen ? 304 : 0,
-                        isHiddenForCapture: viewModel.isCaptureMode || viewModel.hidesFloatingPanelsForVisualCapture
-                    )
-                }
-            }
-            .overlayPreferenceValue(CodingAgentAnchorKey.self) { anchor in
-                GeometryReader { proxy in
-                    if let handoff = viewModel.visualHandoff {
-                        WorkspaceVisualHandoffOverlay(
-                            state: handoff,
-                            targetFrame: anchor.map { proxy[$0] } ?? .zero
-                        )
-                    }
-                }
-                .allowsHitTesting(false)
-            }
-
-            if viewModel.isCodingChatVisible {
-                WorkspaceCodingChatBar(viewModel: viewModel)
-            }
-
-            if viewModel.isTranscriptOpen {
-                VoiceTranscriptBar(turns: viewModel.voiceTranscript) {
-                    viewModel.isTranscriptOpen = false
-                }
-            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isTabSidebarExpanded)
             ProjectWorkspaceBottomBar(viewModel: viewModel) {
                 endSession()
             }
@@ -217,6 +171,67 @@ struct ProjectWorkspacePageView: View {
             }
         }
         .animation(.easeOut(duration: 0.16), value: viewModel.isLastCommandOpen)
+    }
+
+    private var workspacePreview: some View {
+        ProjectWorkspacePreviewArea(viewModel: viewModel)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: WorkspacePreviewSizeKey.self, value: proxy.size)
+            }
+        }
+        .onPreferenceChange(WorkspacePreviewSizeKey.self) { size in
+            if size.width > 1, size.height > 1 {
+                previewSize = size
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if viewModel.isFilesOpen, let project = viewModel.project {
+                WorkspaceFileExplorerPanel(
+                    model: viewModel.fileExplorer,
+                    project: project,
+                    isHiddenForCapture: viewModel.isCaptureMode || viewModel.hidesFloatingPanelsForVisualCapture,
+                    previewSize: previewSize,
+                    onClose: { viewModel.isFilesOpen = false },
+                    onAddContext: { viewModel.addAgentContext($0) }
+                )
+            }
+        }
+        .overlay {
+            GeometryReader { proxy in
+                ZStack {
+                    if viewModel.isProgressPanelVisible, !viewModel.isCaptureMode {
+                        WorkspaceCodingAgentPanel(viewModel: viewModel, bounds: proxy.size)
+                            .opacity(viewModel.hidesFloatingPanelsForVisualCapture ? 0 : 1)
+                            .allowsHitTesting(!viewModel.hidesFloatingPanelsForVisualCapture)
+                            .accessibilityHidden(viewModel.hidesFloatingPanelsForVisualCapture)
+                            .animation(nil, value: viewModel.hidesFloatingPanelsForVisualCapture)
+                    }
+                }
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if viewModel.isSkillsOpen {
+                WorkspaceCodingSkillsPanel(
+                    viewModel: viewModel,
+                    bounds: previewSize,
+                    offsetLeft: viewModel.isFilesOpen ? 304 : 0,
+                    isHiddenForCapture: viewModel.isCaptureMode || viewModel.hidesFloatingPanelsForVisualCapture
+                )
+            }
+        }
+        .overlayPreferenceValue(CodingAgentAnchorKey.self) { anchor in
+            GeometryReader { proxy in
+                if let handoff = viewModel.visualHandoff {
+                    WorkspaceVisualHandoffOverlay(
+                        state: handoff,
+                        targetFrame: anchor.map { proxy[$0] } ?? .zero
+                    )
+                }
+            }
+            .allowsHitTesting(false)
+        }
     }
 
     private var loadingState: some View {

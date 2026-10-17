@@ -4,20 +4,7 @@ import SwiftUI
 enum WorkspaceFooterToolTone {
     case device, actions, notes, progress, chat, plan, git, terminal, files, capture
 
-    var accent: Color {
-        switch self {
-        case .device: Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255)
-        case .actions: Color(red: 250 / 255, green: 204 / 255, blue: 21 / 255)
-        case .notes: Color(red: 244 / 255, green: 114 / 255, blue: 182 / 255)
-        case .progress: StarterTheme.purpleSoft
-        case .chat: Color(red: 129 / 255, green: 140 / 255, blue: 248 / 255)
-        case .plan: Color(red: 34 / 255, green: 211 / 255, blue: 238 / 255)
-        case .git: Color(red: 251 / 255, green: 146 / 255, blue: 60 / 255)
-        case .terminal: Color(red: 163 / 255, green: 230 / 255, blue: 53 / 255)
-        case .files: Color(red: 96 / 255, green: 165 / 255, blue: 250 / 255)
-        case .capture: Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255)
-        }
-    }
+    var accent: Color { StarterTheme.purpleSoft }
 }
 
 struct WorkspaceFooterToolButton: View {
@@ -29,12 +16,12 @@ struct WorkspaceFooterToolButton: View {
     var showsChevron = false
     var chevronOpen = false
     var badge: Int?
-    var badgeForeground = Color(red: 253 / 255, green: 186 / 255, blue: 116 / 255)
-    var badgeBackground = Color(red: 251 / 255, green: 146 / 255, blue: 60 / 255).opacity(0.22)
+    var badgeForeground = StarterTheme.purpleSoft
+    var badgeBackground = StarterTheme.violet.opacity(0.18)
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {}
+        Button(action: action) { Text(title) }
             .buttonStyle(
                 WorkspaceFooterToolButtonStyle(
                     title: title,
@@ -98,106 +85,82 @@ private struct WorkspaceFooterToolButtonBody: View {
     @State private var isHovering = false
 
     var body: some View {
-        HStack(spacing: 6.4) {
-            WorkspaceChromeSymbol(systemImage: systemImage, size: 14, weight: .medium)
-                .foregroundStyle(tone.accent.opacity(isActive || isHovering ? 1 : 0.85))
-                .scaleEffect(iconScale)
-
+        HStack(spacing: 7) {
+            WorkspaceChromeSymbol(systemImage: systemImage, size: 13)
+                .foregroundStyle(isActive || emphasized ? tone.accent : Color.white.opacity(0.65))
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(0.11)
+                .font(.system(size: 11, weight: isActive ? .semibold : .medium))
                 .lineLimit(1)
-
+                .truncationMode(.middle)
+                .frame(maxWidth: 120)
             if let badge, badge > 0 {
-                Text("\(badge)")
-                    .font(.system(size: 9, weight: .bold))
+                Text(badge > 999 ? "999+" : "\(badge)")
+                    .font(.system(size: 9, weight: .semibold))
+                    .monospacedDigit()
                     .foregroundStyle(badgeForeground)
-                    .frame(minWidth: 16, minHeight: 16)
-                    .padding(.horizontal, 4)
-                    .background {
-                        Capsule().fill(badgeBackground)
-                    }
+                    .padding(.horizontal, 5)
+                    .frame(minWidth: 17, minHeight: 17)
+                    .background(Capsule().fill(badgeBackground))
             }
-
             if showsChevron {
-                WorkspaceChromeSymbol(systemImage: "chevron.down", size: 12, weight: .medium)
-                    .opacity(0.7)
+                WorkspaceChromeSymbol(systemImage: "chevron.down", size: 8)
+                    .foregroundStyle(StarterTheme.mutedText)
                     .rotationEffect(.degrees(chevronOpen ? 180 : 0))
             }
         }
-        .foregroundStyle(labelColor)
-        .padding(.horizontal, 11.2)
-        .padding(.vertical, 9)
-        .background { buttonFill }
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: 1)
+        .foregroundStyle(isActive ? StarterTheme.foreground : Color.white.opacity(isHovering ? 0.9 : 0.65))
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+        .background {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isActive ? StarterTheme.violet.opacity(0.18) : Color.white.opacity(isHovering ? 0.06 : 0.025))
         }
-        .shadow(color: hoverShadow, radius: isHovering && !isActive && !isPressed ? 6 : 0, y: isHovering && !isActive && !isPressed ? 4 : 0)
-        .shadow(color: activeGlow, radius: isActive ? 7 : 0, y: 0)
-        .offset(y: lift)
-        .animation(motion, value: isHovering)
-        .animation(motion, value: isPressed)
-        .animation(.easeInOut(duration: 0.15), value: chevronOpen)
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(isActive ? StarterTheme.purpleSoft.opacity(0.28) : Color.white.opacity(isHovering ? 0.1 : 0.04), lineWidth: 1)
+        }
+        .opacity(isPressed ? 0.65 : 1)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isHovering)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isActive)
         .onHover { isHovering = $0 }
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
+}
 
-    private var motion: Animation? {
-        reduceMotion ? nil : .easeInOut(duration: 0.18)
+private struct WorkspaceChromeButtonStyle: ButtonStyle {
+    var isActive = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        WorkspaceChromeButtonBody(label: configuration.label, isActive: isActive, isPressed: configuration.isPressed)
     }
+}
 
-    private var iconScale: CGFloat {
-        guard !reduceMotion, isHovering, !isPressed else { return 1 }
-        return 1.08
-    }
+private struct WorkspaceChromeButtonBody: View {
+    let label: ButtonStyleConfiguration.Label
+    let isActive: Bool
+    let isPressed: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovering = false
 
-    private var lift: CGFloat {
-        guard !reduceMotion else { return 0 }
-        if isPressed { return 0 }
-        return isHovering && !isActive ? -1 : 0
-    }
-
-    private var labelColor: Color {
-        if isActive || isHovering || emphasized { return .white }
-        return Color.white.opacity(0.78)
-    }
-
-    private var borderColor: Color {
-        if isActive { return tone.accent.opacity(0.55) }
-        if isHovering || emphasized { return tone.accent.opacity(isHovering ? 0.4 : 0.45) }
-        return Color.white.opacity(0.09)
-    }
-
-    private var hoverShadow: Color {
-        isHovering && !isActive ? tone.accent.opacity(0.55) : .clear
-    }
-
-    private var activeGlow: Color {
-        isActive ? tone.accent.opacity(0.5) : .clear
-    }
-
-    private var buttonFill: some View {
-        let top = isActive ? 0.28 : (isHovering ? 0.16 : 0.06)
-        let bottom = isActive ? 0.14 : (isHovering ? 0.06 : 0.02)
-        return RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(Color.white.opacity(isHovering || isActive ? 0.04 : 0.03))
-            .overlay {
+    var body: some View {
+        label
+            .foregroundStyle(isActive ? StarterTheme.purpleSoft : StarterTheme.foreground.opacity(0.7))
+            .frame(width: 30, height: 30)
+            .background {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [tone.accent.opacity(top), tone.accent.opacity(bottom)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
+                    .fill(isActive ? StarterTheme.violet.opacity(0.18) : Color.white.opacity(isHovering && isEnabled ? 0.07 : 0))
             }
-            .overlay(alignment: .top) {
-                if isActive {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-                        .mask(alignment: .top) { Rectangle().frame(height: 1) }
-                }
-            }
+            .opacity(!isEnabled ? 0.3 : (isPressed ? 0.6 : 1))
+            .onHover { isHovering = $0 }
+    }
+}
+
+private struct WorkspaceToolbarDivider: View {
+    var body: some View {
+        Rectangle().fill(StarterTheme.cardBorder).frame(width: 1, height: 20).padding(.horizontal, 4)
+            .accessibilityHidden(true)
     }
 }
 
@@ -215,25 +178,18 @@ struct WorkspaceChromeSymbol: View {
 }
 
 private enum WorkspaceBrowserChromeMetrics {
-    static let chrome = Color(red: 5 / 255, green: 5 / 255, blue: 5 / 255)
+    static let chrome = StarterTheme.background
     static let preview = Color(red: 17 / 255, green: 17 / 255, blue: 17 / 255)
     static let hairline = Color.white.opacity(0.08)
-    static let tabHeight: CGFloat = 36
-    static let chromeIconSize: CGFloat = 13
-    static let controlSize: CGFloat = 22
-    static let joinRadius: CGFloat = 7
-    static let bottomPad: CGFloat = 4
 }
 
 struct ProjectWorkspaceBrowserChrome: View {
     @Bindable var viewModel: ProjectWorkspaceViewModel
+    @Binding var isSidebarExpanded: Bool
     @FocusState private var urlFieldFocused: Bool
     @State private var isURLFocused = false
     @State private var urlDraft = ""
     @State private var addressHighlightIndex = -1
-    @State private var draggingTabId: String?
-    @State private var dropHint: WorkspaceTabDropHint?
-    @State private var tabFrames: [String: CGRect] = [:]
 
     var body: some View {
         chromeRow
@@ -246,144 +202,38 @@ struct ProjectWorkspaceBrowserChrome: View {
     }
 
     private var chromeRow: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            HStack(spacing: 3) {
-                chromeNavButton(systemImage: "arrow.left", disabled: viewModel.activeTab?.canGoBack != true) {
-                    viewModel.goBack()
-                }
-                chromeNavButton(systemImage: "arrow.right", disabled: viewModel.activeTab?.canGoForward != true) {
-                    viewModel.goForward()
-                }
-                chromeNavButton(systemImage: "arrow.clockwise", disabled: viewModel.activeTab?.url == nil) {
-                    viewModel.reloadActiveTab()
-                }
-                chromeNavButton(systemImage: "arrow.up.right.square", disabled: viewModel.activeTab?.url == nil) {
-                    viewModel.openActiveTabExternally()
-                }
-            }
-            .padding(.bottom, WorkspaceBrowserChromeMetrics.bottomPad + 5.5)
-
-            tabStrip
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            urlField
-                .frame(maxWidth: .infinity)
-                .padding(.bottom, WorkspaceBrowserChromeMetrics.bottomPad + 2)
-
-            HStack(spacing: 0) {
+        HStack(spacing: 10) {
+            HStack(spacing: 2) {
                 chromeIconButton(
-                    systemImage: "network",
-                    isActive: viewModel.isNetworkPresented,
-                    activeColor: Color(red: 147 / 255, green: 197 / 255, blue: 253 / 255),
-                    badge: viewModel.networkEntries.count
-                ) {
-                    viewModel.presentNetwork()
-                }
+                    systemImage: "sidebar.left",
+                    isActive: isSidebarExpanded,
+                    title: isSidebarExpanded ? "Collapse tabs sidebar" : "Expand tabs sidebar"
+                ) { isSidebarExpanded.toggle() }
+                WorkspaceToolbarDivider()
+                chromeNavButton(systemImage: "arrow.left", title: "Back", disabled: viewModel.activeTab?.canGoBack != true) { viewModel.goBack() }
+                chromeNavButton(systemImage: "arrow.right", title: "Forward", disabled: viewModel.activeTab?.canGoForward != true) { viewModel.goForward() }
+                chromeNavButton(systemImage: "arrow.clockwise", title: "Reload preview", disabled: viewModel.activeTab?.url == nil) { viewModel.reloadActiveTab() }
+            }
+            urlField.frame(maxWidth: .infinity)
+            HStack(spacing: 4) {
                 chromeIconButton(
                     systemImage: viewModel.activeTab?.isBookmarked == true ? "star.fill" : "star",
                     isActive: viewModel.activeTab?.isBookmarked == true,
                     isEnabled: viewModel.activeTab?.isPrimary != true && viewModel.activeTab?.url != nil,
-                    activeColor: Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255)
-                ) {
-                    viewModel.toggleBookmark()
-                }
-                chromeIconButton(
-                    systemImage: "gearshape",
-                    isActive: viewModel.isSettingsPresented,
-                    activeColor: Color(red: 196 / 255, green: 181 / 255, blue: 253 / 255)
-                ) {
-                    viewModel.isSettingsPresented = true
+                    title: viewModel.activeTab?.isBookmarked == true ? "Remove bookmark" : "Bookmark tab"
+                ) { viewModel.toggleBookmark() }
+                chromeNavButton(systemImage: "arrow.up.right.square", title: "Open in browser", disabled: viewModel.activeTab?.url == nil) { viewModel.openActiveTabExternally() }
+                WorkspaceToolbarDivider()
+                chromeIconButton(systemImage: "network", isActive: viewModel.isNetworkPresented, title: "Network requests", badge: viewModel.networkEntries.count) {
+                    viewModel.presentNetwork()
                 }
             }
-            .padding(.bottom, WorkspaceBrowserChromeMetrics.bottomPad + 5.5)
         }
-        .padding(.top, 4)
         .padding(.leading, WindowChromeMetrics.projectWorkspaceChromeLeadingInset)
-        .padding(.trailing, 12)
-        .frame(maxWidth: .infinity, alignment: .bottom)
-    }
-
-    private var tabStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(alignment: .bottom, spacing: 3) {
-                ForEach(viewModel.previewTabs) { tab in
-                    WorkspaceBrowserTab(
-                        tab: tab,
-                        isActive: tab.id == viewModel.activeTabId,
-                        canClose: !tab.isBookmarked && viewModel.previewTabs.count > 1,
-                        canDrag: viewModel.previewTabs.count > 1,
-                        isDragging: draggingTabId == tab.id,
-                        dropEdge: dropEdge(for: tab.id),
-                        onSelect: { viewModel.selectTab(tab.id) },
-                        onClose: { viewModel.closeTab(tab.id) },
-                        onDragChanged: { point in
-                            if draggingTabId != tab.id {
-                                startTabDrag(tab.id)
-                            }
-                            updateTabDrag(at: point)
-                        },
-                        onDragEnded: { endTabDrag() }
-                    )
-                }
-
-                Button {
-                    viewModel.addTab()
-                } label: {
-                    WorkspaceChromeSymbol(systemImage: "plus", size: 14, weight: .semibold)
-                        .foregroundStyle(Color.white.opacity(0.82))
-                        .frame(width: WorkspaceBrowserChromeMetrics.tabHeight, height: WorkspaceBrowserChromeMetrics.tabHeight)
-                        .background {
-                            UnevenRoundedRectangle(topLeadingRadius: 6, topTrailingRadius: 6)
-                                .fill(Color.white.opacity(0.06))
-                        }
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, WorkspaceBrowserChromeMetrics.joinRadius)
-            .onPreferenceChange(WorkspaceTabFrameKey.self) { tabFrames = $0 }
-        }
-        .scrollIndicators(.hidden)
-        .scrollDisabled(draggingTabId != nil)
-        .frame(height: WorkspaceBrowserChromeMetrics.tabHeight)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func dropEdge(for tabId: String) -> WorkspaceTabDropEdge {
-        guard draggingTabId != nil,
-              dropHint?.tabId == tabId,
-              draggingTabId != tabId
-        else { return .none }
-        return dropHint?.placeAfter == true ? .after : .before
-    }
-
-    private func startTabDrag(_ tabId: String) {
-        draggingTabId = tabId
-        viewModel.selectTab(tabId)
-        NSCursor.closedHand.set()
-    }
-
-    private func updateTabDrag(at location: CGPoint) {
-        guard draggingTabId != nil else { return }
-        NSCursor.closedHand.set()
-        guard let target = tabFrames.min(by: { lhs, rhs in
-            abs(lhs.value.midX - location.x) < abs(rhs.value.midX - location.x)
-        }), target.key != draggingTabId else {
-            dropHint = nil
-            return
-        }
-        let placeAfter = location.x > target.value.midX
-        dropHint = WorkspaceTabDropHint(tabId: target.key, placeAfter: placeAfter)
-    }
-
-    private func endTabDrag() {
-        if let fromId = draggingTabId, let hint = dropHint {
-            withAnimation(.easeOut(duration: 0.16)) {
-                viewModel.reorderTabs(fromId: fromId, toId: hint.tabId, placeAfter: hint.placeAfter)
-            }
-        }
-        draggingTabId = nil
-        dropHint = nil
-        NSCursor.arrow.set()
+        .padding(.trailing, 14)
+        .padding(.top, 7)
+        .padding(.bottom, 9)
+        .background(StarterTheme.cardBackground)
     }
 
     private var addressSuggestions: [PreviewAddressSuggestion] {
@@ -421,6 +271,7 @@ struct ProjectWorkspaceBrowserChrome: View {
                 )
             )
                 .textFieldStyle(.plain)
+                .accessibilityLabel("Preview address")
                 .font(.system(size: 13))
                 .foregroundStyle(Color.white.opacity(0.9))
                 .padding(.leading, 8)
@@ -446,16 +297,16 @@ struct ProjectWorkspaceBrowserChrome: View {
                     closeAddressField()
                 }
         }
-        .frame(height: 32)
+        .frame(height: 34)
         .frame(minWidth: 128)
         .background {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(0.06))
+                .fill(StarterTheme.background)
                 .overlay {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(
                             isURLFocused
-                                ? Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.8)
+                                ? StarterTheme.purpleSoft.opacity(0.55)
                                 : Color.white.opacity(0.12),
                             lineWidth: 1
                         )
@@ -497,71 +348,202 @@ struct ProjectWorkspaceBrowserChrome: View {
         }
     }
 
-    private func chromeNavButton(systemImage: String, disabled: Bool, action: @escaping () -> Void = {}) -> some View {
+    private func chromeNavButton(systemImage: String, title: String, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            WorkspaceChromeSymbol(
-                systemImage: systemImage,
-                size: WorkspaceBrowserChromeMetrics.chromeIconSize
-            )
-                .frame(
-                    width: WorkspaceBrowserChromeMetrics.controlSize,
-                    height: WorkspaceBrowserChromeMetrics.controlSize
-                )
-                .foregroundStyle(Color.white.opacity(disabled ? 0.46 : 0.74))
-                .background {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(disabled ? 0.03 : 0.001))
-                }
+            WorkspaceChromeSymbol(systemImage: systemImage, size: 13)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceChromeButtonStyle())
         .disabled(disabled)
+        .help(title)
+        .accessibilityLabel(title)
     }
 
     private func chromeIconButton(
         systemImage: String,
         isActive: Bool,
         isEnabled: Bool = true,
-        activeColor: Color,
+        title: String,
         badge: Int = 0,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            ZStack(alignment: .topTrailing) {
-                WorkspaceChromeSymbol(
-                    systemImage: systemImage,
-                    size: WorkspaceBrowserChromeMetrics.chromeIconSize
-                )
-                    .frame(
-                        width: WorkspaceBrowserChromeMetrics.controlSize,
-                        height: WorkspaceBrowserChromeMetrics.controlSize
-                    )
-                    .foregroundStyle(
-                        isActive
-                            ? activeColor
-                            : Color.white.opacity(isEnabled ? 0.74 : 0.46)
-                    )
-                    .background {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(
-                                isActive
-                                    ? Color.white.opacity(0.08)
-                                    : Color.white.opacity(isEnabled ? 0.04 : 0.03)
-                            )
-                    }
-                if badge > 0 {
-                    Text(badge > 99 ? "99+" : "\(badge)")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 3)
-                        .frame(minWidth: 12, minHeight: 12)
-                        .background(Capsule().fill(Color(red: 59 / 255, green: 130 / 255, blue: 246 / 255)))
-                        .offset(x: 4, y: -2)
-                }
+            WorkspaceChromeSymbol(systemImage: systemImage, size: 13)
+        }
+        .buttonStyle(WorkspaceChromeButtonStyle(isActive: isActive))
+        .overlay(alignment: .topTrailing) {
+            if badge > 0 {
+                Circle().fill(StarterTheme.purpleSoft).frame(width: 5, height: 5).padding(3)
+                    .allowsHitTesting(false)
             }
         }
-        .buttonStyle(.plain)
         .disabled(!isEnabled)
+        .help(badge > 0 ? "\(title) (\(badge))" : title)
+        .accessibilityLabel(title)
+        .accessibilityValue(badge > 0 ? "\(badge)" : "")
     }
+
+}
+
+struct ProjectWorkspaceTabSidebar: View {
+    @Bindable var viewModel: ProjectWorkspaceViewModel
+    let isExpanded: Bool
+    @State private var draggingTabId: String?
+    @State private var dropHint: WorkspaceTabDropHint?
+    @State private var tabFrames: [String: CGRect] = [:]
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if isExpanded {
+                HStack(spacing: 10) {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(StarterTheme.purpleSoft)
+                        .frame(width: 34, height: 34)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(StarterTheme.violet.opacity(0.12)))
+                    Text(viewModel.displayProjectName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(StarterTheme.foreground)
+                        .lineLimit(1)
+                        .help(viewModel.displayProjectName)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 18)
+                .padding(.bottom, 20)
+            }
+
+            HStack {
+                if isExpanded {
+                    Text("Tabs")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(StarterTheme.mutedText)
+                    Text("\(viewModel.previewTabs.count)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(StarterTheme.purpleSoft)
+                    Spacer()
+                }
+                Button { viewModel.addTab() } label: {
+                    WorkspaceChromeSymbol(systemImage: "plus", size: 13)
+                }
+                .buttonStyle(WorkspaceChromeButtonStyle())
+                .help("New tab")
+                .accessibilityLabel("New tab")
+            }
+            .padding(.horizontal, isExpanded ? 16 : 13)
+            .padding(.top, isExpanded ? 0 : 12)
+            .padding(.bottom, 8)
+
+            ScrollViewReader { scroll in
+                ScrollView(.vertical) {
+                    VStack(spacing: 5) {
+                        ForEach(viewModel.previewTabs) { tab in
+                            WorkspaceBrowserTab(
+                                tab: tab,
+                                isExpanded: isExpanded,
+                                isActive: tab.id == viewModel.activeTabId,
+                                canClose: !tab.isBookmarked && viewModel.previewTabs.count > 1,
+                                canDrag: viewModel.previewTabs.count > 1,
+                                isDragging: draggingTabId == tab.id,
+                                dropEdge: dropEdge(for: tab.id),
+                                onSelect: { viewModel.selectTab(tab.id) },
+                                onClose: { viewModel.closeTab(tab.id) },
+                                onDragChanged: { point in
+                                    if draggingTabId != tab.id { startTabDrag(tab.id) }
+                                    updateTabDrag(at: point)
+                                },
+                                onDragEnded: { endTabDrag() }
+                            )
+                            .id(tab.id)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .onPreferenceChange(WorkspaceTabFrameKey.self) { tabFrames = $0 }
+                }
+                .scrollIndicators(.hidden)
+                .onChange(of: viewModel.activeTabId) { _, id in
+                    guard draggingTabId == nil else { return }
+                    scroll.scrollTo(id)
+                }
+                .onAppear { scroll.scrollTo(viewModel.activeTabId) }
+            }
+
+            Button { viewModel.isSettingsPresented = true } label: {
+                HStack(spacing: 10) {
+                    WorkspaceChromeSymbol(systemImage: "gearshape", size: 15)
+                        .frame(width: 24)
+                    if isExpanded {
+                        Text("Workspace settings").font(.system(size: 12, weight: .medium))
+                        Spacer(minLength: 0)
+                    }
+                }
+                .foregroundStyle(viewModel.isSettingsPresented ? StarterTheme.purpleSoft : Color.white.opacity(0.6))
+                .padding(.horizontal, isExpanded ? 10 : 8)
+                .frame(height: 40)
+                .frame(maxWidth: .infinity)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.035)))
+                .contentShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+            .help("Workspace settings")
+            .accessibilityLabel("Workspace settings")
+            .padding(8)
+            .padding(.top, 8)
+            .overlay(alignment: .top) { Rectangle().fill(StarterTheme.cardBorder).frame(height: 1) }
+        }
+        .frame(maxHeight: .infinity)
+        .background(StarterTheme.cardBackground)
+        .overlay(alignment: .trailing) { Rectangle().fill(StarterTheme.cardBorder).frame(width: 1) }
+        .onChange(of: isExpanded) { _, _ in cancelTabDrag() }
+        .onDisappear { cancelTabDrag() }
+    }
+
+    private func cancelTabDrag() {
+        if draggingTabId != nil { NSCursor.arrow.set() }
+        draggingTabId = nil
+        dropHint = nil
+    }
+
+    private func dropEdge(for tabId: String) -> WorkspaceTabDropEdge {
+        guard draggingTabId != nil,
+              dropHint?.tabId == tabId,
+              draggingTabId != tabId
+        else { return .none }
+        return dropHint?.placeAfter == true ? .after : .before
+    }
+
+    private func startTabDrag(_ tabId: String) {
+        draggingTabId = tabId
+        viewModel.selectTab(tabId)
+        NSCursor.closedHand.set()
+    }
+
+    private func updateTabDrag(at location: CGPoint) {
+        guard draggingTabId != nil else { return }
+        NSCursor.closedHand.set()
+        guard let target = tabFrames.min(by: { lhs, rhs in
+            abs(lhs.value.midY - location.y) < abs(rhs.value.midY - location.y)
+        }), target.key != draggingTabId else {
+            dropHint = nil
+            return
+        }
+        let placeAfter = location.y > target.value.midY
+        dropHint = WorkspaceTabDropHint(tabId: target.key, placeAfter: placeAfter)
+    }
+
+    private func endTabDrag() {
+        if let fromId = draggingTabId, let hint = dropHint {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                viewModel.reorderTabs(fromId: fromId, toId: hint.tabId, placeAfter: hint.placeAfter)
+            }
+        }
+        draggingTabId = nil
+        dropHint = nil
+        NSCursor.arrow.set()
+    }
+
 }
 
 private enum WorkspaceTabDropEdge {
@@ -602,6 +584,7 @@ private struct WorkspaceTabReorderDragGesture: ViewModifier {
 
 private struct WorkspaceBrowserTab: View {
     let tab: WorkspacePreviewTab
+    let isExpanded: Bool
     let isActive: Bool
     let canClose: Bool
     let canDrag: Bool
@@ -611,112 +594,102 @@ private struct WorkspaceBrowserTab: View {
     let onClose: () -> Void
     let onDragChanged: (CGPoint) -> Void
     let onDragEnded: () -> Void
-
     @State private var isHovering = false
 
     var body: some View {
-        HStack(spacing: 6) {
-                tabLabel
-                if canClose {
-                    Button(action: onClose) {
-                        WorkspaceChromeSymbol(systemImage: "xmark", size: 9, weight: .bold)
-                            .foregroundStyle(Color.white.opacity(isActive ? 0.78 : 0.55))
-                            .frame(width: 18, height: 18)
-                            .background {
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.white.opacity(isActive ? 0.1 : 0.08))
-                            }
+        HStack(spacing: 2) {
+            Button(action: onSelect) {
+                HStack(spacing: 10) {
+                    tabIcon
+                        .frame(width: 24, height: 24)
+                    if isExpanded {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(tab.displayLabel)
+                                .font(.system(size: 12, weight: isActive ? .semibold : .medium))
+                                .foregroundStyle(labelColor)
+                                .lineLimit(1)
+                            Text(tabSubtitle)
+                                .font(.system(size: 10))
+                                .foregroundStyle(StarterTheme.mutedText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 0)
+                        if tab.isBookmarked {
+                            WorkspaceChromeSymbol(systemImage: "star.fill", size: 9)
+                                .foregroundStyle(StarterTheme.purpleSoft)
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isExpanded ? .leading : .center)
+                .contentShape(Rectangle())
             }
-            .foregroundStyle(labelColor)
-            .padding(.leading, 9)
-            .padding(.trailing, 5)
-            .frame(minWidth: 96, maxWidth: 192)
-            .frame(height: WorkspaceBrowserChromeMetrics.tabHeight, alignment: .leading)
-            .background {
-                WorkspaceBrowserTabShape()
-                    .fill(fillColor)
-            }
-            .overlay {
-                WorkspaceBrowserTabShape()
-                    .stroke(borderColor, lineWidth: 1)
-                    .mask(alignment: .top) {
-                        Rectangle().padding(.bottom, 1)
-                    }
-            }
-            .background(alignment: .bottomLeading) {
-                if isActive {
-                    TabPreviewJoin(leading: true)
-                        .offset(x: -WorkspaceBrowserChromeMetrics.joinRadius)
+            .buttonStyle(.plain)
+            .accessibilityLabel(tab.displayLabel)
+            .accessibilityAddTraits(isActive ? .isSelected : [])
+
+            if isExpanded && canClose {
+                Button(action: onClose) {
+                    WorkspaceChromeSymbol(systemImage: "xmark", size: 9)
+                        .foregroundStyle(Color.white.opacity(isHovering ? 0.8 : 0.35))
+                        .frame(width: 22, height: 26)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("Close tab")
+                .accessibilityLabel("Close \(tab.displayLabel)")
             }
-            .background(alignment: .bottomTrailing) {
-                if isActive {
-                    TabPreviewJoin(leading: false)
-                        .offset(x: WorkspaceBrowserChromeMetrics.joinRadius)
-                }
+        }
+        .padding(.leading, isExpanded ? 10 : 0)
+        .padding(.trailing, isExpanded ? 6 : 0)
+        .frame(height: isExpanded ? 54 : 40)
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 10).fill(fillColor))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(borderColor, lineWidth: 1))
+        .overlay(alignment: .leading) {
+            if isActive {
+                Capsule().fill(StarterTheme.purpleSoft).frame(width: 2, height: 16)
+                    .allowsHitTesting(false)
             }
-            .overlay(alignment: dropEdge == .after ? .trailing : .leading) {
-                if dropEdge != .none {
-                    Rectangle()
-                        .fill(Color(red: 245 / 255, green: 245 / 255, blue: 245 / 255))
-                        .frame(width: 2)
-                        .padding(.vertical, 5)
-                        .allowsHitTesting(false)
-                }
+        }
+        .overlay(alignment: dropEdge == .after ? .bottom : .top) {
+            if dropEdge != .none {
+                Capsule().fill(StarterTheme.purpleSoft).frame(height: 2).padding(.horizontal, 6)
+                    .allowsHitTesting(false)
             }
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: WorkspaceTabFrameKey.self,
-                        value: [tab.id: proxy.frame(in: .global)]
-                    )
-                }
+        }
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: WorkspaceTabFrameKey.self, value: [tab.id: proxy.frame(in: .global)])
             }
-            .opacity(isDragging ? 0.45 : 1)
-            .zIndex(isDragging ? 2 : (isActive ? 1 : 0))
-            .contentShape(WorkspaceBrowserTabShape())
-            .modifier(
-                WorkspaceTabReorderDragGesture(
-                    enabled: canDrag,
-                    onChanged: onDragChanged,
-                    onEnded: onDragEnded
-                )
-            )
-            .onHover { hovering in
-                isHovering = hovering
-                guard canDrag, !isDragging else { return }
-                if hovering {
-                    NSCursor.openHand.set()
-                } else {
-                    NSCursor.arrow.set()
-                }
-            }
+        }
+        .opacity(isDragging ? 0.45 : 1)
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+        .modifier(WorkspaceTabReorderDragGesture(enabled: canDrag, onChanged: onDragChanged, onEnded: onDragEnded))
+        .contextMenu {
+            if canClose { Button("Close tab", action: onClose) }
+        }
+        .help(tab.displayLabel + (tab.url.map { "\n" + $0 } ?? ""))
+        .onHover { isHovering = $0 }
     }
 
-    private var tabLabel: some View {
-        HStack(spacing: 6) {
-            if let image = tabFavicon {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 14, height: 14)
-                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-            }
-            if tab.isBookmarked {
-                WorkspaceChromeSymbol(systemImage: "star.fill", size: 10)
-                    .foregroundStyle(Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255))
-            }
-            Text(tab.displayLabel)
-                .font(.system(size: 13, weight: tab.isPrimary ? .semibold : .medium))
-                .lineLimit(1)
+    @ViewBuilder private var tabIcon: some View {
+        if let image = tabFavicon {
+            Image(nsImage: image).resizable().scaledToFit().frame(width: 18, height: 18)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+        } else {
+            Text(String(tab.displayLabel.prefix(1)).uppercased())
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(isActive ? StarterTheme.purpleSoft : Color.white.opacity(0.65))
+                .frame(width: 24, height: 24)
+                .background(RoundedRectangle(cornerRadius: 7).fill(isActive ? StarterTheme.violet.opacity(0.18) : Color.white.opacity(0.04)))
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
-        .help(tab.displayLabel)
+    }
+
+    private var tabSubtitle: String {
+        if tab.isPrimary { return "Project preview" }
+        if let url = tab.url, let host = URL(string: url)?.host { return host }
+        return "New tab"
     }
 
     private var tabFavicon: NSImage? {
@@ -726,74 +699,19 @@ private struct WorkspaceBrowserTab: View {
     }
 
     private var fillColor: Color {
-        if isActive { return WorkspaceBrowserChromeMetrics.preview }
+        if isActive { return StarterTheme.violet.opacity(0.16) }
         if isHovering { return Color.white.opacity(0.08) }
         return Color.white.opacity(0.04)
     }
 
     private var borderColor: Color {
-        Color.white.opacity(isActive || isHovering ? 0.12 : 0.08)
+        isActive ? StarterTheme.purpleSoft.opacity(0.28) : Color.white.opacity(isHovering ? 0.12 : 0.04)
     }
 
     private var labelColor: Color {
         if isActive { return Color(red: 245 / 255, green: 245 / 255, blue: 245 / 255) }
         if tab.isPrimary { return Color.white.opacity(isHovering ? 0.88 : 0.72) }
         return Color.white.opacity(isHovering ? 0.88 : 0.58)
-    }
-}
-
-private struct WorkspaceBrowserTabShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        UnevenRoundedRectangle(
-            topLeadingRadius: WorkspaceBrowserChromeMetrics.joinRadius,
-            bottomLeadingRadius: 0,
-            bottomTrailingRadius: 0,
-            topTrailingRadius: WorkspaceBrowserChromeMetrics.joinRadius,
-            style: .continuous
-        )
-        .path(in: rect)
-    }
-}
-
-/// Inverse corner that lets the preview color run into the active tab, matching Electron's tab `::before` / `::after`.
-private struct TabPreviewJoin: View {
-    var leading: Bool
-
-    var body: some View {
-        TabPreviewJoinShape(leading: leading)
-            .fill(WorkspaceBrowserChromeMetrics.preview)
-            .frame(
-                width: WorkspaceBrowserChromeMetrics.joinRadius,
-                height: WorkspaceBrowserChromeMetrics.joinRadius
-            )
-            .allowsHitTesting(false)
-    }
-}
-
-private struct TabPreviewJoinShape: Shape {
-    var leading: Bool
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        if leading {
-            path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-            path.addQuadCurve(
-                to: CGPoint(x: rect.maxX, y: rect.minY),
-                control: CGPoint(x: rect.maxX, y: rect.maxY)
-            )
-        } else {
-            path.move(to: CGPoint(x: rect.minX, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            path.addQuadCurve(
-                to: CGPoint(x: rect.minX, y: rect.minY),
-                control: CGPoint(x: rect.minX, y: rect.maxY)
-            )
-        }
-        path.closeSubpath()
-        return path
     }
 }
 
@@ -1027,10 +945,12 @@ struct ProjectWorkspaceBottomBar: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 5) {
                     WorkspaceDeviceSizeDropdown(viewModel: viewModel, isOpen: $deviceMenuOpen)
 
                     WorkspaceProjectActionsDropdown(viewModel: viewModel, isOpen: $actionsMenuOpen)
+
+                    WorkspaceToolbarDivider()
 
                     WorkspaceProjectNotesDropdown(viewModel: viewModel, isOpen: Binding(
                         get: { viewModel.isNotesMenuOpen },
@@ -1065,6 +985,8 @@ struct ProjectWorkspaceBottomBar: View {
                         viewModel.isPlanOpen.toggle()
                     }
 
+                    WorkspaceToolbarDivider()
+
                     WorkspaceFooterToolButton(
                         title: viewModel.gitBranch,
                         systemImage: "arrow.triangle.branch",
@@ -1094,6 +1016,8 @@ struct ProjectWorkspaceBottomBar: View {
                         viewModel.isFilesOpen.toggle()
                     }
 
+                    WorkspaceToolbarDivider()
+
                     WorkspaceFooterToolButton(
                         title: viewModel.isCapturingPreview ? "Capturing" : "Capture",
                         systemImage: "crop",
@@ -1107,12 +1031,14 @@ struct ProjectWorkspaceBottomBar: View {
             }
             .scrollIndicators(.hidden)
 
+            WorkspaceToolbarDivider()
             footerActions
+                .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .frame(minHeight: 52)
-        .background(WorkspaceBrowserChromeMetrics.chrome)
+        .frame(minHeight: 54)
+        .background(StarterTheme.cardBackground)
         .overlay(alignment: .top) {
             Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
         }
@@ -1142,20 +1068,16 @@ struct ProjectWorkspaceBottomBar: View {
             }
 
             Button(action: onEndSession) {
-                HStack(spacing: 5.6) {
-                    WorkspaceChromeSymbol(systemImage: "power", size: 14, weight: .semibold)
-                    Text("End Session")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255))
-                }
+                Label("End session", systemImage: "rectangle.portrait.and.arrow.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.65))
+                    .padding(.horizontal, 11)
+                    .frame(height: 34)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.035)))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(StarterTheme.cardBorder, lineWidth: 1))
             }
             .buttonStyle(.plain)
+            .help("End session and return to projects")
         }
     }
 
@@ -1191,12 +1113,12 @@ struct ProjectWorkspaceBottomBar: View {
             .help(viewModel.isAgentMuted ? "Unmute agent" : "Mute agent")
         }
         .padding(.horizontal, 4.8)
-        .frame(height: 40)
+        .frame(height: 34)
         .background {
             Capsule()
-                .fill(Color(red: 28 / 255, green: 28 / 255, blue: 30 / 255))
+                .fill(StarterTheme.violet.opacity(0.12))
                 .overlay(Capsule().strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
-                .shadow(color: Color.black.opacity(0.28), radius: 9, y: 8)
+
         }
     }
 
@@ -1208,7 +1130,7 @@ struct ProjectWorkspaceBottomBar: View {
                 }
                 WorkspaceChromeSymbol(systemImage: systemImage, size: 18, weight: .regular)
             }
-            .frame(width: 34.4, height: 34.4)
+            .frame(width: 30, height: 30)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -1220,49 +1142,28 @@ private struct WorkspaceVoiceCircleButton: View {
     var systemImage: String?
     var showsSpark: Bool
     let action: () -> Void
-
     @State private var isHovering = false
 
     var body: some View {
         Button(action: action) {
-            ZStack {
+            HStack(spacing: 7) {
+                WorkspaceChromeSymbol(systemImage: showsSpark ? "sparkles" : (systemImage ?? "phone.down"), size: 13)
                 if showsSpark {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    Color(red: 219 / 255, green: 234 / 255, blue: 254 / 255),
-                                    Color(red: 147 / 255, green: 197 / 255, blue: 253 / 255),
-                                    Color(red: 59 / 255, green: 130 / 255, blue: 246 / 255),
-                                ],
-                                center: UnitPoint(x: 0.5, y: 0.58),
-                                startRadius: 0,
-                                endRadius: 14
-                            )
-                        )
-                        .frame(width: 23.2, height: 23.2)
-                        .shadow(color: Color(red: 147 / 255, green: 197 / 255, blue: 253 / 255).opacity(0.7), radius: 4)
-                        .overlay {
-                            WorkspaceChromeSymbol(systemImage: "sparkles", size: 14, weight: .regular)
-                                .foregroundStyle(.white)
-                        }
-                } else if let systemImage {
-                    WorkspaceChromeSymbol(systemImage: systemImage, size: 16, weight: .regular)
-                        .foregroundStyle(.white)
+                    Text("Voice").font(.system(size: 11, weight: .semibold))
                 }
             }
-            .frame(width: 40, height: 40)
+            .foregroundStyle(StarterTheme.purpleSoft)
+            .padding(.horizontal, showsSpark ? 12 : 10)
+            .frame(height: 34)
             .background {
-                Circle()
-                    .fill(isHovering ? Color(red: 38 / 255, green: 38 / 255, blue: 40 / 255) : Color(red: 28 / 255, green: 28 / 255, blue: 30 / 255))
-                    .overlay {
-                        Circle().strokeBorder(Color.white.opacity(isHovering ? 0.16 : 0.1), lineWidth: 1)
-                    }
-                    .shadow(color: Color.black.opacity(0.28), radius: 9, y: 8)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(StarterTheme.violet.opacity(isHovering ? 0.24 : 0.15))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(StarterTheme.purpleSoft.opacity(0.25), lineWidth: 1))
             }
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .animation(.easeInOut(duration: 0.18), value: isHovering)
+        .help(showsSpark ? "Start voice agent" : "End voice call")
+        .accessibilityLabel(showsSpark ? "Start voice agent" : "End voice call")
     }
 }
