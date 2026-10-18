@@ -20,6 +20,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     private var stopCheckTask: Task<Void, Never>?
     private var handledStopRevision = -1
     private var lastStopReply: (text: String, at: Date)?
+    private let playback = AgentVoiceOutput()
 
     static func connect(
         workspace: ProjectWorkspaceViewModel,
@@ -59,6 +60,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
 
     func stop() {
         stopped = true
+        playback.stop()
         stopCheckTask?.cancel()
         stopCheckTask = nil
         finishOffer(.failure(VoiceAgentError("Voice session closed.")))
@@ -82,6 +84,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     }
 
     func setAgentMuted(_ muted: Bool) {
+        playback.muted = muted
         Task { _ = try? await webView?.evaluateJavaScript("window.__setAgentMuted(\(muted ? "true" : "false"))") }
     }
 
@@ -143,6 +146,16 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     }
 
     private func open() async throws {
+        try playback.start()
+        do {
+            try await openWebSession()
+        } catch {
+            playback.stop()
+            throw error
+        }
+    }
+
+    private func openWebSession() async throws {
         let webView = makeWebView()
         self.webView = webView
         if let content = NSApp.keyWindow?.contentView ?? NSApp.mainWindow?.contentView {
@@ -203,6 +216,10 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
             workspace.updateAgentAudioLevel(body["level"] as? Double ?? 0)
         case "mic":
             workspace.isUserSpeaking = (body["speaking"] as? Bool ?? false) && !workspace.isMuted
+        case "playback":
+            if let encoded = body["pcm"] as? String, let data = Data(base64Encoded: encoded) {
+                playback.playPCM16(data)
+            }
         default:
             break
         }
@@ -555,15 +572,17 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     <audio id="remote" autoplay></audio>
     <script>
     const post = (payload) => window.webkit.messageHandlers.gptLive.postMessage(payload);
-    let pc, localStream, channel, context, remoteSource, remoteAnalyser;
+    let pc, localStream, channel, context, playbackContext, remoteSource, remoteAnalyser, captureNode;
+    let agentMuted = false;
     const meterTimers = [];
     window.__stop = () => {
       meterTimers.forEach(clearInterval);
+      captureNode && captureNode.disconnect();
       remoteSource && remoteSource.disconnect();
       localStream && localStream.getTracks().forEach((track) => track.stop());
       pc && pc.close();
       context && context.close();
-      document.getElementById('remote').srcObject = null;
+      playbackContext && playbackContext.close();
     };
     const rms = (analyser, samples) => {
       analyser.getByteTimeDomainData(samples);
@@ -572,7 +591,18 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
       return Math.sqrt(sum / samples.length);
     };
     window.__setMicMuted = (muted) => { localStream && localStream.getAudioTracks().forEach((track) => { track.enabled = !muted; }); };
-    window.__setAgentMuted = (muted) => { document.getElementById('remote').muted = muted; };
+    window.__setAgentMuted = (muted) => { agentMuted = !!muted; };
+    const pcm16Base64 = (samples) => {
+      const pcm = new Int16Array(samples.length);
+      for (let i = 0; i < samples.length; i++) {
+        const sample = Math.max(-1, Math.min(1, samples[i]));
+        pcm[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+      }
+      const bytes = new Uint8Array(pcm.buffer);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary);
+    };
     window.__send = (text) => { if (channel && channel.readyState === 'open') channel.send(text); };
     window.__setAnswer = async (sdp) => {
       await pc.setRemoteDescription({ type: 'answer', sdp });
@@ -581,19 +611,29 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
       try {
         localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         context = new AudioContext();
+        playbackContext = new AudioContext({ sampleRate: 24000 });
         await context.resume();
+        await playbackContext.resume();
         pc = new RTCPeerConnection();
         localStream.getAudioTracks().forEach((track) => pc.addTrack(track, localStream));
         pc.ontrack = (event) => {
-          const audio = document.getElementById('remote');
           const stream = event.streams[0] || new MediaStream([event.track]);
-          audio.srcObject = stream;
-          audio.play().catch(() => {});
+          captureNode && captureNode.disconnect();
           remoteSource && remoteSource.disconnect();
-          remoteSource = context.createMediaStreamSource(stream);
-          remoteAnalyser = context.createAnalyser();
+          remoteSource = playbackContext.createMediaStreamSource(stream);
+          remoteAnalyser = playbackContext.createAnalyser();
           remoteAnalyser.fftSize = 512;
           remoteSource.connect(remoteAnalyser);
+          captureNode = playbackContext.createScriptProcessor(2048, 1, 1);
+          captureNode.onaudioprocess = (audioEvent) => {
+            const samples = audioEvent.inputBuffer.getChannelData(0);
+            post({ type: 'playback', pcm: pcm16Base64(samples) });
+          };
+          const silent = playbackContext.createGain();
+          silent.gain.value = 0;
+          remoteSource.connect(captureNode);
+          captureNode.connect(silent);
+          silent.connect(playbackContext.destination);
         };
         channel = pc.createDataChannel('oai-events');
         channel.onmessage = (event) => post({ type: 'data', data: String(event.data) });
@@ -617,8 +657,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         }, 120));
         const remoteSamples = new Uint8Array(512);
         meterTimers.push(setInterval(() => {
-          const audio = document.getElementById('remote');
-          const level = remoteAnalyser && !audio.muted && !audio.paused ? rms(remoteAnalyser, remoteSamples) : 0;
+          const level = remoteAnalyser && !agentMuted ? rms(remoteAnalyser, remoteSamples) : 0;
           post({ type: 'agentLevel', level });
         }, 50));
       } catch (error) {

@@ -312,7 +312,10 @@ private final class RealtimeAudioBridge {
     private var playbackMeterInstalled = false
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
-    private let playbackFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000, channels: 1, interleaved: false)!
+    /// 24 kHz PCM from the Realtime API. Playback is converted before it reaches the mixer.
+    private let sourceFormat = AgentVoiceResampler.sourceFormat
+    private var renderFormat: AVAudioFormat?
+    private var playbackConverter: AVAudioConverter?
     private var started = false
 
     func start(_ onChunk: @escaping (Data) -> Void) throws {
@@ -321,29 +324,27 @@ private final class RealtimeAudioBridge {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw VoiceAgentError("No microphone is available.")
         }
-        guard let converter = AVAudioConverter(from: inputFormat, to: playbackFormat) else {
+        guard let micConverter = AVAudioConverter(from: inputFormat, to: sourceFormat) else {
             throw VoiceAgentError("Could not prepare microphone audio.")
         }
+        let outputFormat = AgentVoiceResampler.outputFormat(matching: engine.outputNode.outputFormat(forBus: 0))
+        guard let playbackConverter = AgentVoiceResampler.makeConverter(to: outputFormat) else {
+            throw VoiceAgentError("Could not prepare voice playback.")
+        }
+        renderFormat = outputFormat
+        self.playbackConverter = playbackConverter
         engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
+        engine.connect(player, to: engine.mainMixerNode, format: outputFormat)
         input.installTap(onBus: 0, bufferSize: 2_048, format: inputFormat) { [weak self] buffer, _ in
             guard let self, !self.microphoneMuted else { return }
-            guard let converted = self.convert(buffer, converter: converter, capacity: 4_096) else { return }
+            guard let converted = self.convertMicrophone(buffer, converter: micConverter, capacity: 4_096) else { return }
             let frames = Int(converted.frameLength)
             guard frames > 0, let channel = converted.int16ChannelData?[0] else { return }
             let data = Data(bytes: channel, count: frames * MemoryLayout<Int16>.size)
             onChunk(data)
         }
-        let mixer = engine.mainMixerNode
-        mixer.installTap(onBus: 0, bufferSize: 2_048, format: nil) { [weak self] buffer, _ in
-            guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
-            let count = Int(buffer.frameLength)
-            var sum = 0.0
-            for index in 0..<count {
-                let sample = Double(samples[index])
-                sum += sample * sample
-            }
-            self?.onPlaybackLevel?(sqrt(sum / Double(count)))
+        player.installTap(onBus: 0, bufferSize: 2_048, format: outputFormat) { [weak self] buffer, _ in
+            self?.onPlaybackLevel?(AgentVoiceResampler.rms(buffer))
         }
         playbackMeterInstalled = true
         engine.prepare()
@@ -351,8 +352,10 @@ private final class RealtimeAudioBridge {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
-            mixer.removeTap(onBus: 0)
-            playbackMeterInstalled = false
+            if playbackMeterInstalled {
+                player.removeTap(onBus: 0)
+                playbackMeterInstalled = false
+            }
             throw error
         }
         player.play()
@@ -360,14 +363,14 @@ private final class RealtimeAudioBridge {
     }
 
     func play(_ data: Data) {
-        guard started, !agentMuted, !data.isEmpty else { return }
-        let frames = AVAudioFrameCount(data.count / MemoryLayout<Int16>.size)
-        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: frames) else { return }
-        buffer.frameLength = frames
-        data.withUnsafeBytes { raw in
-            guard let source = raw.bindMemory(to: Int16.self).baseAddress, let destination = buffer.int16ChannelData?[0] else { return }
-            destination.update(from: source, count: Int(frames))
-        }
+        guard started, !agentMuted, !data.isEmpty,
+              let playbackConverter, let renderFormat
+        else { return }
+        guard let buffer = AgentVoiceResampler.renderPCM16(
+            data,
+            converter: playbackConverter,
+            outputFormat: renderFormat
+        ) else { return }
         player.scheduleBuffer(buffer)
     }
 
@@ -380,7 +383,7 @@ private final class RealtimeAudioBridge {
         guard started else { return }
         engine.inputNode.removeTap(onBus: 0)
         if playbackMeterInstalled {
-            engine.mainMixerNode.removeTap(onBus: 0)
+            player.removeTap(onBus: 0)
             playbackMeterInstalled = false
         }
         player.stop()
@@ -388,8 +391,8 @@ private final class RealtimeAudioBridge {
         started = false
     }
 
-    private func convert(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, capacity: AVAudioFrameCount) -> AVAudioPCMBuffer? {
-        guard let output = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: capacity) else { return nil }
+    private func convertMicrophone(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, capacity: AVAudioFrameCount) -> AVAudioPCMBuffer? {
+        guard let output = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: capacity) else { return nil }
         var consumed = false
         var error: NSError?
         converter.convert(to: output, error: &error) { _, status in
@@ -403,5 +406,119 @@ private final class RealtimeAudioBridge {
         }
         if error != nil || output.frameLength == 0 { return nil }
         return output
+    }
+}
+
+/// Plays 24 kHz mono PCM16 through a max-quality sample-rate converter into the output device format.
+final class AgentVoiceOutput {
+    var muted = false {
+        didSet { player.volume = muted ? 0 : 1 }
+    }
+
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private var renderFormat: AVAudioFormat?
+    private var converter: AVAudioConverter?
+    private var started = false
+
+    func start() throws {
+        guard !started else { return }
+        let outputFormat = AgentVoiceResampler.outputFormat(matching: engine.outputNode.outputFormat(forBus: 0))
+        guard let converter = AgentVoiceResampler.makeConverter(to: outputFormat) else {
+            throw VoiceAgentError("Could not prepare voice playback.")
+        }
+        renderFormat = outputFormat
+        self.converter = converter
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: outputFormat)
+        engine.prepare()
+        try engine.start()
+        player.play()
+        started = true
+    }
+
+    func playPCM16(_ data: Data) {
+        guard started, !data.isEmpty, let converter, let renderFormat else { return }
+        guard let buffer = AgentVoiceResampler.renderPCM16(data, converter: converter, outputFormat: renderFormat) else { return }
+        player.scheduleBuffer(buffer)
+    }
+
+    func stop() {
+        guard started else { return }
+        player.stop()
+        engine.stop()
+        started = false
+        converter = nil
+        renderFormat = nil
+    }
+}
+
+enum AgentVoiceResampler {
+    static let sourceFormat = AVAudioFormat(
+        commonFormat: .pcmFormatInt16,
+        sampleRate: 24_000,
+        channels: 1,
+        interleaved: false
+    )!
+
+    static func outputFormat(matching hardware: AVAudioFormat) -> AVAudioFormat {
+        if hardware.sampleRate >= 8_000, hardware.channelCount > 0 {
+            return hardware
+        }
+        return AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+    }
+
+    static func makeConverter(to outputFormat: AVAudioFormat) -> AVAudioConverter? {
+        guard let converter = AVAudioConverter(from: sourceFormat, to: outputFormat) else { return nil }
+        converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+        return converter
+    }
+
+    static func renderPCM16(
+        _ data: Data,
+        converter: AVAudioConverter,
+        outputFormat: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
+        let frames = AVAudioFrameCount(data.count / MemoryLayout<Int16>.size)
+        guard frames > 0,
+              let source = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: frames)
+        else { return nil }
+        source.frameLength = frames
+        let copied = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.bindMemory(to: Int16.self).baseAddress,
+                  let destination = source.int16ChannelData?[0]
+            else { return false }
+            destination.update(from: base, count: Int(frames))
+            return true
+        }
+        guard copied else { return nil }
+
+        let ratio = outputFormat.sampleRate / sourceFormat.sampleRate
+        let capacity = AVAudioFrameCount((Double(frames) * ratio).rounded(.up)) + 32
+        guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: max(capacity, 32)) else { return nil }
+        var consumed = false
+        var error: NSError?
+        converter.convert(to: output, error: &error) { _, status in
+            if consumed {
+                status.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            status.pointee = .haveData
+            return source
+        }
+        if error != nil || output.frameLength == 0 { return nil }
+        return output
+    }
+
+    static func rms(_ buffer: AVAudioPCMBuffer) -> Double {
+        guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return 0 }
+        let count = Int(buffer.frameLength)
+        var sum = 0.0
+        for index in 0..<count {
+            let sample = Double(samples[index])
+            sum += sample * sample
+        }
+        return sqrt(sum / Double(count))
     }
 }

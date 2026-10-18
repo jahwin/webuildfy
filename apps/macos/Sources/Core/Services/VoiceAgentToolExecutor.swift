@@ -257,6 +257,15 @@ extension ProjectWorkspaceViewModel {
     private func runVoicePreviewTask(_ arguments: [String: Any]) async -> String {
         let instruction = firstString(arguments, keys: ["instruction", "task"]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !instruction.isEmpty else { return "Say what you want tested in the preview." }
+        let destination = firstString(arguments, keys: ["url", "link", "address"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !destination.isEmpty {
+            let opened = openVoicePreview(url: destination, newTab: boolArg(arguments, "newTab"))
+            if opened.hasPrefix("That does not") { return opened }
+            let ready = await waitForVoicePreview()
+            if !ready {
+                return "Opened the page, but it is not ready for computer use yet."
+            }
+        }
         if asksToLookAtQueuedCapture(instruction), !asksForFreshScreenshot(instruction), hasQueuedUserPreviewCapture() {
             return await runVoiceCodingTask(task: instruction, extra: "Use the preview capture the user already attached. Do not request another screenshot.")
         }
@@ -266,6 +275,16 @@ extension ProjectWorkspaceViewModel {
             instruction: instruction,
             credentials: credentials
         )
+    }
+
+    private func waitForVoicePreview() async -> Bool {
+        for _ in 0..<40 {
+            if activeTab?.hasLoadedOnce == true, !webHost.isLoading(activeTabId) {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return activeTab?.hasLoadedOnce == true
     }
 
     private func addVoiceProjectNote(_ arguments: [String: Any]) -> String {

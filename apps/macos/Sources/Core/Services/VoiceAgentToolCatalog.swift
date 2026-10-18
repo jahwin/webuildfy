@@ -72,7 +72,7 @@ enum VoiceAgentToolCatalog {
         ),
         tool(
             "openPreviewUrl",
-            "Open a URL in the project browser preview. Set newTab true when they say new tab or another tab. Set newTab false for the current tab.",
+            "Open any website or link in the workspace browser preview. Call this whenever the user asks to navigate, browse, go to, visit, or open a page. Set newTab true only when they say new tab or another tab.",
             fields: [
                 ("url", "string", "The URL or address to open."),
                 ("newTab", "boolean", "True to open in a new preview tab. Defaults to false."),
@@ -81,8 +81,12 @@ enum VoiceAgentToolCatalog {
         ),
         tool(
             "runPreviewTask",
-            "Use a separate preview model to click, type, and take its own screenshots in the live project preview. Use when the user asks to test, try, click through, or verify a page. If they already captured the preview and say to look at that capture, do not use this tool.",
-            fields: [("instruction", "string", "What to test or do in the current preview tab.")],
+            "Computer use in the workspace browser: click, type, and look at the page. Use when the user asks to test, try, click through, fill a form, or do a task on a site. Pass url when they named a link so that page opens first. If they already captured the preview and say to look at that capture, do not use this tool.",
+            fields: [
+                ("instruction", "string", "What to test or do on the page."),
+                ("url", "string", "Optional site or link to open before the task."),
+                ("newTab", "boolean", "True only when they ask for a new tab. Defaults to false."),
+            ],
             required: ["instruction"]
         ),
         tool(
