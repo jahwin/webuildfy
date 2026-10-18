@@ -83,6 +83,7 @@ final class ProjectWorkspaceViewModel {
     let webHost = WorkspacePreviewWebHost()
 
     var customPreviewDevices: [CustomPreviewDevice] = []
+    var previewWelcomeImagePath: String?
     private var previewDevicesByTab: [String: String] = [:]
     private var previewHeightsByTab: [String: CGFloat] = [:]
     var voiceAgentStarted = false
@@ -284,6 +285,14 @@ final class ProjectWorkspaceViewModel {
         sanitizePreviewDeviceSelections()
     }
 
+    func reloadPreviewWelcomeBackground() {
+        guard let databaseURL else {
+            previewWelcomeImagePath = nil
+            return
+        }
+        previewWelcomeImagePath = try? PreviewWelcomeBackgroundStore.load(databaseURL: databaseURL)
+    }
+
     func addCustomPreviewDevice(label: String, width: Int) async -> String? {
         guard let databaseURL else { return nil }
         let before = Set(customPreviewDevices.map(\.id))
@@ -345,6 +354,7 @@ final class ProjectWorkspaceViewModel {
             }
             try loadBookmarks()
             reloadCustomPreviewDevices()
+            reloadPreviewWelcomeBackground()
             reloadProjectNotes()
             reloadProjectSkills()
         } catch {
@@ -1619,10 +1629,21 @@ final class ProjectWorkspaceViewModel {
         isProgressPanelVisible = true
     }
 
+    /// Close actions run first, then anything still running, then voice, then the coding agent.
     func prepareEndSession() async {
-        guard let projectPayload = projectActionsPayload() else { return }
+        if let projectPayload = projectActionsPayload() {
+            _ = await ProjectActionsClient.shared.runClose(project: projectPayload, projectId: projectId)
+        }
         _ = await ProjectActionsClient.shared.stopAll(projectId: projectId)
-        _ = await ProjectActionsClient.shared.runClose(project: projectPayload, projectId: projectId)
+        stopVoiceAgent()
+        await closeCodingAgent()
+    }
+
+    private func closeCodingAgent() async {
+        if codingRuns.contains(where: { $0.status == "working" }) {
+            _ = await requestCodingStop(runId: nil, all: true, reason: "Session ended")
+        }
+        await CodingAgentClient.shared.release(projectId: projectId)
     }
 
     func endSessionSpaceId() -> Int? {
@@ -1634,7 +1655,6 @@ final class ProjectWorkspaceViewModel {
             paths.forEach { WorkspacePreviewCapture.deleteFile($0) }
         }
         captureFilesByRun.removeAll()
-        CodingAgentClient.shared.release(projectId: projectId)
         return project?.spaceId
     }
 

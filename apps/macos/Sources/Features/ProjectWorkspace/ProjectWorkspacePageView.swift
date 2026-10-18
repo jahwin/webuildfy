@@ -86,6 +86,11 @@ struct ProjectWorkspacePageView: View {
                 }
             }
         }
+        .onChange(of: viewModel.isSettingsPresented) { _, isPresented in
+            if !isPresented {
+                viewModel.reloadPreviewWelcomeBackground()
+            }
+        }
         .overlay {
             if viewModel.isGitOpen, let project = viewModel.project {
                 WorkspaceGitManagementModal(

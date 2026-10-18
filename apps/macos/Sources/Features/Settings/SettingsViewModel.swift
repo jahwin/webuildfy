@@ -7,6 +7,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case commitMessages
     case previewAutomation
     case codingAgent
+    case previewWelcome
     case previewSizes
 
     var id: String { rawValue }
@@ -18,6 +19,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .commitMessages: "Commit Messages"
         case .previewAutomation: "Preview Automation"
         case .codingAgent: "Coding Agent"
+        case .previewWelcome: "Preview Welcome"
         case .previewSizes: "Preview Sizes"
         }
     }
@@ -34,6 +36,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
             "Configure the model that interacts with your live project preview."
         case .codingAgent:
             "Connect the coding assistant to Cursor."
+        case .previewWelcome:
+            "Choose the photo shown when a project preview has no page open."
         case .previewSizes:
             "Manage the device widths available in project previews."
         }
@@ -46,6 +50,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .commitMessages: "text.bubble"
         case .previewAutomation: "cpu"
         case .codingAgent: "chevron.left.forwardslash.chevron.right"
+        case .previewWelcome: "photo"
         case .previewSizes: "iphone.and.arrow.forward"
         }
     }
@@ -54,7 +59,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .general: "Personal"
         case .voice, .commitMessages, .previewAutomation, .codingAgent: "AI & Models"
-        case .previewSizes: "Workspace"
+        case .previewWelcome, .previewSizes: "Workspace"
         }
     }
 }
@@ -79,6 +84,9 @@ final class SettingsViewModel {
     var previewDevices: [CustomPreviewDevice] = []
     var newPreviewLabel = ""
     var newPreviewWidth = "1024"
+    var previewWelcomeImagePath: String?
+    var previewWelcomeError: String?
+    var isSavingPreviewWelcome = false
 
     var uiSoundsMuted = UiSoundsPreferences.isMuted
     var uiSoundsVolume = UiSoundsPreferences.volume
@@ -107,6 +115,7 @@ final class SettingsViewModel {
             credentials = display.settings.credentials
             backendKeyConfigured = display.backendKeyConfigured
             previewDevices = try PreviewDevicesStore.load(databaseURL: databaseURL)
+            previewWelcomeImagePath = try PreviewWelcomeBackgroundStore.load(databaseURL: databaseURL)
             uiSoundsMuted = UiSoundsPreferences.isMuted
             uiSoundsVolume = UiSoundsPreferences.volume
         } catch {
@@ -232,6 +241,49 @@ final class SettingsViewModel {
             isSavingPreviewDevice = false
             return false
         }
+    }
+
+    func choosePreviewWelcomeImage() async {
+        guard let databaseURL else {
+            previewWelcomeError = "Database is not ready."
+            return
+        }
+        guard let sourcePath = PreviewWelcomeImagePicker.pickImagePath() else { return }
+
+        isSavingPreviewWelcome = true
+        previewWelcomeError = nil
+        savedMessage = nil
+
+        do {
+            previewWelcomeImagePath = try PreviewWelcomeBackgroundStore.saveImage(
+                databaseURL: databaseURL,
+                sourcePath: sourcePath
+            )
+            savedMessage = "Preview background updated."
+        } catch {
+            previewWelcomeError = error.localizedDescription
+        }
+        isSavingPreviewWelcome = false
+    }
+
+    func removePreviewWelcomeImage() async {
+        guard let databaseURL else {
+            previewWelcomeError = "Database is not ready."
+            return
+        }
+
+        isSavingPreviewWelcome = true
+        previewWelcomeError = nil
+        savedMessage = nil
+
+        do {
+            try PreviewWelcomeBackgroundStore.clear(databaseURL: databaseURL)
+            previewWelcomeImagePath = nil
+            savedMessage = "Preview background removed."
+        } catch {
+            previewWelcomeError = error.localizedDescription
+        }
+        isSavingPreviewWelcome = false
     }
 
     func removePreviewDevice(id: String) async {

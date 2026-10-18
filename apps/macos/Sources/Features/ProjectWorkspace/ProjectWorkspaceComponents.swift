@@ -147,7 +147,7 @@ private struct WorkspaceChromeButtonBody: View {
     var body: some View {
         label
             .foregroundStyle(isActive ? StarterTheme.purpleSoft : StarterTheme.foreground.opacity(0.7))
-            .frame(width: 30, height: 30)
+            .frame(width: WindowChromeMetrics.browserToolbarButtonSize, height: WindowChromeMetrics.browserToolbarButtonSize)
             .background {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(isActive ? StarterTheme.violet.opacity(0.18) : Color.white.opacity(isHovering && isEnabled ? 0.07 : 0))
@@ -231,7 +231,7 @@ struct ProjectWorkspaceBrowserChrome: View {
         }
         .padding(.leading, WindowChromeMetrics.projectWorkspaceChromeLeadingInset)
         .padding(.trailing, 14)
-        .padding(.top, 7)
+        .padding(.top, WindowChromeMetrics.browserToolbarTopPadding)
         .padding(.bottom, 9)
         .background(StarterTheme.cardBackground)
     }
@@ -785,17 +785,17 @@ struct ProjectWorkspacePreviewArea: View {
 
     private var previewContent: some View {
         ZStack {
-            if isConstrained {
-                constrainedPreviewBackground
-            } else {
-                Color.white
-            }
             if activeTab?.url == nil {
-                ProjectWorkspacePreviewFallback(
+                ProjectWorkspaceWelcomePreview(
                     projectName: viewModel.displayProjectName,
-                    hasURL: false
+                    imagePath: viewModel.previewWelcomeImagePath
                 )
             } else {
+                if activeTab?.hasLoadedOnce == true, isConstrained {
+                    constrainedPreviewBackground
+                } else {
+                    Color.white
+                }
                 WorkspacePreviewWebStack(
                     tabs: viewModel.previewTabs,
                     activeTabId: viewModel.activeTabId,
@@ -804,13 +804,6 @@ struct ProjectWorkspacePreviewArea: View {
                 )
                 if let computerUse = viewModel.previewComputerUse {
                     WorkspaceComputerUseOverlay(state: computerUse)
-                }
-                if activeTab?.hasLoadedOnce != true {
-                    ProjectWorkspacePreviewFallback(
-                        projectName: viewModel.displayProjectName,
-                        hasURL: true
-                    )
-                    .allowsHitTesting(false)
                 }
             }
         }
@@ -906,32 +899,6 @@ private struct WorkspacePreviewWebStack: View {
                     webHost.notifyViewportResize(tabId: tab.id)
                 }
         }
-    }
-}
-
-struct ProjectWorkspacePreviewFallback: View {
-    let projectName: String
-    let hasURL: Bool
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Text(hasURL ? "Loading preview…" : "Preview not started")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(Color(red: 24 / 255, green: 24 / 255, blue: 27 / 255))
-            Text(fallbackMessage)
-                .font(.system(size: 14))
-                .foregroundStyle(Color(red: 82 / 255, green: 82 / 255, blue: 91 / 255))
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
-        }
-        .padding(32)
-    }
-
-    private var fallbackMessage: String {
-        if hasURL {
-            return "Waiting for the dev server for \(projectName). The preview will appear once it is ready."
-        }
-        return "Run a project action for \(projectName) or enter a URL above to preview your app."
     }
 }
 
@@ -1055,11 +1022,6 @@ struct ProjectWorkspaceBottomBar: View {
                     viewModel.startVoiceAgent()
                 }
                 .disabled(viewModel.isVoiceConnecting)
-                .overlay {
-                    if viewModel.isVoiceConnecting {
-                        ProgressView().controlSize(.small)
-                    }
-                }
             } else {
                 voiceCluster
                 WorkspaceVoiceCircleButton(systemImage: "phone.down", showsSpark: false) {
@@ -1146,24 +1108,123 @@ private struct WorkspaceVoiceCircleButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 7) {
-                WorkspaceChromeSymbol(systemImage: showsSpark ? "sparkles" : (systemImage ?? "phone.down"), size: 13)
-                if showsSpark {
-                    Text("Voice").font(.system(size: 11, weight: .semibold))
-                }
+            if showsSpark {
+                Color.clear.frame(width: 52, height: 34)
+            } else {
+                hangupLabel
             }
+        }
+        .buttonStyle(.plain)
+        .overlay {
+            if showsSpark {
+                WorkspaceVoiceHiRing(isHovering: isHovering)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onHover { isHovering = $0 }
+        .help(showsSpark ? "Start voice agent" : "End voice call")
+        .accessibilityLabel(showsSpark ? "Start voice agent" : "End voice call")
+    }
+
+    private var hangupLabel: some View {
+        WorkspaceChromeSymbol(systemImage: systemImage ?? "phone.down", size: 13)
             .foregroundStyle(StarterTheme.purpleSoft)
-            .padding(.horizontal, showsSpark ? 12 : 10)
+            .padding(.horizontal, 10)
             .frame(height: 34)
             .background {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(StarterTheme.violet.opacity(isHovering ? 0.24 : 0.15))
                     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(StarterTheme.purpleSoft.opacity(0.25), lineWidth: 1))
             }
+    }
+}
+
+/// Start-voice control. A glowing blue ring with "Hi" in the center. The light breathes in and out.
+private struct WorkspaceVoiceHiRing: View {
+    var isHovering: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    /// One inhale and exhale. Slow on purpose so it never reads as a spinner.
+    private static let loopDuration = 3.6
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { timeline in
+            let cycle = reduceMotion ? 0.35 : timeline.date.timeIntervalSinceReferenceDate
+                .truncatingRemainder(dividingBy: Self.loopDuration) / Self.loopDuration
+            Canvas { context, size in
+                Self.draw(in: &context, size: size, cycle: cycle, hovering: isHovering)
+            }
         }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-        .help(showsSpark ? "Start voice agent" : "End voice call")
-        .accessibilityLabel(showsSpark ? "Start voice agent" : "End voice call")
+        .overlay {
+            if isEnabled {
+                Text("Hi")
+                    .font(.system(size: 13, weight: .light))
+                    .tracking(0.4)
+                    .foregroundStyle(Color.white.opacity(isHovering ? 0.94 : 0.8))
+                    .accessibilityHidden(true)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.white)
+            }
+        }
+        .frame(width: 52, height: 52)
+        .contentShape(Circle())
+        .scaleEffect(isHovering ? 1.04 : 1)
+        .animation(.easeOut(duration: 0.16), value: isHovering)
+        // Layout matches the other footer controls so the ring doesn't stretch the bar.
+        .frame(width: 52, height: 34)
+    }
+
+    private static func draw(in context: inout GraphicsContext, size: CGSize, cycle: Double, hovering: Bool) {
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let breath = 0.5 - 0.5 * cos(cycle * 2 * .pi)
+        let radius = min(size.width, size.height) * (0.285 + 0.018 * breath)
+        let strength = (hovering ? 1.1 : 1) * (0.78 + 0.22 * breath)
+        let circle = Path(ellipseIn: CGRect(
+            x: center.x - radius,
+            y: center.y - radius,
+            width: radius * 2,
+            height: radius * 2
+        ))
+
+        context.drawLayer { layer in
+            layer.addFilter(.blur(radius: 3.2 + 2.4 * breath))
+            layer.stroke(
+                circle,
+                with: .color(Color(red: 0.22, green: 0.62, blue: 1).opacity(0.22 + 0.28 * breath)),
+                lineWidth: 7
+            )
+        }
+
+        let shading = GraphicsContext.Shading.conicGradient(
+            Gradient(stops: ringStops(breath: breath, strength: strength)),
+            center: center,
+            angle: .radians(-0.4)
+        )
+        context.drawLayer { layer in
+            layer.addFilter(.blur(radius: 1.1 + 0.7 * breath))
+            layer.stroke(circle, with: shading, style: StrokeStyle(lineWidth: 2.6 + 0.8 * breath, lineCap: .round))
+        }
+        context.stroke(circle, with: shading, style: StrokeStyle(lineWidth: 1.35, lineCap: .round))
+    }
+
+    /// Full ring, brighter on the left like the still. Nothing travels, so it doesn't look like a loader.
+    private static func ringStops(breath: Double, strength: Double) -> [Gradient.Stop] {
+        func color(_ red: Double, _ green: Double, _ blue: Double, _ alpha: Double) -> Color {
+            Color(red: red, green: green, blue: blue).opacity(min(1, alpha * strength))
+        }
+        let hot = 0.55 + 0.45 * breath
+        return [
+            .init(color: color(0.06, 0.28, 0.95, 0.62), location: 0.00),
+            .init(color: color(0.10, 0.40, 1.00, 0.75), location: 0.18),
+            .init(color: color(0.28, 0.70, 1.00, 0.85 + 0.1 * breath), location: 0.36),
+            .init(color: color(0.62, 0.90, 1.00, hot), location: 0.48),
+            .init(color: color(0.90, 0.98, 1.00, hot), location: 0.54),
+            .init(color: color(0.22, 0.64, 1.00, 0.82), location: 0.68),
+            .init(color: color(0.08, 0.34, 0.98, 0.7), location: 0.84),
+            .init(color: color(0.06, 0.28, 0.95, 0.62), location: 1.00),
+        ]
     }
 }

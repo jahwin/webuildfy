@@ -25,7 +25,7 @@ struct SettingsCategoriesSidebar: View {
                 VStack(alignment: .leading, spacing: 22) {
                     categoryGroup("Personal", sections: [.general])
                     categoryGroup("AI & Models", sections: [.voice, .commitMessages, .previewAutomation, .codingAgent])
-                    categoryGroup("Workspace", sections: [.previewSizes])
+                    categoryGroup("Workspace", sections: [.previewWelcome, .previewSizes])
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 18)

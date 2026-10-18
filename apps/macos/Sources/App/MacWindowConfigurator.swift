@@ -8,7 +8,7 @@ struct MacWindowConfigurator: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
+        let view = TrafficLightAligningView(frame: .zero)
         context.coordinator.attach(to: view)
         return view
     }
@@ -21,6 +21,7 @@ struct MacWindowConfigurator: NSViewRepresentable {
         static let shared = Coordinator()
 
         private var observedWindows = NSHashTable<NSWindow>.weakObjects()
+        private var isAligningTrafficLights = false
 
         private override init() {
             super.init()
@@ -46,6 +47,7 @@ struct MacWindowConfigurator: NSViewRepresentable {
             }
             applyHiddenTitleBarChrome(to: window)
             maximize(window: window)
+            alignTrafficLights(in: window)
         }
 
         /// Matches Electron `titleBarStyle: 'hiddenInset'` — content under the title bar, standard traffic lights.
@@ -83,17 +85,65 @@ struct MacWindowConfigurator: NSViewRepresentable {
             lockedSize(for: sender)
         }
 
+        func windowDidUpdate(_ notification: Notification) {
+            guard let window = notification.object as? NSWindow else { return }
+            alignTrafficLights(in: window)
+        }
+
         private func maximize(window: NSWindow) {
             let frame = WindowMetrics.maximizedFrame(for: window.screen)
             let size = lockedSize(for: window)
             window.minSize = size
             window.maxSize = size
             window.setFrame(frame, display: true)
+            alignTrafficLights(in: window)
+        }
+
+        /// The system parks the close, minimize, and zoom buttons in the short title bar.
+        /// The browser toolbar controls are taller, so those buttons get moved down onto the same center line.
+        fileprivate func alignTrafficLights(in window: NSWindow) {
+            guard !isAligningTrafficLights,
+                  !window.styleMask.contains(.fullScreen),
+                  let contentView = window.contentView else { return }
+
+            isAligningTrafficLights = true
+            defer { isAligningTrafficLights = false }
+
+            let centerFromTop = WindowChromeMetrics.browserToolbarButtonCenterFromTop
+            let contentPoint = NSPoint(
+                x: 0,
+                y: contentView.isFlipped ? centerFromTop : contentView.bounds.height - centerFromTop
+            )
+
+            for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                guard let button = window.standardWindowButton(kind),
+                      !button.isHidden,
+                      let container = button.superview else { continue }
+                let center = container.convert(contentPoint, from: contentView)
+                let originY = center.y - button.frame.height / 2
+                guard abs(button.frame.origin.y - originY) > 0.5 else { continue }
+                button.setFrameOrigin(NSPoint(x: button.frame.origin.x, y: originY))
+            }
         }
 
         private func lockedSize(for window: NSWindow) -> NSSize {
             let frame = WindowMetrics.maximizedFrame(for: window.screen)
             return NSSize(width: frame.width, height: frame.height)
         }
+    }
+}
+
+/// Re-applies traffic-light alignment after AppKit lays the title bar out again.
+private final class TrafficLightAligningView: NSView {
+    override func layout() {
+        super.layout()
+        guard let window else { return }
+        MacWindowConfigurator.Coordinator.shared.alignTrafficLights(in: window)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        MacWindowConfigurator.Coordinator.shared.alignTrafficLights(in: window)
     }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct SettingsPageView: View {
@@ -108,6 +109,8 @@ struct SettingsPageView: View {
                 bucket: AiSettingsCredentialKeys.coding,
                 fields: AiSettingsSchema.codingAgentFields
             )
+        case .previewWelcome:
+            previewWelcomeSection
         case .previewSizes:
             previewSizesSection
         }
@@ -242,6 +245,85 @@ struct SettingsPageView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var previewWelcomeSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SettingsSubsectionHeader(title: "Background image")
+            Text("Shown behind “Welcome to” and the project name when the preview has no page open. A calm scene is used until you add a photo.")
+                .font(.system(size: 13))
+                .foregroundStyle(Color.white.opacity(0.48))
+                .fixedSize(horizontal: false, vertical: true)
+
+            previewWelcomeThumbnail
+                .frame(width: 320, height: 180)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await viewModel.choosePreviewWelcomeImage() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if viewModel.isSavingPreviewWelcome {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "photo")
+                        }
+                        Text(viewModel.previewWelcomeImagePath == nil ? "Add image" : "Replace image")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.white.opacity(0.9))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(StarterTheme.violet.opacity(0.85))
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isSavingPreviewWelcome)
+
+                if viewModel.previewWelcomeImagePath != nil {
+                    Button {
+                        Task { await viewModel.removePreviewWelcomeImage() }
+                    } label: {
+                        Text("Remove")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.82))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isSavingPreviewWelcome)
+                }
+            }
+
+            if let previewWelcomeError = viewModel.previewWelcomeError {
+                Text(previewWelcomeError)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color(red: 252 / 255, green: 165 / 255, blue: 165 / 255))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var previewWelcomeThumbnail: some View {
+        if let imagePath = viewModel.previewWelcomeImagePath,
+           let nsImage = NSImage(contentsOfFile: imagePath) {
+            Image(nsImage: nsImage)
+                .resizable()
+                .scaledToFill()
+        } else {
+            PreviewWelcomeDefaultScene()
         }
     }
 

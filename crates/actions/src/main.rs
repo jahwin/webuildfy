@@ -433,8 +433,7 @@ fn cmd_run_close(state: &Arc<AppState>, message: &Value) -> Result<Option<Value>
         .and_then(|v| v.as_i64())
         .ok_or_else(|| "projectId is required.".to_string())?;
 
-    state.processes.stop_all_for_project(project_id);
-
+    // Leave other actions running. Session end runs these first, then stops whatever is still up.
     with_conn(state, |conn| {
         let actions = list_close_project_actions(conn, project_id).map_err(|e| e.to_string())?;
         let mut results = Vec::new();

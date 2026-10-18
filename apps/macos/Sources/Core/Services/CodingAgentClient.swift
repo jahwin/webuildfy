@@ -216,10 +216,8 @@ final class CodingAgentClient {
         return await send(payload)
     }
 
-    func release(projectId: Int) {
-        Task {
-            _ = await send(["cmd": "release", "projectId": projectId])
-        }
+    func release(projectId: Int) async {
+        _ = await send(["cmd": "release", "projectId": projectId])
     }
 
     private func send(_ payload: [String: Any]) async -> CodingAgentCommandResult {
