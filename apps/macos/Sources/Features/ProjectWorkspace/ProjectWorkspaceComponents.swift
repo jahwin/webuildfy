@@ -906,6 +906,13 @@ private struct WorkspacePreviewWebStack: View {
     }
 }
 
+private enum WorkspaceFooterMetrics {
+    static let verticalPadding: CGFloat = 1.5
+    /// Matches the “Hi” ring control; in-call controls stay 34pt and center inside this slot.
+    static let voiceSlotHeight: CGFloat = 52
+    static let barHeight: CGFloat = 55
+}
+
 struct ProjectWorkspaceBottomBar: View {
     @Bindable var viewModel: ProjectWorkspaceViewModel
     let onEndSession: () -> Void
@@ -1007,8 +1014,8 @@ struct ProjectWorkspaceBottomBar: View {
                 .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(minHeight: 54)
+        .padding(.vertical, WorkspaceFooterMetrics.verticalPadding)
+        .frame(height: WorkspaceFooterMetrics.barHeight)
         .background(StarterTheme.cardBackground)
         .overlay(alignment: .top) {
             Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
@@ -1020,18 +1027,8 @@ struct ProjectWorkspaceBottomBar: View {
 
     @ViewBuilder
     private var footerActions: some View {
-        HStack(spacing: 8) {
-            if !viewModel.voiceAgentStarted {
-                WorkspaceVoiceCircleButton(systemImage: nil, showsSpark: true) {
-                    viewModel.startVoiceAgent()
-                }
-                .disabled(viewModel.isVoiceConnecting)
-            } else {
-                voiceCluster
-                WorkspaceVoiceCircleButton(systemImage: "phone.down", showsSpark: false) {
-                    viewModel.stopVoiceAgent()
-                }
-            }
+        HStack(alignment: .center, spacing: 8) {
+            voiceControlsSlot
 
             Button(action: onEndSession) {
                 Label("End session", systemImage: "rectangle.portrait.and.arrow.right")
@@ -1045,6 +1042,25 @@ struct ProjectWorkspaceBottomBar: View {
             .buttonStyle(.plain)
             .help("End session and return to projects")
         }
+        .animation(nil, value: viewModel.voiceAgentStarted)
+    }
+
+    @ViewBuilder
+    private var voiceControlsSlot: some View {
+        HStack(alignment: .center, spacing: 8) {
+            if !viewModel.voiceAgentStarted {
+                WorkspaceVoiceCircleButton(systemImage: nil, showsSpark: true) {
+                    viewModel.startVoiceAgent()
+                }
+                .disabled(viewModel.isVoiceConnecting)
+            } else {
+                voiceCluster
+                WorkspaceVoiceCircleButton(systemImage: "phone.down", showsSpark: false) {
+                    viewModel.stopVoiceAgent()
+                }
+            }
+        }
+        .frame(height: WorkspaceFooterMetrics.voiceSlotHeight, alignment: .center)
     }
 
     private var voiceCluster: some View {
@@ -1113,18 +1129,15 @@ private struct WorkspaceVoiceCircleButton: View {
     var body: some View {
         Button(action: action) {
             if showsSpark {
-                Color.clear.frame(width: 52, height: 34)
+                WorkspaceVoiceHiRing(isHovering: isHovering)
+                    .frame(width: 52, height: 52)
             } else {
                 hangupLabel
             }
         }
         .buttonStyle(.plain)
-        .overlay {
-            if showsSpark {
-                WorkspaceVoiceHiRing(isHovering: isHovering)
-                    .allowsHitTesting(false)
-            }
-        }
+        .frame(width: showsSpark ? 52 : nil, height: showsSpark ? 52 : 34)
+        .contentShape(showsSpark ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: 9, style: .continuous)))
         .onHover { isHovering = $0 }
         .help(showsSpark ? "Start voice agent" : "End voice call")
         .accessibilityLabel(showsSpark ? "Start voice agent" : "End voice call")
@@ -1173,12 +1186,8 @@ private struct WorkspaceVoiceHiRing: View {
                     .tint(.white)
             }
         }
-        .frame(width: 52, height: 52)
-        .contentShape(Circle())
         .scaleEffect(isHovering ? 1.04 : 1)
         .animation(.easeOut(duration: 0.16), value: isHovering)
-        // Layout matches the other footer controls so the ring doesn't stretch the bar.
-        .frame(width: 52, height: 34)
     }
 
     private static func draw(in context: inout GraphicsContext, size: CGSize, cycle: Double, hovering: Bool) {
