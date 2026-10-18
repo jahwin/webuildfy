@@ -20,6 +20,54 @@ enum SQLiteDatabaseBootstrap {
         try exec(DatabaseMigrations.v5PreviewBookmarks, on: database)
         try applyV6ProjectActionFields(on: database)
         try exec(DatabaseMigrations.v7ProjectSkills, on: database)
+        try applyV8ProjectIcons(on: database)
+        try applyV9ProjectIconDeepScan(on: database)
+    }
+
+    private static func applyV9ProjectIconDeepScan(on database: OpaquePointer?) throws {
+        let statements = [
+            "ALTER TABLE projects ADD COLUMN icon_deep_scan_root_mtime REAL;",
+            """
+            UPDATE schema_meta SET schema_version = 9, updated_at = datetime('now') WHERE id = 1;
+            """,
+        ]
+
+        for sql in statements {
+            var errorMessage: UnsafeMutablePointer<CChar>?
+            let result = sqlite3_exec(database, sql, nil, nil, &errorMessage)
+            if result != SQLITE_OK {
+                let message = errorMessage.map { String(cString: $0) } ?? ""
+                if let errorMessage { sqlite3_free(errorMessage) }
+                if message.contains("duplicate column") {
+                    continue
+                }
+                throw DatabaseBootstrapError.bootstrap(message.isEmpty ? "Migration V9 failed." : message)
+            }
+        }
+    }
+
+    private static func applyV8ProjectIcons(on database: OpaquePointer?) throws {
+        let statements = [
+            "ALTER TABLE projects ADD COLUMN icon_path TEXT;",
+            "ALTER TABLE projects ADD COLUMN icon_source_path TEXT;",
+            "ALTER TABLE projects ADD COLUMN icon_source_mtime REAL;",
+            """
+            UPDATE schema_meta SET schema_version = 8, updated_at = datetime('now') WHERE id = 1;
+            """,
+        ]
+
+        for sql in statements {
+            var errorMessage: UnsafeMutablePointer<CChar>?
+            let result = sqlite3_exec(database, sql, nil, nil, &errorMessage)
+            if result != SQLITE_OK {
+                let message = errorMessage.map { String(cString: $0) } ?? ""
+                if let errorMessage { sqlite3_free(errorMessage) }
+                if message.contains("duplicate column") {
+                    continue
+                }
+                throw DatabaseBootstrapError.bootstrap(message.isEmpty ? "Migration V8 failed." : message)
+            }
+        }
     }
 
     private static func applyV6ProjectActionFields(on database: OpaquePointer?) throws {

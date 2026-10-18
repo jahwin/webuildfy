@@ -397,11 +397,15 @@ struct ProjectWorkspaceTabSidebar: View {
         VStack(spacing: 0) {
             if isExpanded {
                 HStack(spacing: 10) {
-                    Image(systemName: "square.stack.3d.up")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(StarterTheme.purpleSoft)
-                        .frame(width: 34, height: 34)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(StarterTheme.violet.opacity(0.12)))
+                    if let project = viewModel.project {
+                        ProjectEmblem(project: project, size: 34)
+                    } else {
+                        Image(systemName: "square.stack.3d.up")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(StarterTheme.purpleSoft)
+                            .frame(width: 34, height: 34)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(StarterTheme.violet.opacity(0.12)))
+                    }
                     Text(viewModel.displayProjectName)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(StarterTheme.foreground)

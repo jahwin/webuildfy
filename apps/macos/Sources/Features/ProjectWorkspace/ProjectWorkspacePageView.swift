@@ -31,6 +31,9 @@ struct ProjectWorkspacePageView: View {
         .task(id: appState.databaseStatus) {
             await syncDatabaseAndRefresh()
         }
+        .onDisappear {
+            viewModel.persistPreviewSessionOnExit()
+        }
         .alert("Voice agent", isPresented: Binding(
             get: { viewModel.voiceError != nil },
             set: { if !$0 { viewModel.voiceError = nil } }
@@ -176,6 +179,25 @@ struct ProjectWorkspacePageView: View {
             }
         }
         .animation(.easeOut(duration: 0.16), value: viewModel.isLastCommandOpen)
+        .overlay {
+            if let prompt = viewModel.previewDownloadPrompt {
+                WorkspacePreviewDownloadOverlay(
+                    prompt: prompt,
+                    downloadFolderPaths: viewModel.project?.downloadFolderPaths ?? [],
+                    onSaveToFolder: { path, filename in
+                        viewModel.savePreviewDownload(toProjectFolder: path, filename: filename)
+                    },
+                    onChooseOtherLocation: { filename in
+                        viewModel.savePreviewDownloadToOtherLocation(filename: filename)
+                    },
+                    onCancel: {
+                        viewModel.cancelPreviewDownloadPrompt()
+                    }
+                )
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: viewModel.previewDownloadPrompt?.id)
     }
 
     private var workspacePreview: some View {

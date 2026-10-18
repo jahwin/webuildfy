@@ -21,6 +21,13 @@ enum StarterTheme {
     /// Space list appears after the logo has settled.
     static let contentFade = Animation.easeOut(duration: 0.65).delay(0.42)
 
+    /// Staggered project cards on the projects page.
+    static func projectsCardReveal(index: Int) -> Animation {
+        let capped = min(index, 14)
+        return .spring(response: 0.52, dampingFraction: 0.86)
+            .delay(Double(capped) * 0.04)
+    }
+
     static let brandTopInset: CGFloat = 56
     static let brandLogoRevealedSize: CGFloat = 68
     static let brandLogoIntroSize: CGFloat = 104

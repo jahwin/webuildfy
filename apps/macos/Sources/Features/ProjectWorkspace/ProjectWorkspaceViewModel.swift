@@ -80,7 +80,7 @@ final class ProjectWorkspaceViewModel {
     var isNetworkPresented = false
     var networkEntries: [WorkspaceNetworkEntry] = []
 
-    let webHost = WorkspacePreviewWebHost()
+    let webHost: WorkspacePreviewWebHost
 
     var customPreviewDevices: [CustomPreviewDevice] = []
     var previewWelcomeImagePath: String?
@@ -136,6 +136,7 @@ final class ProjectWorkspaceViewModel {
     /// Voice-agent preview capture. Mirrors the Electron scan, flash, and flight into the coding agent.
     var visualHandoff: WorkspaceVisualHandoffState?
     var isVisualCaptureActive = false
+    var previewDownloadPrompt: WorkspacePreviewDownloadPrompt?
 
     var hidesFloatingPanelsForVisualCapture: Bool {
         isVisualCaptureActive && visualHandoff?.phase != .attaching
@@ -184,9 +185,16 @@ final class ProjectWorkspaceViewModel {
     private var planImplementationAgentStarted = false
     private var planImplementationSummaryStatus = "idle"
     private var planImplementationCancelled = false
+    private enum PendingPreviewDownloadDelivery {
+        case webKit(complete: (URL?) -> Void)
+        case fileData(Data)
+    }
+
+    private var pendingDownloadDestinations: [(filename: String, delivery: PendingPreviewDownloadDelivery)] = []
 
     init(projectId: Int) {
         self.projectId = projectId
+        webHost = WorkspacePreviewWebHost(projectId: projectId)
         planCanvas = ProjectPlanStore.loadCanvas(projectId: projectId)
         planDraft = ProjectPlanStore.loadDraft(projectId: projectId)
         planImplementation = ProjectPlanImplementationState(
@@ -197,6 +205,16 @@ final class ProjectWorkspaceViewModel {
         }
         webHost.onOpenNewTab = { [weak self] url in
             self?.openURLInNewTab(url)
+        }
+        webHost.requestDownloadDestination = { [weak self] filename, complete in
+            Task { @MainActor in
+                self?.enqueuePreviewDownloadDestination(filename: filename, complete: complete)
+            }
+        }
+        webHost.onScriptDownload = { [weak self] filename, data in
+            Task { @MainActor in
+                self?.enqueuePreviewDownloadFromScript(filename: filename, data: data)
+            }
         }
         CodingAgentClient.shared.onEvent = { [weak self] eventProjectId, payload in
             guard let self, self.projectId == eventProjectId else { return }
@@ -248,6 +266,7 @@ final class ProjectWorkspaceViewModel {
         guard previewDevicesByTab[activeTabId] != normalized else { return }
         previewDevicesByTab[activeTabId] = normalized
         webHost.notifyViewportResize(tabId: activeTabId)
+        persistPreviewSession()
     }
 
     func resolvedConstrainedPreviewHeight(availableHeight: CGFloat) -> CGFloat {
@@ -269,6 +288,7 @@ final class ProjectWorkspaceViewModel {
         )
         let minHeight = min(Self.constrainedPreviewMinHeight, maxHeight)
         previewHeightsByTab[activeTabId] = min(max(height, minHeight), maxHeight)
+        persistPreviewSession()
     }
 
     func notifyActivePreviewViewportResize() {
@@ -340,19 +360,12 @@ final class ProjectWorkspaceViewModel {
             try? ProjectStore.touchLastOpened(databaseURL: databaseURL, projectId: projectId)
 
             if previewTabs.isEmpty {
-                let tabId = "primary-\(projectId)"
-                previewTabs = [
-                    WorkspacePreviewTab(
-                        id: tabId,
-                        label: displayProjectName,
-                        url: nil,
-                        isPrimary: true,
-                        isBookmarked: false
-                    ),
-                ]
-                activeTabId = tabId
+                if !restorePreviewSession() {
+                    installDefaultPrimaryTab()
+                }
             }
             try loadBookmarks()
+            loadPreviewTabsAfterRestore()
             reloadCustomPreviewDevices()
             reloadPreviewWelcomeBackground()
             reloadProjectNotes()
@@ -411,6 +424,7 @@ final class ProjectWorkspaceViewModel {
         syncNetworkEntries()
         ensureLoaded(id)
         webHost.notifyViewportResize(tabId: id)
+        persistPreviewSession()
     }
 
     func presentNetwork() {
@@ -1485,6 +1499,73 @@ final class ProjectWorkspaceViewModel {
         }
     }
 
+    func enqueuePreviewDownloadDestination(filename: String, complete: @escaping (URL?) -> Void) {
+        pendingDownloadDestinations.append((filename: filename, delivery: .webKit(complete: complete)))
+        presentNextPreviewDownloadPromptIfNeeded()
+    }
+
+    func enqueuePreviewDownloadFromScript(filename: String, data: Data) {
+        pendingDownloadDestinations.append((filename: filename, delivery: .fileData(data)))
+        presentNextPreviewDownloadPromptIfNeeded()
+    }
+
+    func savePreviewDownload(toProjectFolder path: String, filename: String) {
+        guard let prompt = previewDownloadPrompt else { return }
+        guard let resolved = WorkspacePreviewDownloadDestination.sanitizedFilename(
+            filename,
+            fallback: prompt.suggestedFilename
+        ) else { return }
+        let destination = WorkspacePreviewDownloadDestination.uniqueFileURL(
+            inDirectory: path,
+            filename: resolved
+        )
+        finishPreviewDownloadPrompt(with: destination)
+    }
+
+    func savePreviewDownloadToOtherLocation(filename: String) {
+        guard let prompt = previewDownloadPrompt else { return }
+        guard let resolved = WorkspacePreviewDownloadDestination.sanitizedFilename(
+            filename,
+            fallback: prompt.suggestedFilename
+        ) else { return }
+        let destination = WorkspacePreviewDownloadDestination.pickOtherLocation(
+            suggestedFilename: resolved
+        )
+        finishPreviewDownloadPrompt(with: destination)
+    }
+
+    func cancelPreviewDownloadPrompt() {
+        finishPreviewDownloadPrompt(with: nil)
+    }
+
+    private func presentNextPreviewDownloadPromptIfNeeded() {
+        guard previewDownloadPrompt == nil, !pendingDownloadDestinations.isEmpty else { return }
+        let next = pendingDownloadDestinations[0]
+        previewDownloadPrompt = WorkspacePreviewDownloadPrompt(suggestedFilename: next.filename)
+    }
+
+    private func finishPreviewDownloadPrompt(with destination: URL?) {
+        guard !pendingDownloadDestinations.isEmpty else {
+            previewDownloadPrompt = nil
+            return
+        }
+        let pending = pendingDownloadDestinations.removeFirst()
+        previewDownloadPrompt = nil
+        switch pending.delivery {
+        case .webKit(let complete):
+            complete(destination)
+        case .fileData(let data):
+            if let destination {
+                do {
+                    try data.write(to: destination, options: .atomic)
+                } catch {
+                    self.error = "Could not save download: \(error.localizedDescription)"
+                }
+            }
+        }
+        presentNextPreviewDownloadPromptIfNeeded()
+    }
+
     func goBack() {
         guard let tab = activeTab, tab.canGoBack else { return }
         webHost.goBack(tab.id)
@@ -1538,6 +1619,7 @@ final class ProjectWorkspaceViewModel {
         )
         previewTabs.append(tab)
         activeTabId = tab.id
+        persistPreviewSession()
     }
 
     func reorderTabs(fromId: String, toId: String, placeAfter: Bool) {
@@ -1551,6 +1633,7 @@ final class ProjectWorkspaceViewModel {
         next.insert(moved, at: placeAfter ? targetIndex + 1 : targetIndex)
         guard next.map(\.id) != previewTabs.map(\.id) else { return }
         previewTabs = next
+        persistPreviewSession()
     }
 
     func closeTab(_ id: String) {
@@ -1564,6 +1647,7 @@ final class ProjectWorkspaceViewModel {
             activeTabId = fallback.id
         }
         syncNetworkEntries()
+        persistPreviewSession()
     }
 
     func toggleBookmark() {
@@ -1589,6 +1673,7 @@ final class ProjectWorkspaceViewModel {
             }
             if activeTabId == tab.id { activeTabId = newId }
             syncNetworkEntries()
+            persistPreviewSession()
             return
         }
 
@@ -1610,6 +1695,7 @@ final class ProjectWorkspaceViewModel {
             }
             if activeTabId == tab.id { activeTabId = newId }
             syncNetworkEntries()
+            persistPreviewSession()
         } catch {
             self.error = error.localizedDescription
         }
@@ -1631,6 +1717,7 @@ final class ProjectWorkspaceViewModel {
 
     /// Close actions run first, then anything still running, then voice, then the coding agent.
     func prepareEndSession() async {
+        persistPreviewSession()
         if let projectPayload = projectActionsPayload() {
             _ = await ProjectActionsClient.shared.runClose(project: projectPayload, projectId: projectId)
         }
@@ -1844,37 +1931,56 @@ final class ProjectWorkspaceViewModel {
     }
 
     private func openActionPreviewTab(_ action: ProjectAction, url: String? = nil, tabOnly: Bool = false) {
-        let tabId = "action-\(action.id)"
-        let label = action.name
+        let actionTabId = "action-\(action.id)"
         let previewURL = (tabOnly ? nil : url)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let shouldLoad = previewURL?.isEmpty == false
-        if shouldLoad, let previewURL, let previous = actionPreviewLoadedURL[action.id], PreviewAddress.samePage(previous, previewURL) {
-            return
+
+        if shouldLoad, let previewURL {
+            if let existing = previewTab(matchingURL: previewURL) {
+                recordActionPreviewURL(action.id, raw: previewURL)
+                focusPreviewTab(existing.id, url: previewURL)
+                return
+            }
         }
 
-        if previewTabs.contains(where: { $0.id == tabId }) {
-            activeTabId = tabId
-            if shouldLoad, let previewURL, let parsed = URL(string: previewURL) {
-                actionPreviewLoadedURL[action.id] = previewURL
-                updateTab(tabId) { $0.url = previewURL }
-                webHost.load(parsed, in: tabId)
+        if previewTabs.contains(where: { $0.id == actionTabId }) {
+            if shouldLoad, let previewURL {
+                recordActionPreviewURL(action.id, raw: previewURL)
+                focusPreviewTab(actionTabId, url: previewURL)
+            } else {
+                activeTabId = actionTabId
+                syncNetworkEntries()
+                ensureLoaded(actionTabId)
+                persistPreviewSession()
             }
             return
         }
 
+        if shouldLoad, let previewURL, let normalized = normalizedPreviewURL(previewURL) {
+            let tab = WorkspacePreviewTab(
+                id: "tab-\(UUID().uuidString.lowercased())",
+                label: action.name,
+                url: normalized,
+                isPrimary: false,
+                isBookmarked: false
+            )
+            previewTabs.append(tab)
+            recordActionPreviewURL(action.id, raw: previewURL)
+            focusPreviewTab(tab.id, url: normalized)
+            return
+        }
+
         let tab = WorkspacePreviewTab(
-            id: tabId,
-            label: label,
-            url: shouldLoad ? previewURL : nil,
+            id: actionTabId,
+            label: action.name,
+            url: nil,
             isPrimary: false,
             isBookmarked: false
         )
         previewTabs.append(tab)
-        activeTabId = tabId
-        if shouldLoad, let previewURL, let parsed = URL(string: previewURL) {
-            actionPreviewLoadedURL[action.id] = previewURL
-            webHost.load(parsed, in: tabId)
-        }
+        activeTabId = actionTabId
+        syncNetworkEntries()
+        persistPreviewSession()
     }
 
     private func queuedContextPayload() -> [[String: String]] {
@@ -2450,6 +2556,93 @@ final class ProjectWorkspaceViewModel {
         return false
     }
 
+    private func installDefaultPrimaryTab() {
+        let tabId = "primary-\(projectId)"
+        previewTabs = [
+            WorkspacePreviewTab(
+                id: tabId,
+                label: displayProjectName,
+                url: nil,
+                isPrimary: true,
+                isBookmarked: false
+            ),
+        ]
+        activeTabId = tabId
+    }
+
+    @discardableResult
+    private func restorePreviewSession() -> Bool {
+        guard let stored = PreviewSessionStore.load(projectId: projectId), !stored.tabs.isEmpty else {
+            return false
+        }
+
+        previewTabs = stored.tabs.map { storedTab in
+            WorkspacePreviewTab(
+                id: storedTab.id,
+                label: storedTab.label,
+                url: storedTab.url,
+                isPrimary: storedTab.isPrimary,
+                isBookmarked: storedTab.isBookmarked,
+                bookmarkId: storedTab.bookmarkId,
+                hasLoadedOnce: storedTab.url != nil
+            )
+        }
+        activeTabId = stored.activeTabId
+        previewDevicesByTab = stored.previewDevicesByTab
+        previewHeightsByTab = stored.previewHeightsByTab.mapValues { CGFloat($0) }
+        sanitizePreviewDeviceSelections()
+
+        if let primaryIndex = previewTabs.firstIndex(where: \.isPrimary) {
+            updateTab(previewTabs[primaryIndex].id) { $0.label = displayProjectName }
+        }
+        return true
+    }
+
+    private func loadPreviewTabsAfterRestore() {
+        for tab in previewTabs where tab.url != nil {
+            ensureLoaded(tab.id)
+        }
+        syncNetworkEntries()
+    }
+
+    private func syncPreviewTabURLsFromWebHost() {
+        for tab in previewTabs {
+            guard let liveURL = webHost.currentURL(for: tab.id) else { continue }
+            updateTab(tab.id) { tab in
+                tab.url = liveURL
+                if !tab.isPrimary && !tab.isBookmarked {
+                    tab.label = PreviewAddress.tabLabel(for: liveURL)
+                }
+            }
+        }
+    }
+
+    func persistPreviewSessionOnExit() {
+        persistPreviewSession()
+    }
+
+    private func persistPreviewSession() {
+        syncPreviewTabURLsFromWebHost()
+        let tabs = previewTabs.map { tab in
+            StoredPreviewTab(
+                id: tab.id,
+                label: tab.label,
+                url: tab.url,
+                isPrimary: tab.isPrimary,
+                isBookmarked: tab.isBookmarked,
+                bookmarkId: tab.bookmarkId
+            )
+        }
+        guard !tabs.isEmpty else { return }
+        let session = StoredPreviewSession(
+            activeTabId: activeTabId,
+            tabs: tabs,
+            previewDevicesByTab: previewDevicesByTab,
+            previewHeightsByTab: previewHeightsByTab.mapValues { Double($0) }
+        )
+        PreviewSessionStore.save(session, projectId: projectId)
+    }
+
     private func loadBookmarks() throws {
         guard let databaseURL else { return }
         let bookmarks = try PreviewBookmarkStore.fetch(databaseURL: databaseURL, projectId: projectId)
@@ -2471,12 +2664,8 @@ final class ProjectWorkspaceViewModel {
 
     private func openURLInNewTab(_ url: URL) {
         guard let normalized = PreviewAddress.normalize(url.absoluteString) else { return }
-        if let existing = previewTabs.first(where: { tab in
-            if let current = tab.url, PreviewAddress.samePage(current, normalized) { return true }
-            if let live = webHost.currentURL(for: tab.id), PreviewAddress.samePage(live, normalized) { return true }
-            return false
-        }) {
-            activeTabId = existing.id
+        if let existing = previewTab(matchingURL: normalized) {
+            focusPreviewTab(existing.id, url: normalized)
             return
         }
         let tab = WorkspacePreviewTab(
@@ -2487,10 +2676,53 @@ final class ProjectWorkspaceViewModel {
             isBookmarked: false
         )
         previewTabs.append(tab)
-        activeTabId = tab.id
-        if let parsed = URL(string: normalized) {
-            webHost.load(parsed, in: tab.id)
+        focusPreviewTab(tab.id, url: normalized)
+        persistPreviewSession()
+    }
+
+    private func normalizedPreviewURL(_ raw: String) -> String? {
+        PreviewAddress.normalize(raw) ?? (URL(string: raw) != nil ? raw : nil)
+    }
+
+    private func previewTab(matchingURL raw: String) -> WorkspacePreviewTab? {
+        guard let normalized = normalizedPreviewURL(raw) else { return nil }
+        return previewTabs.first { tab in
+            if let current = tab.url, PreviewAddress.samePage(current, normalized) { return true }
+            if let live = webHost.currentURL(for: tab.id), PreviewAddress.samePage(live, normalized) { return true }
+            return false
         }
+    }
+
+    private func recordActionPreviewURL(_ actionId: Int, raw: String) {
+        actionPreviewLoadedURL[actionId] = normalizedPreviewURL(raw) ?? raw
+    }
+
+    private func focusPreviewTab(_ tabId: String, url raw: String?) {
+        activeTabId = tabId
+        syncNetworkEntries()
+
+        guard let raw,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let normalized = normalizedPreviewURL(raw)
+        else {
+            ensureLoaded(tabId)
+            webHost.notifyViewportResize(tabId: tabId)
+            return
+        }
+
+        let currentURL = previewTabs.first(where: { $0.id == tabId })?.url ?? webHost.currentURL(for: tabId)
+        if let currentURL, PreviewAddress.samePage(currentURL, normalized) {
+            updateTab(tabId) { $0.url = normalized }
+            if webHost.existingWebView(for: tabId) != nil {
+                webHost.reload(tabId)
+            } else if let url = URL(string: normalized) {
+                webHost.load(url, in: tabId)
+            }
+        } else {
+            navigate(tabId: tabId, urlString: normalized)
+        }
+        webHost.notifyViewportResize(tabId: tabId)
+        persistPreviewSession()
     }
 
     private func bookmarkLabel(for tab: WorkspacePreviewTab, url: String) -> String {
@@ -2514,6 +2746,7 @@ final class ProjectWorkspaceViewModel {
         if let url = URL(string: urlString) {
             webHost.load(url, in: tabId)
         }
+        persistPreviewSession()
     }
 
     private func ensureLoaded(_ id: String) {

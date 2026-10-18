@@ -29,11 +29,16 @@ struct WorkspaceNetworkEntry: Identifiable, Equatable {
     var error: String? = nil
 }
 
-final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     var onStateChange: ((String) -> Void)?
     var onOpenNewTab: ((URL) -> Void)?
+    /// Filename suggestion plus completion with a file URL, or `nil` to cancel the download.
+    var requestDownloadDestination: ((String, @escaping (URL?) -> Void) -> Void)?
+    /// Blob / data URL saves bridged from injected JavaScript.
+    var onScriptDownload: ((String, Data) -> Void)?
 
     private let scriptProxy = WorkspaceNetworkScriptProxy()
+    private let downloadScriptProxy = WorkspaceNetworkScriptProxy()
     private var views: [String: WKWebView] = [:]
     private var tabByView: [ObjectIdentifier: String] = [:]
     private var navigationStartedAt: [ObjectIdentifier: Date] = [:]
@@ -52,8 +57,15 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     private var cropTabId: String?
     private var cropComplete: ((CGRect, CGSize) -> Void)?
     private var cropCancel: (() -> Void)?
+    private var authPopups: [WorkspacePreviewAuthPopup] = []
 
-    override init() {
+    private let websiteDataStore: WKWebsiteDataStore
+
+    /// Desktop Safari user agent so Google OAuth accepts the sign-in popup.
+    private static let safariUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+    init(projectId: Int) {
+        websiteDataStore = WorkspacePreviewWebsiteDataStore.dataStore(for: projectId)
         super.init()
         scriptProxy.target = self
     }
@@ -62,7 +74,7 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         if let existing = views[tabId] { return existing }
 
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = websiteDataStore
         let controller = WKUserContentController()
         controller.addUserScript(
             WKUserScript(
@@ -71,8 +83,18 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
                 forMainFrameOnly: false
             )
         )
+        controller.addUserScript(
+            WKUserScript(
+                source: WorkspacePreviewDownloadBridgeScript.source,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            )
+        )
         controller.add(scriptProxy, name: WorkspaceNetworkMonitorScript.handlerName)
+        downloadScriptProxy.target = self
+        controller.add(downloadScriptProxy, name: WorkspacePreviewDownloadBridgeScript.handlerName)
         configuration.userContentController = controller
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
@@ -402,6 +424,10 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
+        if message.name == WorkspacePreviewDownloadBridgeScript.handlerName {
+            handlePreviewDownloadScriptMessage(message.body)
+            return
+        }
         guard message.name == WorkspaceNetworkMonitorScript.handlerName,
               let body = Self.objectDictionary(message.body),
               let webView = message.webView,
@@ -478,6 +504,11 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
                 if !headers.isEmpty { entries[index].responseHeaders = headers }
             }
         }
+        if shouldDownloadNavigationResponse(navigationResponse) {
+            decisionHandler(.download)
+            publish(webView)
+            return
+        }
         decisionHandler(.allow)
         publish(webView)
     }
@@ -485,9 +516,41 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+    ) {
+        if shouldDownloadNavigationAction(navigationAction) {
+            decisionHandler(.download, preferences)
+            return
+        }
+        applyNavigationActionPolicy(webView, navigationAction: navigationAction) { policy in
+            decisionHandler(policy, preferences)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if shouldDownloadNavigationAction(navigationAction) {
+            decisionHandler(.download)
+            return
+        }
+        applyNavigationActionPolicy(webView, navigationAction: navigationAction, decisionHandler: decisionHandler)
+    }
+
+    private func applyNavigationActionPolicy(
+        _ webView: WKWebView,
+        navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         if navigationAction.targetFrame == nil {
+            if isAuthPopup(webView) {
+                webView.load(navigationAction.request)
+                decisionHandler(.cancel)
+                return
+            }
             // Only a real click should open another tab. Dev-server redirects often
             // arrive with no target frame, and opening those as a new load refreshes forever.
             if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
@@ -511,6 +574,35 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         decisionHandler(.allow)
     }
 
+    private func shouldDownloadNavigationAction(_ navigationAction: WKNavigationAction) -> Bool {
+        if navigationAction.shouldPerformDownload { return true }
+        guard let url = navigationAction.request.url else { return false }
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "blob" || scheme == "data" else { return false }
+        if navigationAction.navigationType == .linkActivated { return true }
+        if navigationAction.targetFrame?.isMainFrame != false { return true }
+        return false
+    }
+
+    private func shouldDownloadNavigationResponse(_ navigationResponse: WKNavigationResponse) -> Bool {
+        if !navigationResponse.canShowMIMEType { return true }
+        guard let http = navigationResponse.response as? HTTPURLResponse else { return false }
+        let disposition = http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
+        return disposition.contains("attachment")
+    }
+
+    private func handlePreviewDownloadScriptMessage(_ body: Any) {
+        guard let payload = Self.objectDictionary(body),
+              let filename = payload["filename"] as? String,
+              let base64 = payload["base64"] as? String,
+              let data = Data(base64Encoded: base64),
+              !data.isEmpty
+        else { return }
+        let trimmed = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suggested = trimmed.isEmpty ? "download" : trimmed
+        onScriptDownload?(suggested, data)
+    }
+
     /// Keep local previews stable while allowing forms, redirects and SPA routing.
     func shouldBlockAutomaticReload(tabId: String, url: String, type: WKNavigationType) -> Bool {
         guard type == .reload else { return false }
@@ -524,10 +616,53 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
-            onOpenNewTab?(url)
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let popupView = WKWebView(frame: .zero, configuration: configuration)
+        popupView.uiDelegate = self
+        popupView.navigationDelegate = self
+        popupView.customUserAgent = Self.safariUserAgent
+        popupView.allowsBackForwardNavigationGestures = true
+
+        let popup = WorkspacePreviewAuthPopup(webView: popupView, features: windowFeatures)
+        popup.onClose = { [weak self, weak popupView] in
+            guard let self, let popupView else { return }
+            self.authPopups.removeAll { $0.webView === popupView }
         }
-        return nil
+        authPopups.append(popup)
+        popup.show()
+        return popupView
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        authPopups.first { $0.webView === webView }?.close()
+    }
+
+    private func isAuthPopup(_ webView: WKWebView) -> Bool {
+        authPopups.contains { $0.webView === webView }
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        let filename = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "download"
+            : suggestedFilename
+        if let requestDownloadDestination {
+            requestDownloadDestination(filename, completionHandler)
+        } else {
+            completionHandler(nil)
+        }
     }
 
     private func finishDocument(_ webView: WKWebView, navigation: WKNavigation?, error: Error?) {

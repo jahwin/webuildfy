@@ -8,7 +8,7 @@ final class WorkspaceSidebarRenderCheck: XCTestCase {
         _ = NSApplication.shared
         NSApp.appearance = NSAppearance(named: .darkAqua)
         let model = ProjectWorkspaceViewModel(projectId: -987654)
-        model.project = Project(id: -987654, name: "izitini", displayName: nil, path: "/tmp", spaceId: nil, workspaceId: nil, projectType: "Next.js", isPinned: false, createdAt: "2026-10-18", lastOpenedAt: nil, lastActivityAt: nil, downloadFolderPaths: [], workspace: nil)
+        model.project = Project(id: -987654, name: "izitini", displayName: nil, path: "/tmp", spaceId: nil, workspaceId: nil, projectType: "Next.js", isPinned: false, createdAt: "2026-10-18", lastOpenedAt: nil, lastActivityAt: nil, downloadFolderPaths: [], iconPath: nil, iconSourcePath: nil, iconSourceMtime: nil, iconDeepScanRootMtime: nil, workspace: nil)
         model.previewTabs = [
             WorkspacePreviewTab(id: "preview", label: "izitini", url: "http://localhost:3000", isPrimary: true, isBookmarked: false, canGoBack: true),
             WorkspacePreviewTab(id: "docs", label: "Documentation", url: "https://example.com/docs", isPrimary: false, isBookmarked: true),

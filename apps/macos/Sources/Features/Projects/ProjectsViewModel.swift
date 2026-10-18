@@ -21,6 +21,7 @@ final class ProjectsViewModel {
 
     private var databaseURL: URL?
     private let spaceId: Int
+    private var iconSyncToken = 0
 
     init(spaceId: Int) {
         self.spaceId = spaceId
@@ -38,21 +39,33 @@ final class ProjectsViewModel {
             return
         }
 
-        isLoading = true
-        isSpaceLoading = true
+        let showBlockingLoader = projects.isEmpty
+        if showBlockingLoader {
+            isLoading = true
+            isSpaceLoading = true
+        }
         error = nil
         spaceError = nil
 
+        let url = databaseURL
+        let targetSpaceId = spaceId
+
         do {
-            if let loadedSpace = try SpaceStore.fetchById(databaseURL: databaseURL, id: spaceId) {
+            let payload = try await Task.detached(priority: .userInitiated) {
+                RefreshPayload(
+                    space: try SpaceStore.fetchById(databaseURL: url, id: targetSpaceId),
+                    projects: try ProjectStore.fetchAll(databaseURL: url, backfillTypes: true)
+                )
+            }.value
+
+            if let loadedSpace = payload.space {
                 space = loadedSpace
             } else {
                 spaceError = "Space not found."
                 space = nil
             }
             isSpaceLoading = false
-            projects = try ProjectStore.fetchAll(databaseURL: databaseURL)
-            await loadSummaries(for: displayProjects.map(\.id))
+            projects = payload.projects
         } catch {
             self.error = error.localizedDescription
             projects = []
@@ -61,24 +74,100 @@ final class ProjectsViewModel {
         }
 
         isLoading = false
+        syncProjectIconsInBackground()
+    }
+
+    func syncProjectIconsInBackground() {
+        guard let databaseURL else { return }
+
+        iconSyncToken += 1
+        let token = iconSyncToken
+
+        let states = displayProjects.map {
+            ProjectIconService.ProjectIconState(
+                projectId: $0.id,
+                folderPath: $0.path,
+                iconPath: $0.iconPath,
+                iconSourcePath: $0.iconSourcePath,
+                iconSourceMtime: $0.iconSourceMtime,
+                iconDeepScanRootMtime: $0.iconDeepScanRootMtime
+            )
+        }
+        guard !states.isEmpty else { return }
+
+        let url = databaseURL
+
+        Task.detached(priority: .utility) {
+            if let quickUpdates = try? ProjectIconService.syncQuick(databaseURL: url, projects: states),
+               !quickUpdates.isEmpty {
+                await MainActor.run { [weak self] in
+                    guard let self, token == self.iconSyncToken else { return }
+                    self.applyIconUpdates(quickUpdates)
+                }
+            }
+
+            let latestStates = await MainActor.run { [weak self] () -> [ProjectIconService.ProjectIconState] in
+                guard let self, token == self.iconSyncToken else { return [] }
+                return self.displayProjects.map {
+                    ProjectIconService.ProjectIconState(
+                        projectId: $0.id,
+                        folderPath: $0.path,
+                        iconPath: $0.iconPath,
+                        iconSourcePath: $0.iconSourcePath,
+                        iconSourceMtime: $0.iconSourceMtime,
+                        iconDeepScanRootMtime: $0.iconDeepScanRootMtime
+                    )
+                }
+            }
+            guard !latestStates.isEmpty else { return }
+
+            guard let deepUpdates = try? ProjectIconService.syncDeepScan(databaseURL: url, projects: latestStates),
+                  !deepUpdates.isEmpty
+            else { return }
+
+            await MainActor.run { [weak self] in
+                guard let self, token == self.iconSyncToken else { return }
+                self.applyIconUpdates(deepUpdates)
+            }
+        }
+    }
+
+    private func applyIconUpdates(_ updates: [ProjectIconService.IconUpdate]) {
+        let byId = Dictionary(uniqueKeysWithValues: updates.map { ($0.projectId, $0) })
+        projects = projects.map { project in
+            guard let update = byId[project.id] else { return project }
+            return project.applyingIconUpdate(update)
+        }
     }
 
     func loadSummaries(for projectIds: [Int]) async {
         guard let databaseURL, !projectIds.isEmpty else {
-            summaries = [:]
+            if projectIds.isEmpty {
+                summaries = [:]
+            }
             return
         }
 
+        let url = databaseURL
+        let ids = projectIds
+
         do {
-            let loaded = try ProjectSummaryService.fetchSummaries(databaseURL: databaseURL, projectIds: projectIds)
-            var map: [Int: ProjectSummary] = [:]
+            let loaded = try await Task.detached(priority: .utility) {
+                try ProjectSummaryService.fetchSummaries(databaseURL: url, projectIds: ids)
+            }.value
+            var map = summaries
             for summary in loaded {
                 map[summary.projectId] = summary
             }
             summaries = map
         } catch {
-            summaries = [:]
+            // Keep existing summary chips; git/note stats are optional polish.
         }
+    }
+
+    private struct RefreshPayload: Sendable {
+        var space: Space?
+        var projects: [Project]
     }
 
     var spaceProjects: [Project] {

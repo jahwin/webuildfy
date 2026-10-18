@@ -341,7 +341,7 @@ enum ProjectExportImportService {
                     notes: notes.map { .init(title: $0.title, content: $0.content) },
                     skills: skills.map { .init(name: $0.name, description: $0.description, content: $0.content) },
                     previewBookmarks: bookmarks.map { .init(url: $0.url, label: $0.label, sortOrder: $0.sortOrder) },
-                    previewSession: nil,
+                    previewSession: PreviewSessionStore.exportDictionary(projectId: primaryId),
                     hasWebuildfyData: folders.contains { FileManager.default.fileExists(atPath: ($0.path as NSString).appendingPathComponent(".webuildfy")) }
                 )
             )
@@ -518,6 +518,7 @@ enum ProjectExportImportService {
                 label: bookmark.label
             )
         }
+        PreviewSessionStore.importFromExport(project.previewSession, projectId: projectId)
     }
 
     private static func insertAction(

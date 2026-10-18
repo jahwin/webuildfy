@@ -48,7 +48,16 @@ struct Project: Identifiable, Equatable, Sendable {
     let lastOpenedAt: String?
     let lastActivityAt: String?
     let downloadFolderPaths: [String]
+    let iconPath: String?
+    let iconSourcePath: String?
+    let iconSourceMtime: Double?
+    let iconDeepScanRootMtime: Double?
     let workspace: ProjectWorkspace?
+
+    var emblemImagePath: String? {
+        guard let iconPath, FileManager.default.fileExists(atPath: iconPath) else { return nil }
+        return iconPath
+    }
 
     var pathExists: Bool {
         FileManager.default.fileExists(atPath: path)
@@ -56,5 +65,27 @@ struct Project: Identifiable, Equatable, Sendable {
 
     var isWorkspace: Bool {
         workspace?.isWorkspace ?? false
+    }
+
+    func applyingIconUpdate(_ update: ProjectIconService.IconUpdate) -> Project {
+        Project(
+            id: id,
+            name: name,
+            displayName: displayName,
+            path: path,
+            spaceId: spaceId,
+            workspaceId: workspaceId,
+            projectType: projectType,
+            isPinned: isPinned,
+            createdAt: createdAt,
+            lastOpenedAt: lastOpenedAt,
+            lastActivityAt: lastActivityAt,
+            downloadFolderPaths: downloadFolderPaths,
+            iconPath: update.iconPath,
+            iconSourcePath: update.iconSourcePath,
+            iconSourceMtime: update.iconSourceMtime,
+            iconDeepScanRootMtime: update.iconDeepScanRootMtime,
+            workspace: workspace
+        )
     }
 }

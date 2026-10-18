@@ -3,9 +3,9 @@ import Foundation
 import SQLite3
 
 enum ProjectStore {
-    static func fetchAll(databaseURL: URL) throws -> [Project] {
+    static func fetchAll(databaseURL: URL, backfillTypes: Bool = true) throws -> [Project] {
         try withDatabaseConnection(databaseURL) { database in
-            try fetchAll(database: database, backfillTypes: true)
+            try fetchAll(database: database, backfillTypes: backfillTypes)
         }
     }
 
@@ -79,6 +79,7 @@ enum ProjectStore {
                 bind: { sqlite3_bind_int64($0, 1, Int64(projectId)) }
             )
         }
+        ProjectIconStorage.removeProjectDirectory(projectId: projectId)
     }
 
     static func updateDisplayName(databaseURL: URL, projectId: Int, displayName: String) throws -> Project {
@@ -372,6 +373,10 @@ enum ProjectStore {
                 lastOpenedAt: row.lastOpenedAt,
                 lastActivityAt: row.lastActivityAt,
                 downloadFolderPaths: row.downloadFolderPaths,
+                iconPath: row.iconPath,
+                iconSourcePath: row.iconSourcePath,
+                iconSourceMtime: row.iconSourceMtime,
+                iconDeepScanRootMtime: row.iconDeepScanRootMtime,
                 workspace: workspace
             )
         }
@@ -392,6 +397,10 @@ enum ProjectStore {
         var lastOpenedAt: String?
         var lastActivityAt: String?
         var downloadFolderPaths: [String]
+        var iconPath: String?
+        var iconSourcePath: String?
+        var iconSourceMtime: Double?
+        var iconDeepScanRootMtime: Double?
     }
 
     private static func withDatabase<T>(
@@ -432,7 +441,8 @@ enum ProjectStore {
         var statement: OpaquePointer?
         let sql = """
         SELECT id, name, display_name, path, space_id, workspace_id, project_type,
-               is_pinned, created_at, last_opened_at, last_activity_at, download_folder_paths
+               is_pinned, created_at, last_opened_at, last_activity_at, download_folder_paths,
+               icon_path, icon_source_path, icon_source_mtime, icon_deep_scan_root_mtime
         FROM projects
         ORDER BY datetime(created_at) DESC;
         """
@@ -456,7 +466,15 @@ enum ProjectStore {
                     createdAt: SQLiteHelpers.stringColumn(statement, index: 8) ?? "",
                     lastOpenedAt: SQLiteHelpers.stringColumn(statement, index: 9),
                     lastActivityAt: SQLiteHelpers.stringColumn(statement, index: 10),
-                    downloadFolderPaths: parseDownloadFolderPaths(SQLiteHelpers.stringColumn(statement, index: 11))
+                    downloadFolderPaths: parseDownloadFolderPaths(SQLiteHelpers.stringColumn(statement, index: 11)),
+                    iconPath: SQLiteHelpers.stringColumn(statement, index: 12),
+                    iconSourcePath: SQLiteHelpers.stringColumn(statement, index: 13),
+                    iconSourceMtime: sqlite3_column_type(statement, 14) == SQLITE_NULL
+                        ? nil
+                        : sqlite3_column_double(statement, 14),
+                    iconDeepScanRootMtime: sqlite3_column_type(statement, 15) == SQLITE_NULL
+                        ? nil
+                        : sqlite3_column_double(statement, 15)
                 )
             )
         }

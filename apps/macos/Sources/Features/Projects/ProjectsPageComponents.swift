@@ -2,6 +2,26 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct ProjectsCardRevealModifier: ViewModifier {
+    let index: Int
+    let isRevealed: Bool
+    var reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(isRevealed ? 1 : 0)
+            .offset(y: isRevealed ? 0 : 18)
+            .scaleEffect(isRevealed ? 1 : 0.97)
+            .animation(reduceMotion ? nil : StarterTheme.projectsCardReveal(index: index), value: isRevealed)
+    }
+}
+
+extension View {
+    func projectsCardReveal(index: Int, isRevealed: Bool, reduceMotion: Bool) -> some View {
+        modifier(ProjectsCardRevealModifier(index: index, isRevealed: isRevealed, reduceMotion: reduceMotion))
+    }
+}
+
 struct ProjectsSidebarAddButton: View {
     var isAdding: Bool
     let action: () -> Void
@@ -83,22 +103,21 @@ struct ProjectsEmptyStateView: View {
     }
 }
 
-private struct ProjectEmblem: View {
+struct ProjectEmblem: View {
     let project: Project
     var size: CGFloat = 46
 
+    private var cornerRadius: CGFloat { size * 0.28 }
+
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(LinearGradient(colors: [accent.opacity(0.25), accent.opacity(0.06)], startPoint: .topLeading, endPoint: .bottomTrailing))
                 .overlay {
-                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(accent.opacity(0.25), lineWidth: 1)
                 }
-            Text(String(ProjectDisplayLogic.displayName(for: project).prefix(1)).uppercased())
-                .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
-                .foregroundStyle(accent)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            emblemContent
             if project.isWorkspace {
                 Image(systemName: "square.stack.3d.up.fill")
                     .font(.system(size: 10, weight: .semibold))
@@ -110,6 +129,23 @@ private struct ProjectEmblem: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var emblemContent: some View {
+        if let imagePath = project.emblemImagePath,
+           let nsImage = NSImage(contentsOfFile: imagePath) {
+            Image(nsImage: nsImage)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            Text(String(ProjectDisplayLogic.displayName(for: project).prefix(1)).uppercased())
+                .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
+                .foregroundStyle(accent)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     private var accent: Color { StarterTheme.purpleSoft }

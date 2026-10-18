@@ -568,7 +568,8 @@ struct WorkspaceCodingAgentPanel: View {
                 .padding(.top, 6)
                 CodingHugScroll(
                     maxHeight: min(220, max(80, bounds.height * 0.4)),
-                    scrollToken: items.map { "\($0.id):\($0.status)" }.joined(separator: "|"),
+                    scrollTargetID: activeProgressStepID(in: items),
+                    scrollToken: stepTrackingToken,
                     shouldAutoScroll: isWorking,
                     onAutoScroll: { UiSounds.play(.codingAgentAutoScroll) }
                 ) {
@@ -583,6 +584,17 @@ struct WorkspaceCodingAgentPanel: View {
                 }
             }
         }
+    }
+
+    /// Step to keep visible while a run is working (matches voice-agent “current step” logic).
+    private func activeProgressStepID(in items: [CodingAgentStep]) -> String? {
+        if let active = items.last(where: { $0.status == "in_progress" }) {
+            return active.id
+        }
+        if let running = items.last(where: { $0.status != "completed" && $0.status != "error" }) {
+            return running.id
+        }
+        return items.last?.id
     }
 
     private func stepCard(_ item: CodingAgentStep) -> some View {
@@ -985,11 +997,14 @@ private struct CodingContentHeightKey: PreferenceKey {
 
 private struct CodingHugScroll<Content: View>: View {
     var maxHeight: CGFloat
+    var scrollTargetID: String?
     var scrollToken: String = ""
     var shouldAutoScroll = false
     var onAutoScroll: (() -> Void)?
     @ViewBuilder var content: Content
     @State private var contentHeight: CGFloat = 0
+    @State private var lastScrolledTargetID: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -1001,21 +1016,44 @@ private struct CodingHugScroll<Content: View>: View {
                         }
                     }
             }
-            .onChange(of: scrollToken) { _, token in
-                guard shouldAutoScroll else { return }
-                guard let lastPart = token.split(separator: "|").last else { return }
-                let id = String(lastPart.split(separator: ":", maxSplits: 1).first ?? "")
-                guard !id.isEmpty else { return }
-                onAutoScroll?()
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo(id, anchor: .bottom)
-                }
+            .onAppear {
+                scrollToActiveTarget(using: proxy, playFeedback: false)
+            }
+            .onChange(of: scrollTargetID) { _, _ in
+                scrollToActiveTarget(using: proxy, playFeedback: true)
+            }
+            .onChange(of: scrollToken) { _, _ in
+                scrollToActiveTarget(using: proxy, playFeedback: false)
+            }
+            .onChange(of: contentHeight) { _, _ in
+                scrollToActiveTarget(using: proxy, playFeedback: false)
             }
         }
         .frame(height: contentHeight > 0 ? min(maxHeight, contentHeight) : nil)
         .onPreferenceChange(CodingContentHeightKey.self) { height in
             if abs(height - contentHeight) > 0.5 {
                 contentHeight = height
+            }
+        }
+    }
+
+    private func scrollToActiveTarget(using proxy: ScrollViewProxy, playFeedback: Bool) {
+        guard shouldAutoScroll, let id = scrollTargetID, !id.isEmpty else { return }
+
+        let targetChanged = id != lastScrolledTargetID
+        if playFeedback, targetChanged {
+            onAutoScroll?()
+        }
+        lastScrolledTargetID = id
+
+        let scroll = {
+            proxy.scrollTo(id, anchor: .center)
+        }
+        if reduceMotion {
+            scroll()
+        } else {
+            withAnimation(.smooth(duration: 0.42)) {
+                scroll()
             }
         }
     }

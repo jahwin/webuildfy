@@ -17,6 +17,7 @@ struct ProjectsPageView: View {
     @State private var focusedIndex = 0
     @State private var isFilterPanelOpen = false
     @State private var isDragging = false
+    @State private var projectGridRevealed = false
 
     init(spaceId: Int) {
         self.spaceId = spaceId
@@ -40,7 +41,9 @@ struct ProjectsPageView: View {
         viewModel.project(forSelectionId: deleteTargetId)
     }
 
-    private var pageIsLoading: Bool { viewModel.isLoading || viewModel.isSpaceLoading }
+    private var pageIsLoading: Bool {
+        (viewModel.isLoading || viewModel.isSpaceLoading) && viewModel.displayProjects.isEmpty
+    }
     private var pageError: String? { viewModel.spaceError ?? viewModel.error }
     private var showEmptyState: Bool { !pageIsLoading && viewModel.displayProjects.isEmpty }
     private var showNoResults: Bool { !pageIsLoading && !viewModel.displayProjects.isEmpty && filteredProjects.isEmpty }
@@ -215,6 +218,14 @@ struct ProjectsPageView: View {
         .task(id: filteredProjects.map(\.id)) {
             await viewModel.loadSummaries(for: filteredProjects.map(\.id))
         }
+        .onChange(of: viewModel.displayProjects.map(\.id)) { _, _ in
+            playProjectGridReveal()
+        }
+        .onChange(of: pageIsLoading) { wasLoading, isLoadingNow in
+            if wasLoading && !isLoadingNow {
+                playProjectGridReveal()
+            }
+        }
     }
 
     private var projectsHeader: some View {
@@ -373,6 +384,11 @@ struct ProjectsPageView: View {
                                 }
                             }
                         )
+                        .projectsCardReveal(
+                            index: index,
+                            isRevealed: projectGridRevealed,
+                            reduceMotion: reduceMotion
+                        )
                     }
                 }
             }
@@ -396,6 +412,20 @@ struct ProjectsPageView: View {
         }
         .padding(24)
         .allowsHitTesting(false)
+    }
+
+    @MainActor
+    private func playProjectGridReveal() {
+        projectGridRevealed = false
+        guard !viewModel.displayProjects.isEmpty else { return }
+        if reduceMotion {
+            projectGridRevealed = true
+            return
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(20))
+            projectGridRevealed = true
+        }
     }
 
     @MainActor

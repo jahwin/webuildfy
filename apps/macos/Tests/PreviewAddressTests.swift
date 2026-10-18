@@ -113,17 +113,31 @@ final class PreviewAddressHistoryStoreTests: XCTestCase {
     }
 }
 
+final class WorkspacePreviewWebsiteDataStoreTests: XCTestCase {
+    func testProfileIdentifierIsStablePerProject() {
+        let first = WorkspacePreviewWebsiteDataStore.profileIdentifier(for: 42)
+        let second = WorkspacePreviewWebsiteDataStore.profileIdentifier(for: 42)
+        XCTAssertEqual(first, second)
+    }
+
+    func testProfileIdentifierDiffersAcrossProjects() {
+        let a = WorkspacePreviewWebsiteDataStore.profileIdentifier(for: 1)
+        let b = WorkspacePreviewWebsiteDataStore.profileIdentifier(for: 2)
+        XCTAssertNotEqual(a, b)
+    }
+}
+
 @MainActor
 final class PreviewReloadTests: XCTestCase {
     func testLocalAutomaticReloadIsBlockedImmediately() {
-        let host = WorkspacePreviewWebHost()
+        let host = WorkspacePreviewWebHost(projectId: 0)
         XCTAssertTrue(host.shouldBlockAutomaticReload(tabId: "test", url: "http://localhost:3000/", type: .reload))
         XCTAssertTrue(host.shouldBlockAutomaticReload(tabId: "test", url: "http://127.0.0.1:4321/", type: .reload))
         XCTAssertFalse(host.shouldBlockAutomaticReload(tabId: "test", url: "https://example.com/", type: .reload))
     }
 
     func testFormsAndClientNavigationAreAllowed() {
-        let host = WorkspacePreviewWebHost()
+        let host = WorkspacePreviewWebHost(projectId: 0)
         for type in [WKNavigationType.other, .formSubmitted, .formResubmitted, .linkActivated, .backForward] {
             for _ in 0..<10 {
                 XCTAssertFalse(host.shouldBlockAutomaticReload(tabId: "test", url: "http://localhost:3000/", type: type))
@@ -132,7 +146,7 @@ final class PreviewReloadTests: XCTestCase {
     }
 
     func testManualReloadIsAllowedOnce() {
-        let host = WorkspacePreviewWebHost()
+        let host = WorkspacePreviewWebHost(projectId: 0)
         host.reload("test")
         XCTAssertFalse(host.shouldBlockAutomaticReload(tabId: "test", url: "http://localhost:3000/", type: .reload))
         XCTAssertTrue(host.shouldBlockAutomaticReload(tabId: "test", url: "http://localhost:3000/", type: .reload))
