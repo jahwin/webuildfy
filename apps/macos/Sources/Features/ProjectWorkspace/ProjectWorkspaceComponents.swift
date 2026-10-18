@@ -187,7 +187,6 @@ struct ProjectWorkspaceBrowserChrome: View {
     @Bindable var viewModel: ProjectWorkspaceViewModel
     @Binding var isSidebarExpanded: Bool
     @FocusState private var urlFieldFocused: Bool
-    @State private var isURLFocused = false
     @State private var urlDraft = ""
     @State private var addressHighlightIndex = -1
 
@@ -199,6 +198,9 @@ struct ProjectWorkspaceBrowserChrome: View {
                 WorkspaceBrowserChromeMetrics.hairline.frame(height: 1)
             }
             .background(WorkspaceBrowserChromeMetrics.chrome)
+            .onChange(of: viewModel.previewViewportRevision) { _, _ in
+                closeAddressField()
+            }
     }
 
     private var chromeRow: some View {
@@ -238,7 +240,7 @@ struct ProjectWorkspaceBrowserChrome: View {
 
     private var addressSuggestions: [PreviewAddressSuggestion] {
         _ = viewModel.addressHistoryRevision
-        guard isURLFocused else { return [] }
+        guard urlFieldFocused else { return [] }
         return PreviewAddressSuggestions.make(
             query: urlDraft,
             history: PreviewAddressHistoryStore.entries()
@@ -247,7 +249,7 @@ struct ProjectWorkspaceBrowserChrome: View {
 
     private var urlField: some View {
         let pageURL = viewModel.activeTab?.url ?? ""
-        let secure = PreviewAddress.isSecure(isURLFocused ? urlDraft : pageURL)
+        let secure = PreviewAddress.isSecure(urlFieldFocused ? urlDraft : pageURL)
         return HStack(spacing: 0) {
             Group {
                 if viewModel.activeTab?.isLoading == true {
@@ -263,7 +265,7 @@ struct ProjectWorkspaceBrowserChrome: View {
             TextField(
                 ProjectWorkspaceViewModel.defaultPreviewURL,
                 text: Binding(
-                    get: { isURLFocused ? urlDraft : PreviewAddress.display(pageURL) },
+                    get: { urlFieldFocused ? urlDraft : PreviewAddress.display(pageURL) },
                     set: { next in
                         urlDraft = next
                         addressHighlightIndex = next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? -1 : 0
@@ -287,7 +289,6 @@ struct ProjectWorkspaceBrowserChrome: View {
                     }
                 }
                 .onChange(of: urlFieldFocused) { _, focused in
-                    isURLFocused = focused
                     if focused {
                         urlDraft = pageURL
                         addressHighlightIndex = -1
@@ -305,7 +306,7 @@ struct ProjectWorkspaceBrowserChrome: View {
                 .overlay {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(
-                            isURLFocused
+                            urlFieldFocused
                                 ? StarterTheme.purpleSoft.opacity(0.55)
                                 : Color.white.opacity(0.12),
                             lineWidth: 1
@@ -314,7 +315,7 @@ struct ProjectWorkspaceBrowserChrome: View {
         }
         .background {
             WorkspaceAddressSuggestionWindow(
-                isActive: isURLFocused,
+                isActive: urlFieldFocused,
                 suggestions: addressSuggestions,
                 highlightedIndex: addressHighlightIndex,
                 onHighlight: { addressHighlightIndex = $0 },
@@ -333,7 +334,6 @@ struct ProjectWorkspaceBrowserChrome: View {
     }
 
     private func closeAddressField() {
-        isURLFocused = false
         urlFieldFocused = false
         addressHighlightIndex = -1
     }

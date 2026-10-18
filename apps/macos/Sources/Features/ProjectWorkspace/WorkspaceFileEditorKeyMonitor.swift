@@ -4,14 +4,17 @@ import SwiftUI
 struct WorkspaceFileEditorKeyMonitor: NSViewRepresentable {
     var onSave: () -> Void
     var onClose: () -> Void
+    var onBack: (() -> Void)? = nil
+    var onForward: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSave: onSave, onClose: onClose)
+        Coordinator(onSave: onSave, onClose: onClose, onBack: onBack, onForward: onForward)
     }
 
     func makeNSView(context: Context) -> NSView {
-        context.coordinator.start()
         let view = NSView(frame: .zero)
+        context.coordinator.view = view
+        context.coordinator.start()
         view.wantsLayer = true
         view.layer?.backgroundColor = NSColor.clear.cgColor
         return view
@@ -20,6 +23,8 @@ struct WorkspaceFileEditorKeyMonitor: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.onSave = onSave
         context.coordinator.onClose = onClose
+        context.coordinator.onBack = onBack
+        context.coordinator.onForward = onForward
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -29,22 +34,34 @@ struct WorkspaceFileEditorKeyMonitor: NSViewRepresentable {
     final class Coordinator {
         var onSave: () -> Void
         var onClose: () -> Void
+        var onBack: (() -> Void)? = nil
+        var onForward: (() -> Void)? = nil
         var monitor: Any?
+        weak var view: NSView?
 
-        init(onSave: @escaping () -> Void, onClose: @escaping () -> Void) {
+        init(onSave: @escaping () -> Void, onClose: @escaping () -> Void, onBack: (() -> Void)?, onForward: (() -> Void)?) {
             self.onSave = onSave
             self.onClose = onClose
+            self.onBack = onBack
+            self.onForward = onForward
         }
 
         func start() {
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self else { return event }
+                guard let self, let window = self.view?.window, event.window === window else { return event }
                 let characters = event.charactersIgnoringModifiers?.lowercased()
                 if event.modifierFlags.contains(.command), characters == "s" {
                     let save = self.onSave
                     DispatchQueue.main.async(execute: save)
                     return nil
+                }
+                if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, ["[", "]"].contains(characters ?? "") {
+                    let action = characters == "[" ? self.onBack : self.onForward
+                    if let action {
+                        DispatchQueue.main.async(execute: action)
+                        return nil
+                    }
                 }
                 if event.keyCode == 53 {
                     let close = self.onClose

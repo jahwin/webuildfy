@@ -4,8 +4,10 @@ import XCTest
 final class VoiceAgentToolCatalogTests: XCTestCase {
     func testEveryElectronVoiceToolIsPresent() {
         let expected = [
+            "editOpenFile",
             "inspectPreviewAndRunCodingTask",
             "runCodingTask",
+            "getEditorContext",
             "checkCodingTask",
             "stopCodingTask",
             "restartCodingTask",

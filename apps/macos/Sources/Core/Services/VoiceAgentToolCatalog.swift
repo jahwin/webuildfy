@@ -35,6 +35,15 @@ enum VoiceAgentToolCatalog {
 
     static let definitions: [VoiceToolDefinition] = [
         tool(
+            "editOpenFile",
+            "Edit the currently open editor buffer directly with the voice backend model. Use for requests about selected text, here/the cursor, this function, or the open file. No Cursor coding agent is started. Changes remain unsaved in the editor. Choose selection for selected text, cursor for an insertion, function for the enclosing function, or file only when the user explicitly requests a whole-file change.",
+            fields: [
+                ("instruction", "string", "The user's requested change in natural language, preserving details."),
+                ("target", "string", "Exactly one of selection, cursor, function, file."),
+            ],
+            required: ["instruction", "target"]
+        ),
+        tool(
             "inspectPreviewAndRunCodingTask",
             "Capture a new preview screenshot and send it to the coding agent. Do not use this when the user already queued a preview capture they took themselves, or when they say to look at the screen or that capture. Use runCodingTask then so their capture is attached. Do not use this to test or click through the live preview.",
             fields: [
@@ -45,13 +54,14 @@ enum VoiceAgentToolCatalog {
         ),
         tool(
             "runCodingTask",
-            "Run a coding or repository task via the Cursor agent. Use for writing code, fixing bugs, editing files, inspecting the project, or running build-related work. You can start another task while one is already running.",
+            "Run a broader coding or repository task via the Cursor agent, such as multi-file changes, builds, or project inspection. Use editOpenFile for a direct change to the open editor selection, cursor, function, or file. You can start another task while one is already running.",
             fields: [
-                ("task", "string", "Clear, self-contained description of what to do in the codebase."),
+                ("task", "string", "Preserve the requested change. For here, this function, or selected code, retain those references; the attached editor snapshot supplies the exact target. Do not invent a file name or coordinates."),
                 ("skillNames", "array", "Optional skill names to select and include with this coding task."),
             ],
             required: ["task"]
         ),
+        tool("getEditorContext", "Read the editor target for the current spoken request: file, exact cursor line/column, selected ranges and selected text, enclosing function, and nearby unsaved code. Use for questions like which function am I in or what have I selected. editOpenFile uses this captured target; do not ask the user to repeat a visible target."),
         tool("checkCodingTask", "Get a spoken status of the Cursor coding task: what is happening right now, or what just finished."),
         tool("stopCodingTask", "Stop every running Cursor coding task. Call this immediately when the user says stop coding, stop the coding agent, cancel the coding task, or kill the agent. Do not use this to stop preview computer use."),
         tool(

@@ -1,18 +1,29 @@
 import Foundation
 
 extension ProjectWorkspaceViewModel {
-    func executeVoiceTool(name: String, arguments: [String: Any]) async -> String {
+    func executeVoiceTool(name: String, arguments: [String: Any], editorTarget: WorkspaceVoiceEditorTarget? = nil) async -> String {
+        let target = editorTarget ?? voiceEditorTurn ?? captureVoiceEditorTarget()
         switch name {
+        case "getEditorContext":
+            return target.context?.awareness ?? "No editor cursor or selection is available for this request. Do not reuse an older file target."
+        case "editOpenFile":
+            guard let context = target.context else { return "Open a file and place the cursor or select text before asking for an edit." }
+            let instruction = stringArg(arguments, "instruction").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !instruction.isEmpty else { return "Tell me what to change in the open file." }
+            guard let scope = VoiceBackendEditTarget(rawValue: stringArg(arguments, "target")) else {
+                return "Choose the selected text, cursor, function, or whole file as the edit target."
+            }
+            return await voiceAgent.editOpenFile(instruction: instruction, target: scope, context: context)
         case "inspectPreviewAndRunCodingTask":
             return await inspectPreviewAndRun(arguments)
         case "runCodingTask":
-            return await runVoiceCodingTask(arguments, restart: false)
+            return await runVoiceCodingTask(arguments, restart: false, editorTarget: target)
         case "checkCodingTask":
             return codingTaskStatusMessage()
         case "stopCodingTask":
             return await stopVoiceCodingWork()
         case "restartCodingTask":
-            return await runVoiceCodingTask(arguments, restart: true)
+            return await runVoiceCodingTask(arguments, restart: true, editorTarget: target)
         case "refreshPreview":
             reloadActiveTab()
             return "Refreshed the active preview tab."
@@ -166,26 +177,21 @@ extension ProjectWorkspaceViewModel {
         }
     }
 
-    func voiceAwarenessText() -> String {
+    func captureVoiceEditorTarget() -> WorkspaceVoiceEditorTarget {
+        WorkspaceVoiceEditorTarget(context: isFilesOpen ? fileExplorer.voiceEditorContext() : nil)
+    }
+
+    func voiceAwarenessText(editorTarget: WorkspaceVoiceEditorTarget? = nil) -> String {
+        if isFilesOpen { fileExplorer.refreshVoiceEditorScopes() }
         var lines: [String] = []
+        let editor = editorTarget ?? captureVoiceEditorTarget()
+        lines.append(editor.context?.awareness ?? "No active editor cursor or selection. Do not infer a target from a previous file.")
         lines.append(isTerminalOpen
             ? "The terminal modal is open right now. The user can run a command there."
             : "The terminal modal is closed.")
         lines.append(isFilesOpen ? "The files window is open." : "The files window is closed.")
         lines.append(voiceSurfaceLine())
-        let visibleFile = isFilesOpen ? fileExplorer.openFile : nil
-        if let file = visibleFile {
-            let summary = voiceFileSummaryPath == file.path
-                ? voiceFileSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
-                : nil
-            if let summary, !summary.isEmpty {
-                lines.append("Open file: \(file.name) (\(file.path)). Summary: \(summary)")
-            } else {
-                lines.append("Open file: \(file.name) (\(file.path)). A summary is still being prepared.")
-            }
-        } else {
-            lines.append("No file is open in the editor.")
-        }
+        if isFilesOpen, fileExplorer.isEditorLoading { lines.append("The editor is loading a new file; no cursor target is ready yet.") }
         if agentContextItems.isEmpty {
             lines.append("Nothing is queued. No added image, pasted text, or preview capture.")
         } else {
@@ -231,7 +237,7 @@ extension ProjectWorkspaceViewModel {
         return join(skillMessage, captured)
     }
 
-    private func runVoiceCodingTask(_ arguments: [String: Any], restart: Bool) async -> String {
+    private func runVoiceCodingTask(_ arguments: [String: Any], restart: Bool, editorTarget: WorkspaceVoiceEditorTarget) async -> String {
         var task = applyChatDraftIfRequested(stringArg(arguments, "task"))
         if task.isEmpty, restart {
             task = selectedCodingRun?.task ?? codingRuns.last?.task ?? ""
@@ -241,7 +247,7 @@ extension ProjectWorkspaceViewModel {
         if restart {
             await stopSelectedCodingRun()
         }
-        let started = await sendCodingPrompt(task)
+        let started = await sendCodingPrompt(task, editorContext: editorTarget.context)
         if started {
             return join(skillMessage, restart ? "Coding task restarted." : "Coding task started.")
         }

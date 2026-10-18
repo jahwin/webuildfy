@@ -12,7 +12,7 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
     private var session: URLSession?
     private let audio = RealtimeAudioBridge()
     private var receiveTask: Task<Void, Never>?
-    private var pendingCalls: [String: (name: String, arguments: String)] = [:]
+    private var pendingCalls: [String: (name: String, arguments: String, editorTarget: WorkspaceVoiceEditorTarget)] = [:]
     private var toolInFlight = false
     private var responseDone = false
     private var shouldRespondAfterTools = false
@@ -62,7 +62,7 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
 
     func setMicMuted(_ muted: Bool) {
         audio.microphoneMuted = muted
-        if muted { workspace.isUserSpeaking = false }
+        if muted { workspace.voiceAgent.noteUserSpeechChanged(false) }
     }
 
     func setAgentMuted(_ muted: Bool) {
@@ -197,11 +197,11 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
         let type = event["type"] as? String ?? ""
         switch type {
         case "input_audio_buffer.speech_started":
-            workspace.isUserSpeaking = !audio.microphoneMuted
+            workspace.voiceAgent.noteUserSpeechChanged(!audio.microphoneMuted)
             audio.stopPlayback()
             workspace.updateAgentAudioLevel(0)
         case "input_audio_buffer.speech_stopped":
-            workspace.isUserSpeaking = false
+            workspace.voiceAgent.noteUserSpeechChanged(false)
         case "response.output_audio.delta", "response.audio.delta":
             if let audio64 = event["delta"] as? String, let data = Data(base64Encoded: audio64) {
                 audio.play(data)
@@ -247,7 +247,7 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
             Task { await runStopTool(callID: callID, name: name, arguments: arguments) }
             return
         }
-        pendingCalls[callID] = (name, arguments)
+        pendingCalls[callID] = (name, arguments, workspace.voiceEditorTurn ?? workspace.captureVoiceEditorTarget())
         shouldRespondAfterTools = true
         Task { await runTools() }
     }
@@ -275,7 +275,7 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
         while let (callID, call) = pendingCalls.first {
             pendingCalls.removeValue(forKey: callID)
             let args = Self.parse(call.arguments)
-            let output = await workspace.executeVoiceTool(name: call.name, arguments: args)
+            let output = await workspace.executeVoiceTool(name: call.name, arguments: args, editorTarget: call.editorTarget)
             sendJSON([
                 "type": "conversation.item.create",
                 "item": [

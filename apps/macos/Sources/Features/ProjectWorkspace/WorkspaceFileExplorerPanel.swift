@@ -807,6 +807,7 @@ private struct WorkspaceFileNameModal: View {
 
 private struct WorkspaceFileEditorModal: View {
     @Bindable var model: WorkspaceFileExplorerModel
+    @State private var reviewsVoiceUpdate = false
 
     var body: some View {
         ZStack {
@@ -816,21 +817,29 @@ private struct WorkspaceFileEditorModal: View {
                     model.requestCloseEditor()
                 }
 
-            VStack(spacing: 0) {
-                editorHeader
-                editorBody
-                    .frame(minHeight: 240)
-                editorFooter
+            GeometryReader { geometry in
+                let verticalInset: CGFloat = 55
+                let horizontalInset = max(24, geometry.size.width * 0.025)
+
+                VStack(spacing: 0) {
+                    editorHeader
+                    editorBody
+                        .frame(minHeight: 240)
+                    editorFooter
+                }
+                .frame(
+                    width: max(360, geometry.size.width - horizontalInset * 2),
+                    height: max(320, geometry.size.height - verticalInset * 2)
+                )
+                .background(Color(red: 14 / 255, green: 14 / 255, blue: 16 / 255).opacity(0.98))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
+                }
+                .shadow(color: Color.black.opacity(0.55), radius: 32, y: 16)
+                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center)
             }
-            .frame(maxWidth: 896, maxHeight: 640)
-            .background(Color(red: 14 / 255, green: 14 / 255, blue: 16 / 255).opacity(0.98))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
-            }
-            .shadow(color: Color.black.opacity(0.55), radius: 32, y: 16)
-            .padding(24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
@@ -839,12 +848,12 @@ private struct WorkspaceFileEditorModal: View {
                     guard !model.isEditorLoading, !model.isEditorSaving, model.isEditorDirty else { return }
                     Task { await model.saveEditor() }
                 },
-                onClose: {
-                    model.requestCloseEditor()
-                }
+                onClose: { model.requestCloseEditor() },
+                onBack: { Task { await model.goBackInEditor() } },
+                onForward: { Task { await model.goForwardInEditor() } }
             )
         }
-        .alert("You have unsaved changes. Close without saving?", isPresented: $model.confirmDiscardEdits) {
+        .alert("You have unsaved changes in one or more files. Close without saving?", isPresented: $model.confirmDiscardEdits) {
             Button("Close", role: .destructive) {
                 model.discardEditor()
             }
@@ -854,6 +863,14 @@ private struct WorkspaceFileEditorModal: View {
 
     private var editorHeader: some View {
         HStack(alignment: .top, spacing: 12) {
+            HStack(spacing: 4) {
+                ExplorerIconButton(systemImage: "chevron.left", isDisabled: model.editorHistory.back.isEmpty || model.isEditorNavigating || model.isEditorSaving, help: "Go Back (⌘[)") {
+                    Task { await model.goBackInEditor() }
+                }
+                ExplorerIconButton(systemImage: "chevron.right", isDisabled: model.editorHistory.forward.isEmpty || model.isEditorNavigating || model.isEditorSaving, help: "Go Forward (⌘])") {
+                    Task { await model.goForwardInEditor() }
+                }
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(model.openFile?.name ?? "File")
                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
@@ -929,8 +946,19 @@ private struct WorkspaceFileEditorModal: View {
                     .padding(16)
             } else {
                 WorkspaceCodeEditor(
-                    text: $model.editorContent,
-                    fileName: model.openFile?.name ?? ""
+                    text: Binding(
+                        get: { model.editorContent },
+                        set: { model.applyTypedEditorText($0, generation: model.editorTextSource.appliedGeneration) }
+                    ),
+                    fileName: model.openFile?.name ?? "",
+                    filePath: model.openFile?.path ?? "",
+                    contentGeneration: model.editorGeneration,
+                    textSource: model.editorTextSource,
+                    onTyping: { model.noteEditorTyping() },
+                    navigation: model.editorNavigation,
+                    reveal: model.editorNavigation.reveal,
+                    lookup: { offset, query in try await model.symbolLocations(offset: offset, query: query) },
+                    onNavigate: { location in Task { await model.goToSymbol(location) } }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -941,10 +969,47 @@ private struct WorkspaceFileEditorModal: View {
 
     private var editorFooter: some View {
         HStack {
+            Text(model.editorNavigation.selectionStatus)
+                .help("Voice requests use this cursor position and the exact selected text.")
             Text(footerStatus)
                 .foregroundStyle(footerColor)
+                .lineLimit(1)
+                .help(footerStatus)
+            if model.pendingVoiceDiskContent != nil {
+                Button("Review update") { reviewsVoiceUpdate = true }
+                    .popover(isPresented: $reviewsVoiceUpdate) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("The agent updated this file while you kept editing.").font(.headline)
+                            Text("Your draft is preserved. Review the updated file below, then choose which version to keep in the editor.")
+                            ScrollView {
+                                Text(String((model.pendingVoiceDiskContent ?? "").prefix(50_000)))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }.frame(height: 280)
+                            if (model.pendingVoiceDiskContent?.count ?? 0) > 50_000 { Text("Preview limited to the first 50,000 characters.").font(.caption) }
+                            HStack {
+                                Button("Keep My Draft") { model.resolveVoiceDiskChange(useUpdatedFile: false); reviewsVoiceUpdate = false }
+                                Button("Use Agent Version") { model.resolveVoiceDiskChange(useUpdatedFile: true); reviewsVoiceUpdate = false }
+                            }
+                        }.padding(16).frame(width: 560)
+                    }
+            }
+            if model.visitedEditorFiles.count > 1 {
+                Menu("Open files (\(model.visitedEditorFiles.count))") {
+                    ForEach(model.visitedEditorFiles, id: \.path) { file in
+                        Button("\(model.editorFileIsDirty(file.path) ? "● " : "")\(file.path)") {
+                            Task { await model.revisitEditorFile(file) }
+                        }
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(model.isEditorNavigating || model.isEditorSaving)
+            }
             Spacer()
-            Text("Cmd/Ctrl+S to save")
+            Text("⌘S Save and format · F12 Definition")
+                .help("⌘S saves and formats the file. ⌘-click or F12: definition. ⇧F12: references. ⌘[ / ⌘]: back and forward.")
         }
         .font(.system(size: 10))
         .foregroundStyle(Color.white.opacity(0.45))
@@ -957,17 +1022,20 @@ private struct WorkspaceFileEditorModal: View {
     }
 
     private var footerStatus: String {
+        if model.pendingVoiceDiskContent != nil { return "Updated file needs review" }
         if let editorError = model.editorError, !model.editorContent.isEmpty {
             return editorError
         }
-        return model.isEditorDirty ? "Unsaved changes" : "All changes saved"
+        if model.isEditorNavigating { return "Opening symbol…" }
+        let count = model.unsavedEditorFileCount
+        return count > 0 ? "Unsaved changes in \(count) file\(count == 1 ? "" : "s")" : "All changes saved"
     }
 
     private var footerColor: Color {
         if model.editorError != nil, !model.editorContent.isEmpty {
             return StarterTheme.errorText
         }
-        if model.isEditorDirty {
+        if model.hasUnsavedEditorChanges {
             return Color(red: 252 / 255, green: 211 / 255, blue: 77 / 255)
         }
         return Color.white.opacity(0.45)

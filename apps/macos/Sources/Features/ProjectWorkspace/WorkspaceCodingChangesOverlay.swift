@@ -558,6 +558,10 @@ private struct CodingCheckpointFileOverlay: View {
     @State private var mode = "diff"
     @State private var editorText = ""
     @State private var savedText = ""
+    @State private var editorIsDirty = false
+    @State private var editorGeneration = 0
+    @State private var editorReveal: WorkspaceEditorReveal?
+    @State private var textSource = WorkspaceEditorTextSource()
     @State private var isEditorLoading = false
     @State private var isSaving = false
     @State private var editorError: String?
@@ -567,7 +571,7 @@ private struct CodingCheckpointFileOverlay: View {
         file.status != "deleted" && diff?.isBinary != true && !file.absolutePath.isEmpty
     }
 
-    private var isDirty: Bool { editorText != savedText }
+    private var isDirty: Bool { editorIsDirty }
 
     var body: some View {
         ZStack {
@@ -611,6 +615,8 @@ private struct CodingCheckpointFileOverlay: View {
                     onClose()
                 } else {
                     editorText = savedText
+                    editorIsDirty = false
+                    editorGeneration += 1
                     mode = "diff"
                 }
             }
@@ -742,8 +748,21 @@ private struct CodingCheckpointFileOverlay: View {
                     .padding(16)
             } else {
                 WorkspaceCodeEditor(
-                    text: $editorText,
-                    fileName: editorFileName
+                    text: Binding(
+                        get: { editorText },
+                        set: { value in
+                            guard textSource.appliedGeneration == editorGeneration else { return }
+                            editorText = value
+                            let dirty = value.utf16.count != savedText.utf16.count || value != savedText
+                            if editorIsDirty != dirty { editorIsDirty = dirty }
+                        }
+                    ),
+                    fileName: editorFileName,
+                    filePath: file.absolutePath,
+                    contentGeneration: editorGeneration,
+                    textSource: textSource,
+                    onTyping: { if !editorIsDirty { editorIsDirty = true } },
+                    reveal: editorReveal
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -911,27 +930,55 @@ private struct CodingCheckpointFileOverlay: View {
             case .success(let contents):
                 editorText = contents.content
                 savedText = contents.content
+                editorIsDirty = false
+                editorGeneration += 1
                 editorError = nil
             case .failure(let failure):
                 editorError = failure.message
                 editorText = ""
                 savedText = ""
+                editorIsDirty = false
+                editorGeneration += 1
             }
             isEditorLoading = false
         }
     }
 
     private func save() async {
+        if textSource.appliedGeneration == editorGeneration, let live = textSource.liveText() {
+            editorText = live
+        }
         guard mode == "edit", isDirty, !isSaving else { return }
+        let beforeFormat = editorText
+        let caret = textSource.textView?.selectedRange().location ?? (beforeFormat as NSString).length
+        let scroll = textSource.textView?.enclosingScrollView?.contentView.bounds.origin ?? .zero
+        let formatted = WorkspaceCodeFormatter.format(beforeFormat, fileName: editorFileName, caret: caret)
+        if formatted.text != beforeFormat {
+            editorText = formatted.text
+            editorGeneration += 1
+            editorReveal = WorkspaceEditorReveal(
+                path: file.absolutePath,
+                position: WorkspaceEditorPosition(selection: NSRange(location: formatted.caret, length: 0), scrollOrigin: scroll),
+                restoreScroll: true
+            )
+        }
         isSaving = true
         editorError = nil
         let path = file.absolutePath
-        let text = editorText
+        let text = formatted.text
         let result = await viewModel.writeWorkspaceFile(at: path, content: text)
         isSaving = false
         switch result {
         case .success:
-            savedText = text
+            let live = textSource.appliedGeneration == editorGeneration ? textSource.liveText() : nil
+            if let live, live != text, live != beforeFormat {
+                editorText = live
+                savedText = text
+                editorIsDirty = true
+            } else {
+                savedText = text
+                editorIsDirty = false
+            }
             editorError = nil
         case .failure(let failure):
             editorError = failure.message

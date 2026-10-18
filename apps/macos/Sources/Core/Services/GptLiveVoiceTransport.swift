@@ -80,7 +80,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
 
     func setMicMuted(_ muted: Bool) {
         Task { _ = try? await webView?.evaluateJavaScript("window.__setMicMuted(\(muted ? "true" : "false"))") }
-        if muted { workspace.isUserSpeaking = false }
+        if muted { workspace.voiceAgent.noteUserSpeechChanged(false) }
     }
 
     func setAgentMuted(_ muted: Bool) {
@@ -215,7 +215,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         case "agentLevel":
             workspace.updateAgentAudioLevel(body["level"] as? Double ?? 0)
         case "mic":
-            workspace.isUserSpeaking = (body["speaking"] as? Bool ?? false) && !workspace.isMuted
+            workspace.voiceAgent.noteUserSpeechChanged((body["speaking"] as? Bool ?? false) && !workspace.isMuted)
         case "playback":
             if let encoded = body["pcm"] as? String, let data = Data(base64Encoded: encoded) {
                 playback.playPCM16(data)
@@ -249,7 +249,6 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
             workspace.appendVoiceTranscript(role: "assistant", text: delta)
         }
         if type == "session.input_transcript.delta", let delta = event["delta"] as? String {
-            workspace.isUserSpeaking = !workspace.isMuted
             workspace.appendVoiceTranscript(role: "user", text: delta)
         }
     }
@@ -344,8 +343,9 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
             guard !delegationID.isEmpty, (delegation?["target"] as? String) == "client" else { return }
             let snapshot = transcript
             let revision = inputRevision
+            let editorTarget = workspace.voiceEditorTurn ?? workspace.captureVoiceEditorTarget()
             Task {
-                await self.runDelegation(id: delegationID, transcript: snapshot, revision: revision)
+                await self.runDelegation(id: delegationID, transcript: snapshot, revision: revision, editorTarget: editorTarget)
             }
         }
     }
@@ -405,7 +405,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         return parts.reversed().joined()
     }
 
-    private func runDelegation(id: String, transcript snapshot: [(role: String, text: String)], revision: Int) async {
+    private func runDelegation(id: String, transcript snapshot: [(role: String, text: String)], revision: Int, editorTarget: WorkspaceVoiceEditorTarget) async {
         if let reply = await stopCodingIfAsked(revision: inputRevision) {
             sendSideband([
                 "type": "session.commentary.append",
@@ -426,7 +426,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
             if inputRevision != revision {
                 throw VoiceAgentError("The user added newer information, so the older backend result was discarded. Use the latest request instead.")
             }
-            let result = try await completeBackend(transcript: snapshot, revision: revision)
+            let result = try await completeBackend(transcript: snapshot, revision: revision, editorTarget: editorTarget)
             sendSideband([
                 "type": "session.commentary.append",
                 "event_id": "result_\(UUID().uuidString)",
@@ -443,11 +443,11 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         }
     }
 
-    private func completeBackend(transcript snapshot: [(role: String, text: String)], revision: Int) async throws -> String {
+    private func completeBackend(transcript snapshot: [(role: String, text: String)], revision: Int, editorTarget: WorkspaceVoiceEditorTarget) async throws -> String {
         let instructions = VoiceAgentInstructions.gptLiveBackend(
             project: project,
             voiceAgentName: settings.voiceAgentName,
-            awareness: workspace.voiceAwarenessText()
+            awareness: workspace.voiceAwarenessText(editorTarget: editorTarget)
         )
         let ctx = VoiceAgentInstructions.context(for: project)
         var messages: [[String: Any]] = [
@@ -479,7 +479,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
                     throw VoiceAgentError("The backend model requested an unavailable tool.")
                 }
                 let args = Self.parseArguments(function["arguments"])
-                let output = await workspace.executeVoiceTool(name: name, arguments: args)
+                let output = await workspace.executeVoiceTool(name: name, arguments: args, editorTarget: editorTarget)
                 messages.append([
                     "role": "tool",
                     "tool_call_id": callID,

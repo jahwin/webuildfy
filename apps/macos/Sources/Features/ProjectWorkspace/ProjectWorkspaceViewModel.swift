@@ -86,6 +86,8 @@ final class ProjectWorkspaceViewModel {
     var previewWelcomeImagePath: String?
     private var previewDevicesByTab: [String: String] = [:]
     private var previewHeightsByTab: [String: CGFloat] = [:]
+    /// Bumped when preview device or constrained height changes so chrome can dismiss the URL suggestion panel.
+    private(set) var previewViewportRevision = 0
     var voiceAgentStarted = false
     var isVoiceConnecting = false
     var isUserSpeaking = false
@@ -97,8 +99,7 @@ final class ProjectWorkspaceViewModel {
     var isSkillsOpen = false
     var isLastCommandOpen = false
     var codingChatDraft = ""
-    var voiceFileSummary: String?
-    var voiceFileSummaryPath: String?
+    var voiceEditorTurn: WorkspaceVoiceEditorTarget?
     var previewComputerUse: PreviewComputerUseOverlayState?
     var computerUseHideTask: Task<Void, Never>?
     var projectSkills: [ProjectSkill] = []
@@ -174,6 +175,7 @@ final class ProjectWorkspaceViewModel {
     private var dismissedCodingRunIds: Set<String> = []
     private var knownWorkingRunIds: Set<String> = []
     private var captureFilesByRun: [String: [String]] = [:]
+    private var voiceEditorContextsByRun: [String: WorkspaceVoiceEditorContext] = [:]
     private var gitBadgeTask: Task<Void, Never>?
     private var planGenerationRunId: String?
     private var planGenerationAgentStarted = false
@@ -265,6 +267,7 @@ final class ProjectWorkspaceViewModel {
         let normalized = WorkspacePreviewDeviceCatalog.normalize(value, customDevices: customPreviewDevices)
         guard previewDevicesByTab[activeTabId] != normalized else { return }
         previewDevicesByTab[activeTabId] = normalized
+        previewViewportRevision &+= 1
         webHost.notifyViewportResize(tabId: activeTabId)
         persistPreviewSession()
     }
@@ -288,6 +291,7 @@ final class ProjectWorkspaceViewModel {
         )
         let minHeight = min(Self.constrainedPreviewMinHeight, maxHeight)
         previewHeightsByTab[activeTabId] = min(max(height, minHeight), maxHeight)
+        previewViewportRevision &+= 1
         persistPreviewSession()
     }
 
@@ -447,7 +451,7 @@ final class ProjectWorkspaceViewModel {
         await sendCodingPrompt(prompt)
     }
 
-    func sendCodingPrompt(_ prompt: String) async -> Bool {
+    func sendCodingPrompt(_ prompt: String, editorContext: WorkspaceVoiceEditorContext? = nil) async -> Bool {
         let task = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty, !isSendingCodingPrompt else { return false }
         guard codingProjectPayload() != nil else {
@@ -470,11 +474,25 @@ final class ProjectWorkspaceViewModel {
             return false
         }
 
+        var snapshotURL: URL?
+        var retainedSnapshot = false
+        defer { if !retainedSnapshot, let snapshotURL { try? FileManager.default.removeItem(at: snapshotURL) } }
+        if let editorContext {
+            do { snapshotURL = try await Task.detached { try editorContext.writeAttachment() }.value }
+            catch {
+                codingAgentError = "Could not attach the editor selection: \(error.localizedDescription)"
+                return false
+            }
+        }
+        let editorInstructions = snapshotURL.flatMap { url in editorContext?.codingInstructions(attachment: url) } ?? ""
         let taskForAgent = taskWithSelectedSkills(task)
+        var context = queuedContextPayload()
+        if !editorInstructions.isEmpty { context.append(["kind": "text", "label": "Editor target for this spoken request", "text": editorInstructions]) }
+        if let snapshotURL { context.append(["kind": "file", "label": "Exact editor buffer and selection", "path": snapshotURL.path]) }
         let result = await CodingAgentClient.shared.run(
             projectId: projectId,
             task: taskForAgent,
-            contextItems: queuedContextPayload(),
+            contextItems: context,
             previewUrl: activeTab?.url ?? webHost.currentURL(for: activeTabId)
         )
         guard result.ok else {
@@ -482,13 +500,12 @@ final class ProjectWorkspaceViewModel {
             return false
         }
 
-        let ownedCaptures = agentContextItems.filter(\.ownsFile).map(\.path)
-        if let runId = result.runId {
-            registerCodingRunStarted(runId: runId, task: task)
-            if !ownedCaptures.isEmpty {
-                captureFilesByRun[runId] = ownedCaptures
-            }
-        }
+        let ownedCaptures = agentContextItems.filter(\.ownsFile).map(\.path) + (snapshotURL.map { [$0.path] } ?? [])
+        let runId = result.runId ?? "legacy-\(projectId)"
+        retainedSnapshot = true
+        if let editorContext { voiceEditorContextsByRun[runId] = editorContext }
+        registerCodingRunStarted(runId: runId, task: task)
+        if !ownedCaptures.isEmpty { captureFilesByRun[runId] = ownedCaptures }
 
         agentContextItems = []
         return true
@@ -1743,6 +1760,7 @@ final class ProjectWorkspaceViewModel {
             paths.forEach { WorkspacePreviewCapture.deleteFile($0) }
         }
         captureFilesByRun.removeAll()
+        voiceEditorContextsByRun.removeAll()
         return project?.spaceId
     }
 
@@ -2024,6 +2042,9 @@ final class ProjectWorkspaceViewModel {
             return run.status != "working"
         }
         for runId in finished {
+            if let context = voiceEditorContextsByRun.removeValue(forKey: runId) {
+                Task { await fileExplorer.reconcileVoiceEdit(context) }
+            }
             guard let paths = captureFilesByRun.removeValue(forKey: runId) else { continue }
             paths.forEach { WorkspacePreviewCapture.deleteFile($0) }
         }

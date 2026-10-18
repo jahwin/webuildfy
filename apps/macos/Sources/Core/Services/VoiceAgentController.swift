@@ -8,25 +8,23 @@ final class VoiceAgentController {
     private var generation = 0
     private weak var workspace: ProjectWorkspaceViewModel?
     private var transport: (any VoiceTransport)?
+    private var backendEditingSettings: VoiceRuntimeSettings?
     private var awarenessTask: Task<Void, Never>?
     private var lastAwareness = ""
     private var codingNarration = CodingVoiceNarration()
     private var heldFinishCues: [CodingVoiceCue] = []
     private var askedAboutTerminal = false
-    private var previousOpenPath: String?
-    private var openedWhileVoice: String?
-    private var lastSpokenPath: String?
-    private var summaryPath: String?
-    private var summaryToken = 0
 
     func start(workspace: ProjectWorkspaceViewModel) async {
         stop()
         let token = generation
         self.workspace = workspace
+        workspace.voiceEditorTurn = nil
         do {
             try await Self.ensureMicrophone()
             guard token == generation else { return }
             let settings = try Self.loadSettings(databaseURL: workspace.workspaceDatabaseURL)
+            backendEditingSettings = settings
             guard let project = workspace.project else {
                 throw VoiceAgentError("Open a project before starting the voice agent.")
             }
@@ -76,14 +74,11 @@ final class VoiceAgentController {
         awarenessTask = nil
         transport?.stop()
         transport = nil
+        backendEditingSettings = nil
         codingNarration.reset()
         heldFinishCues = []
         askedAboutTerminal = false
-        previousOpenPath = nil
-        openedWhileVoice = nil
-        lastSpokenPath = nil
-        summaryPath = nil
-        summaryToken += 1
+        workspace?.voiceEditorTurn = nil
         lastAwareness = ""
     }
 
@@ -98,6 +93,22 @@ final class VoiceAgentController {
     func speak(_ text: String) {
         guard isReady else { return }
         transport?.speak(text)
+    }
+
+    func editOpenFile(instruction: String, target: VoiceBackendEditTarget, context: WorkspaceVoiceEditorContext) async -> String {
+        guard let settings = backendEditingSettings, let workspace else { return "The voice backend is not ready." }
+        let function = target == .function ? await workspace.fileExplorer.resolvedVoiceFunction(context) : nil
+        guard let ranges = target.ranges(in: context, function: function) else {
+            switch target {
+            case .selection: return "No text was selected when you spoke. Select the text and ask again."
+            case .function: return "I could not identify a function at the captured cursor. Place the cursor inside it and ask again."
+            default: return "No editor target is available."
+            }
+        }
+        do {
+            let replacements = try await VoiceBackendFileEditor.replacements(settings: settings, context: context, instruction: instruction, target: target, ranges: ranges)
+            return workspace.fileExplorer.applyBackendVoiceEdit(context, ranges: ranges, replacements: replacements)
+        } catch { return error.localizedDescription }
     }
 
     func noteCodingProgress(_ event: [String: Any]) {
@@ -119,77 +130,38 @@ final class VoiceAgentController {
         }
     }
 
+    /// Freeze the editor target at the end of speech, before either transport dispatches tools.
+    func noteUserSpeechChanged(_ speaking: Bool) {
+        guard let workspace else { return }
+        let wasSpeaking = workspace.isUserSpeaking
+        workspace.isUserSpeaking = speaking
+        if speaking && !wasSpeaking { workspace.voiceEditorTurn = nil }
+        if !speaking && wasSpeaking {
+            workspace.voiceEditorTurn = workspace.captureVoiceEditorTarget()
+            let awareness = workspace.voiceAwarenessText(editorTarget: workspace.voiceEditorTurn)
+            if awareness != lastAwareness {
+                lastAwareness = awareness
+                transport?.updateAwareness(awareness, promptSpeech: false)
+            }
+        }
+    }
+
     private func refreshAwareness() {
         guard isReady, let workspace else { return }
-        // Pushing context while the user talks makes the live model answer
-        // that context instead of the user, so it waits for a pause.
+        // Resolve symbols in the background while speaking; never interject about cursor changes.
+        if workspace.isFilesOpen { workspace.fileExplorer.refreshVoiceEditorScopes() }
         guard !workspace.isUserSpeaking else { return }
-        trackOpenFile(in: workspace)
-        let awareness = workspace.voiceAwarenessText()
-        let fileSpeak = fileSpeakPrompt(in: workspace)
+        let awareness = workspace.voiceAwarenessText(editorTarget: workspace.voiceEditorTurn)
         let terminalSpeak = terminalSpeakPrompt(in: workspace)
-        let willSpeak = fileSpeak != nil || terminalSpeak != nil
         if awareness != lastAwareness {
             lastAwareness = awareness
-            transport?.updateAwareness(awareness, promptSpeech: willSpeak)
+            transport?.updateAwareness(awareness, promptSpeech: terminalSpeak != nil)
         }
-        let speak = [fileSpeak, terminalSpeak].compactMap { $0 }.joined(separator: " ")
-        if !speak.isEmpty {
-            self.speak(speak)
-            if fileSpeak != nil {
-                lastSpokenPath = workspace.isFilesOpen ? workspace.fileExplorer.openFile?.path : nil
-            }
-            if terminalSpeak != nil {
-                askedAboutTerminal = true
-            }
+        if let terminalSpeak {
+            speak(terminalSpeak)
+            askedAboutTerminal = true
         }
         deliverCodingCues(codingNarration.collectDue(now: Date().timeIntervalSince1970))
-    }
-
-    private func trackOpenFile(in workspace: ProjectWorkspaceViewModel) {
-        let path = workspace.isFilesOpen ? workspace.fileExplorer.openFile?.path : nil
-        if path != previousOpenPath {
-            if let path, !path.isEmpty {
-                openedWhileVoice = path
-            } else {
-                openedWhileVoice = nil
-                lastSpokenPath = nil
-            }
-            previousOpenPath = path
-        }
-        guard path != summaryPath else { return }
-        summaryPath = path
-        summaryToken += 1
-        workspace.voiceFileSummary = nil
-        workspace.voiceFileSummaryPath = nil
-        guard let path, let file = workspace.fileExplorer.openFile, file.path == path else { return }
-        loadFileSummary(path: file.path, name: file.name, token: summaryToken)
-    }
-
-    private func loadFileSummary(path: String, name: String, token: Int) {
-        let task = workspace?.codingRuns.last(where: { $0.status == "working" })?.task
-        Task.detached { [weak self] in
-            let summary = VoiceFileSummary.load(path: path, name: name, currentTask: task)
-            await MainActor.run { [weak self] in
-                guard let self, token == self.summaryToken, let workspace = self.workspace else { return }
-                workspace.voiceFileSummaryPath = path
-                workspace.voiceFileSummary = summary
-                self.refreshAwareness()
-            }
-        }
-    }
-
-    private func fileSpeakPrompt(in workspace: ProjectWorkspaceViewModel) -> String? {
-        guard workspace.isFilesOpen, let file = workspace.fileExplorer.openFile else { return nil }
-        guard openedWhileVoice == file.path, lastSpokenPath != file.path else { return nil }
-        guard workspace.voiceFileSummaryPath == file.path,
-              let summary = workspace.voiceFileSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !summary.isEmpty
-        else { return nil }
-        let task = workspace.codingRuns.last(where: { $0.status == "working" })?.task
-        let taskLine = task.map { "Coding work already underway: \(String($0.prefix(240)))." }
-            ?? "No coding task is running right now."
-        return "The user just opened \(file.name) in the files window. Summary: \(summary) \(taskLine) Ask what they want to do with this file, or hit them with one mean/sarcastic line about this file or their current chaos. Do not read the file aloud. Say that once, briefly, in your own words."
     }
 
     private func terminalSpeakPrompt(in workspace: ProjectWorkspaceViewModel) -> String? {

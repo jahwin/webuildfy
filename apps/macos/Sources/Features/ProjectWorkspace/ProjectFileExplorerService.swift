@@ -479,12 +479,73 @@ final class WorkspaceFileExplorerModel {
     var isNameSubmitting = false
 
     var openFile: WorkspaceFileTarget?
-    var editorContent = ""
-    var editorSavedContent = ""
+    /// The open buffer. Ignored by SwiftUI so typing does not rebuild the editor on every character.
+    @ObservationIgnored var editorContent = "" {
+        didSet {
+            guard editorContent != oldValue else { return }
+            editorContentRevision &+= 1
+            if !applyingTypedEditorText { editorGeneration &+= 1 }
+            refreshEditorDirty()
+        }
+    }
+    @ObservationIgnored var editorSavedContent = "" {
+        didSet { refreshEditorDirty() }
+    }
+    private(set) var isEditorDirty = false
+    /// Bumps when the buffer is replaced from outside the text view, so the editor reloads that text.
+    var editorGeneration = 0 {
+        didSet { if editorGeneration != oldValue { consumedEditorRevision = 0 } }
+    }
+    let editorTextSource = WorkspaceEditorTextSource()
+    @ObservationIgnored private var applyingTypedEditorText = false
+    @ObservationIgnored private var forcedEditorDirty: Bool?
+    @ObservationIgnored private var consumedEditorRevision = 0
+    @ObservationIgnored private var editorContentRevision = 0
     var isEditorLoading = false
     var isEditorSaving = false
     var editorError: String?
     var confirmDiscardEdits = false
+
+    let editorNavigation = WorkspaceEditorNavigation()
+    var editorHistory = WorkspaceNavigationHistory()
+    var isEditorNavigating = false
+    private var editorDrafts: [String: WorkspaceEditorDraft] = [:]
+    private let symbolService = WorkspaceSymbolService()
+    private var editorSession = UUID()
+    private var scopeTask: Task<Void, Never>?
+    private var scopePath: String?
+    private var scopeRevision = -1
+    private var editorScopes: [WorkspaceCodeScope] = []
+    private var scopeStatus = "Function information is being prepared."
+    private var voiceDiskChanges: [String: String] = [:]
+    var pendingVoiceDiskContent: String? {
+        get { openFile.flatMap { voiceDiskChanges[$0.path] } }
+        set { if let path = openFile?.path { voiceDiskChanges[path] = newValue } }
+    }
+
+
+    var hasUnsavedEditorChanges: Bool {
+        isEditorDirty || editorDrafts.values.contains { $0.target.path != openFile?.path && $0.isDirty }
+    }
+
+    var visitedEditorFiles: [WorkspaceFileTarget] {
+        var files = editorDrafts.mapValues(\.target)
+        if let openFile { files[openFile.path] = openFile }
+        return files.values.sorted { $0.path < $1.path }
+    }
+
+    func editorFileIsDirty(_ path: String) -> Bool {
+        path == openFile?.path ? isEditorDirty : editorDrafts[path]?.isDirty == true
+    }
+
+    func revisitEditorFile(_ target: WorkspaceFileTarget) async {
+        let visit = editorDrafts[target.path].map { WorkspaceEditorVisit(path: target.path, position: $0.position) }
+        await navigateEditor(path: target.path, destination: nil, visit: visit, direction: 0)
+    }
+
+    var unsavedEditorFileCount: Int {
+        editorDrafts.values.filter { $0.target.path != openFile?.path && $0.isDirty }.count + (isEditorDirty ? 1 : 0)
+    }
 
     var pendingDelete: WorkspaceFileEntry?
 
@@ -517,10 +578,6 @@ final class WorkspaceFileExplorerModel {
         return relative.isEmpty ? folder.name : relative
     }
 
-    var isEditorDirty: Bool {
-        editorContent != editorSavedContent
-    }
-
     var presentsModal: Bool {
         nameDialog != nil || openFile != nil || pendingDelete != nil
     }
@@ -547,7 +604,7 @@ final class WorkspaceFileExplorerModel {
         nameDialog = nil
         nameDialogError = nil
         isNameSubmitting = false
-        openFile = nil
+        clearEditorSession()
         editorError = nil
         confirmDiscardEdits = false
         pendingDelete = nil
@@ -604,37 +661,304 @@ final class WorkspaceFileExplorerModel {
     }
 
     func requestCloseEditor() {
-        guard !isEditorSaving else { return }
-        if isEditorDirty {
+        guard !isEditorSaving, !isEditorNavigating else { return }
+        if hasUnsavedEditorChanges {
             confirmDiscardEdits = true
             return
         }
-        openFile = nil
+        clearEditorSession()
     }
 
     func discardEditor() {
         confirmDiscardEdits = false
+        clearEditorSession()
+    }
+
+    private func clearEditorSession() {
+        editorSession = UUID()
         openFile = nil
+        editorContent = ""
+        editorSavedContent = ""
+        isEditorLoading = false
+        isEditorSaving = false
+        isEditorNavigating = false
+        editorDrafts.removeAll()
+        editorHistory = WorkspaceNavigationHistory()
+        scopeTask?.cancel()
+        scopeTask = nil
+        scopePath = nil
+        scopeRevision = -1
+        editorScopes = []
+        voiceDiskChanges.removeAll()
+        editorNavigation.capturePath = nil
+        editorNavigation.captureSelections = nil
+        editorNavigation.capture = nil
+        editorNavigation.reveal = nil
+        symbolService.stop()
+    }
+
+    func noteEditorTyping() {
+        if !isEditorDirty { isEditorDirty = true }
+    }
+
+    /// Publishes paused typing without treating it as a new file load.
+    func applyTypedEditorText(_ content: String, generation: Int) {
+        guard generation == editorGeneration else { return }
+        consumedEditorRevision = editorTextSource.editRevision
+        applyingTypedEditorText = true
+        editorContent = content
+        applyingTypedEditorText = false
+    }
+
+    /// Copies the text view into the model before save, navigation, or a voice snapshot.
+    /// `ignoring` skips a stale buffer from before a format-on-save reload.
+    func pullLiveEditorText(ignoring stale: String? = nil) {
+        guard editorTextSource.appliedGeneration == editorGeneration,
+              editorTextSource.editRevision != consumedEditorRevision,
+              let live = editorTextSource.liveText() else { return }
+        if let stale, live == stale { return }
+        consumedEditorRevision = editorTextSource.editRevision
+        guard live != editorContent else { return }
+        applyingTypedEditorText = true
+        editorContent = live
+        applyingTypedEditorText = false
+    }
+
+    private func refreshEditorDirty() {
+        let dirty: Bool
+        if let forcedEditorDirty {
+            dirty = forcedEditorDirty
+        } else if editorContent.utf16.count != editorSavedContent.utf16.count {
+            dirty = true
+        } else {
+            dirty = editorContent != editorSavedContent
+        }
+        if isEditorDirty != dirty { isEditorDirty = dirty }
     }
 
     func saveEditor() async {
-        guard let openFile, !isEditorLoading, !isEditorSaving else { return }
+        guard let openFile, !isEditorLoading, !isEditorSaving, !isEditorNavigating else { return }
+        pullLiveEditorText()
+        guard pendingVoiceDiskContent == nil else {
+            editorError = "Review the agent's updated file before saving your newer edits."
+            return
+        }
+        let beforeFormat = editorContent
+        let position = editorNavigation.capture?() ?? WorkspaceEditorPosition(selection: NSRange(location: (beforeFormat as NSString).length, length: 0))
+        let formatted = WorkspaceCodeFormatter.format(beforeFormat, fileName: openFile.name, caret: position.selection.location)
+        if formatted.text != beforeFormat {
+            editorContent = formatted.text
+            editorNavigation.reveal = WorkspaceEditorReveal(
+                path: openFile.path,
+                position: WorkspaceEditorPosition(selection: NSRange(location: formatted.caret, length: 0), scrollOrigin: position.scrollOrigin),
+                restoreScroll: true
+            )
+        }
         isEditorSaving = true
         editorError = nil
-        let content = editorContent
+        let content = formatted.text
         let path = openFile.path
         let roots = roots
+        let session = editorSession
         let result = await Self.perform {
             try ProjectFileExplorerService.writeFile(filePath: path, roots: roots, content: content)
         }
+        guard session == editorSession else { return }
         isEditorSaving = false
         switch result {
         case .success:
-            editorSavedContent = content
-            self.openFile = nil
+            pullLiveEditorText(ignoring: content == beforeFormat ? nil : beforeFormat)
+            if editorContent == content {
+                forcedEditorDirty = false
+                editorSavedContent = content
+                forcedEditorDirty = nil
+            } else {
+                editorSavedContent = content
+            }
+            editorDrafts[path]?.savedContent = content
         case .failure(let failure):
             editorError = failure.message
         }
+    }
+
+    func refreshVoiceEditorScopes() {
+        guard let file = openFile, !isEditorLoading,
+              scopePath != file.path || scopeRevision != editorContentRevision else { return }
+        scopeTask?.cancel()
+        scopePath = file.path
+        scopeRevision = editorContentRevision
+        editorScopes = []
+        scopeStatus = "Function information is being prepared; use the surrounding code meanwhile."
+        let content = editorContent, revision = editorContentRevision, session = editorSession
+        guard let root = roots.filter({ ProjectFileExplorerService.isPath(file.path, within: [$0]) }).max(by: { $0.count < $1.count }) else { return }
+        scopeTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+                guard let self else { return }
+                let scopes = try await self.symbolService.scopes(path: file.path, root: root, text: content)
+                guard !Task.isCancelled, self.editorSession == session, self.openFile?.path == file.path, self.editorContentRevision == revision else { return }
+                self.editorScopes = scopes
+                self.scopeStatus = "Cursor is outside any reported function or scope."
+            } catch {
+                guard !Task.isCancelled, let self, self.editorSession == session, self.openFile?.path == file.path, self.editorContentRevision == revision else { return }
+                self.scopeStatus = "Function information unavailable. Cursor, selection and surrounding code are still exact."
+            }
+        }
+    }
+
+    func voiceEditorContext() -> WorkspaceVoiceEditorContext? {
+        pullLiveEditorText()
+        guard let file = openFile, !isEditorLoading, !isEditorNavigating,
+              editorNavigation.capturePath == file.path,
+              let selections = editorNavigation.captureSelections?(), !selections.isEmpty else { return nil }
+        let hasCurrentScopes = scopePath == file.path && scopeRevision == editorContentRevision
+        return WorkspaceVoiceEditorContext(path: file.path, content: editorContent, savedContent: editorSavedContent,
+            selections: selections, sessionID: editorSession, scopes: hasCurrentScopes ? editorScopes : [],
+            scopeStatus: hasCurrentScopes ? scopeStatus : "Function information is being prepared; use the surrounding code meanwhile.")
+    }
+
+    func resolvedVoiceFunction(_ context: WorkspaceVoiceEditorContext) async -> WorkspaceCodeScope? {
+        if let scope = context.scope, scope.kind == "function" { return scope }
+        guard let root = roots.filter({ ProjectFileExplorerService.isPath(context.path, within: [$0]) }).max(by: { $0.count < $1.count }) else { return nil }
+        guard let scopes = try? await symbolService.scopes(path: context.path, root: root, text: context.content) else { return nil }
+        return WorkspaceCodeScope.enclosing(at: context.cursorOffset, in: scopes.filter { $0.kind == "function" })
+    }
+
+    /// Apply only to the immutable speech-time buffer. Later typing or a new editor session wins.
+    func applyBackendVoiceEdit(_ context: WorkspaceVoiceEditorContext, ranges: [NSRange], replacements: [String]) -> String {
+        pullLiveEditorText()
+        guard context.sessionID == editorSession, context.sessionID != nil else { return "The editor was closed or reopened; no change was applied." }
+        guard ranges.count == replacements.count, !ranges.isEmpty else { return "The backend returned an invalid edit; no change was applied." }
+        let length = (context.content as NSString).length
+        let ordered = ranges.enumerated().sorted { $0.element.location < $1.element.location }
+        guard ordered.allSatisfy({ $0.element.location >= 0 && $0.element.length >= 0 && NSMaxRange($0.element) <= length }),
+              zip(ordered, ordered.dropFirst()).allSatisfy({ NSMaxRange($0.0.element) <= $0.1.element.location }) else {
+            return "The backend returned an invalid edit range; no change was applied."
+        }
+        var result = context.content as NSString
+        for (index, range) in ordered.reversed() { result = result.replacingCharacters(in: range, with: replacements[index]) as NSString }
+        let updated = result as String
+        if openFile?.path == context.path {
+            guard editorContent == context.content else { return "The file changed while I was editing. Your newer changes are preserved; please ask again." }
+            editorContent = updated
+            let first = ordered[0]
+            let caret = first.element.location + (replacements[first.offset] as NSString).length
+            editorNavigation.reveal = .init(path: context.path, position: .init(selection: NSRange(location: min(caret, (updated as NSString).length), length: 0)), restoreScroll: false)
+        } else if var draft = editorDrafts[context.path] {
+            guard draft.content == context.content else { return "The file changed while I was editing. Your newer changes are preserved; please ask again." }
+            draft.content = updated
+            editorDrafts[context.path] = draft
+        } else { return "The file is no longer open in the editor; no change was applied." }
+        return updated == context.content ? "The backend made no changes to the open file." : "Updated \(URL(fileURLWithPath: context.path).lastPathComponent) in the editor. The change is unsaved; use Save when ready."
+    }
+
+    /// Adopt an agent result only if the user's buffer has not changed since the request.
+    func reconcileVoiceEdit(_ context: WorkspaceVoiceEditorContext) async {
+        pullLiveEditorText()
+        let session = editorSession, roots = roots
+        let result = await Self.perform { try ProjectFileExplorerService.readFile(filePath: context.path, roots: roots) }
+        guard session == editorSession, case .success(let file) = result, file.content != context.savedContent else { return }
+        if openFile?.path == context.path {
+            guard editorContent == context.content || editorContent == file.content else {
+                pendingVoiceDiskContent = file.content
+                editorError = "The agent updated this file. Your newer edits are preserved; review the updated file before saving."
+                return
+            }
+            let position = editorNavigation.capture?() ?? .init()
+            editorContent = file.content
+            editorSavedContent = file.content
+            editorDrafts[context.path] = nil
+            voiceDiskChanges[context.path] = nil
+            editorNavigation.capturePath = nil
+            editorNavigation.reveal = .init(path: context.path, position: position, restoreScroll: true)
+        } else if var draft = editorDrafts[context.path], draft.content == context.content || draft.content == file.content {
+            draft.content = file.content
+            draft.savedContent = file.content
+            editorDrafts[context.path] = draft
+        } else if editorDrafts[context.path] != nil {
+            voiceDiskChanges[context.path] = file.content
+        }
+    }
+
+    func resolveVoiceDiskChange(useUpdatedFile: Bool) {
+        guard let content = pendingVoiceDiskContent else { return }
+        if useUpdatedFile { editorContent = content }
+        editorSavedContent = content
+        pendingVoiceDiskContent = nil
+        editorError = nil
+    }
+
+    func symbolLocations(offset: Int, query: WorkspaceSymbolQuery) async throws -> [WorkspaceSymbolLocation] {
+        pullLiveEditorText()
+        guard let file = openFile,
+              let root = roots.filter({ ProjectFileExplorerService.isPath(file.path, within: [$0]) }).max(by: { $0.count < $1.count }) else { return [] }
+        var documents = editorDrafts.mapValues(\.content)
+        documents[file.path] = editorContent
+        return try await symbolService.locations(path: file.path, root: root, documents: documents, offset: offset, query: query)
+    }
+
+    func goToSymbol(_ location: WorkspaceSymbolLocation) async {
+        await navigateEditor(path: location.path, destination: location, visit: nil, direction: 0)
+    }
+
+    func goBackInEditor() async {
+        guard let visit = editorHistory.back.last else { return }
+        await navigateEditor(path: visit.path, destination: nil, visit: visit, direction: -1)
+    }
+
+    func goForwardInEditor() async {
+        guard let visit = editorHistory.forward.last else { return }
+        await navigateEditor(path: visit.path, destination: nil, visit: visit, direction: 1)
+    }
+
+    private func navigateEditor(path: String, destination: WorkspaceSymbolLocation?, visit: WorkspaceEditorVisit?, direction: Int) async {
+        guard let current = openFile, !isEditorLoading, !isEditorSaving, !isEditorNavigating else { return }
+        pullLiveEditorText()
+        guard ProjectFileExplorerService.isPath(path, within: roots) else {
+            editorError = "This symbol is outside the project workspace."
+            return
+        }
+        isEditorNavigating = true
+        let session = editorSession
+        let position = editorNavigation.capture?() ?? WorkspaceEditorPosition()
+        let origin = WorkspaceEditorVisit(path: current.path, position: position)
+        editorDrafts[current.path] = WorkspaceEditorDraft(target: current, content: editorContent, savedContent: editorSavedContent, position: position)
+        let draft: WorkspaceEditorDraft
+        if let existing = editorDrafts[path] { draft = existing }
+        else {
+            let roots = roots
+            let result = await Self.perform { try ProjectFileExplorerService.readFile(filePath: path, roots: roots) }
+            guard session == editorSession else { return }
+            switch result {
+            case .success(let file):
+                draft = WorkspaceEditorDraft(target: file.target, content: file.content, savedContent: file.content, position: .init())
+            case .failure(let failure):
+                editorError = failure.message
+                isEditorNavigating = false
+                return
+            }
+        }
+        // Capture again after disk I/O so edits made while the destination loads are retained.
+        let latestPosition = editorNavigation.capture?() ?? position
+        editorDrafts[current.path] = WorkspaceEditorDraft(target: current, content: editorContent, savedContent: editorSavedContent, position: latestPosition)
+        let latestOrigin = WorkspaceEditorVisit(path: origin.path, position: latestPosition)
+        if direction < 0 { editorHistory.goBack(from: latestOrigin) }
+        else if direction > 0 { editorHistory.goForward(from: latestOrigin) }
+        else { editorHistory.record(latestOrigin) }
+        let targetDraft = path == current.path ? editorDrafts[path]! : draft
+        openFile = targetDraft.target
+        editorContent = targetDraft.content
+        editorSavedContent = targetDraft.savedContent
+        var targetPosition = visit?.position ?? targetDraft.position
+        if let destination {
+            let start = destination.start.offset(in: editorContent)
+            let end = destination.end.offset(in: editorContent)
+            targetPosition.selection = NSRange(location: start, length: max(0, end - start))
+        }
+        editorNavigation.capturePath = nil
+        editorNavigation.reveal = WorkspaceEditorReveal(path: path, position: targetPosition, restoreScroll: visit != nil)
+        editorError = nil
+        isEditorNavigating = false
     }
 
     func beginRename(_ entry: WorkspaceFileEntry) {
@@ -707,7 +1031,7 @@ final class WorkspaceFileExplorerModel {
         switch result {
         case .success:
             if openFile?.path == entry.path {
-                openFile = nil
+                requestCloseEditor()
             }
             await load(currentPath)
         case .failure(let failure):
@@ -751,6 +1075,11 @@ final class WorkspaceFileExplorerModel {
     }
 
     private func loadEditor(_ target: WorkspaceFileTarget) async {
+        if openFile != nil, !isEditorLoading {
+            await navigateEditor(path: target.path, destination: nil, visit: nil, direction: 0)
+            return
+        }
+        let session = editorSession
         openFile = target
         isEditorLoading = true
         editorError = nil
@@ -760,7 +1089,7 @@ final class WorkspaceFileExplorerModel {
         let result = await Self.perform {
             try ProjectFileExplorerService.readFile(filePath: target.path, roots: roots)
         }
-        guard openFile?.path == target.path else { return }
+        guard session == editorSession, openFile?.path == target.path else { return }
         isEditorLoading = false
         switch result {
         case .success(let file):
