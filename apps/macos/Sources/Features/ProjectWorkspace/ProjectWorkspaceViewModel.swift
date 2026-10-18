@@ -1718,6 +1718,7 @@ final class ProjectWorkspaceViewModel {
     /// Close actions run first, then anything still running, then voice, then the coding agent.
     func prepareEndSession() async {
         persistPreviewSession()
+        webHost.releaseRunningContent()
         if let projectPayload = projectActionsPayload() {
             _ = await ProjectActionsClient.shared.runClose(project: projectPayload, projectId: projectId)
         }
@@ -2605,9 +2606,15 @@ final class ProjectWorkspaceViewModel {
         syncNetworkEntries()
     }
 
+    private static func isBlankPreviewURL(_ url: String) -> Bool {
+        let value = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return value.isEmpty || value == "about:blank" || value.hasPrefix("about:")
+    }
+
     private func syncPreviewTabURLsFromWebHost() {
+        guard !webHost.isReleasingContent else { return }
         for tab in previewTabs {
-            guard let liveURL = webHost.currentURL(for: tab.id) else { continue }
+            guard let liveURL = webHost.currentURL(for: tab.id), !Self.isBlankPreviewURL(liveURL) else { continue }
             updateTab(tab.id) { tab in
                 tab.url = liveURL
                 if !tab.isPrimary && !tab.isBookmarked {
@@ -2760,7 +2767,9 @@ final class ProjectWorkspaceViewModel {
     }
 
     private func applyWebState(_ tabId: String) {
+        guard !webHost.isReleasingContent else { return }
         let liveURL = webHost.currentURL(for: tabId)
+        if let liveURL, Self.isBlankPreviewURL(liveURL) { return }
         updateTab(tabId) { tab in
             tab.canGoBack = webHost.canGoBack(tabId)
             tab.canGoForward = webHost.canGoForward(tabId)

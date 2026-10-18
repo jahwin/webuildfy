@@ -58,6 +58,7 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     private var cropComplete: ((CGRect, CGSize) -> Void)?
     private var cropCancel: (() -> Void)?
     private var authPopups: [WorkspacePreviewAuthPopup] = []
+    private(set) var isReleasingContent = false
 
     private let websiteDataStore: WKWebsiteDataStore
 
@@ -318,6 +319,41 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
                 .forEach { $0.removeFromSuperview() }
         }
     }
+
+    /// Stop playback and drop live page content. Tab records stay with the caller.
+    func releaseRunningContent() {
+        isReleasingContent = true
+        let pages = Array(views.values) + authPopups.map(\.webView)
+        for webView in pages {
+            webView.setAllMediaPlaybackSuspended(true)
+            webView.pauseAllMediaPlayback()
+            webView.closeAllMediaPresentations()
+            webView.evaluateJavaScript(Self.releaseMediaScript, completionHandler: nil)
+            if let blank = URL(string: "about:blank") {
+                webView.load(URLRequest(url: blank))
+            }
+        }
+        let popups = authPopups
+        authPopups.removeAll()
+        popups.forEach { $0.close() }
+    }
+
+    private static let releaseMediaScript = """
+    (function () {
+      document.querySelectorAll('video, audio').forEach(function (element) {
+        try {
+          element.pause();
+          element.muted = true;
+          element.removeAttribute('src');
+          while (element.firstChild) element.removeChild(element.firstChild);
+          element.load();
+        } catch (error) {}
+      });
+      if (window.speechSynthesis) {
+        try { window.speechSynthesis.cancel(); } catch (error) {}
+      }
+    })();
+    """
 
     func remove(_ tabId: String) {
         guard let webView = views.removeValue(forKey: tabId) else { return }
