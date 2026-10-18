@@ -327,7 +327,6 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         for webView in pages {
             webView.setAllMediaPlaybackSuspended(true)
             webView.pauseAllMediaPlayback()
-            webView.closeAllMediaPresentations()
             webView.evaluateJavaScript(Self.releaseMediaScript, completionHandler: nil)
             if let blank = URL(string: "about:blank") {
                 webView.load(URLRequest(url: blank))
@@ -351,6 +350,9 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
       });
       if (window.speechSynthesis) {
         try { window.speechSynthesis.cancel(); } catch (error) {}
+      }
+      if (document.pictureInPictureElement && document.exitPictureInPicture) {
+        document.exitPictureInPicture().catch(function () {});
       }
     })();
     """
