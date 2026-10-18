@@ -1,6 +1,7 @@
 mod error;
 mod path;
 pub mod project_actions;
+pub mod project_export;
 
 pub use error::{DbError, Result};
 pub use path::default_database_path;

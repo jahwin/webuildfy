@@ -9,6 +9,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case codingAgent
     case previewWelcome
     case previewSizes
+    case projectsData
 
     var id: String { rawValue }
 
@@ -21,6 +22,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .codingAgent: "Coding Agent"
         case .previewWelcome: "Preview Welcome"
         case .previewSizes: "Preview Sizes"
+        case .projectsData: "Projects"
         }
     }
 
@@ -40,6 +42,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
             "Choose the photo shown when a project preview has no page open."
         case .previewSizes:
             "Manage the device widths available in project previews."
+        case .projectsData:
+            "Back up or move your projects, spaces, and WeBuildfy metadata between machines."
         }
     }
 
@@ -52,6 +56,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .codingAgent: "chevron.left.forwardslash.chevron.right"
         case .previewWelcome: "photo"
         case .previewSizes: "iphone.and.arrow.forward"
+        case .projectsData: "folder.badge.gearshape"
         }
     }
 
@@ -59,7 +64,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .general: "Personal"
         case .voice, .commitMessages, .previewAutomation, .codingAgent: "AI & Models"
-        case .previewWelcome, .previewSizes: "Workspace"
+        case .previewWelcome, .previewSizes, .projectsData: "Workspace"
         }
     }
 }
@@ -88,6 +93,14 @@ final class SettingsViewModel {
     var previewWelcomeError: String?
     var isSavingPreviewWelcome = false
 
+    var includeSpaceImagesExport = true
+    var includeWebuildfyDataExport = true
+    var isExportingProjects = false
+    var isPreparingProjectsImport = false
+    var projectsTransferMessage: String?
+    var projectsTransferError: String?
+    var pendingProjectImport: (importId: String, summary: ProjectImportSummary)?
+
     var uiSoundsMuted = UiSoundsPreferences.isMuted
     var uiSoundsVolume = UiSoundsPreferences.volume
 
@@ -96,6 +109,8 @@ final class SettingsViewModel {
     func setDatabaseURL(_ url: URL?) {
         databaseURL = url
     }
+
+    var activeDatabaseURL: URL? { databaseURL }
 
     func refresh() async {
         guard let databaseURL else {
@@ -284,6 +299,74 @@ final class SettingsViewModel {
             previewWelcomeError = error.localizedDescription
         }
         isSavingPreviewWelcome = false
+    }
+
+    func exportProjects() async {
+        guard let databaseURL else {
+            projectsTransferError = "Database is not ready."
+            return
+        }
+        guard let destination = ProjectExportImportService.pickExportDestination() else { return }
+
+        isExportingProjects = true
+        projectsTransferError = nil
+        projectsTransferMessage = nil
+
+        do {
+            let counts = try ProjectExportImportService.exportAllProjects(
+                databaseURL: databaseURL,
+                destinationURL: destination,
+                includeSpaceImages: includeSpaceImagesExport,
+                includeWebuildfyData: includeWebuildfyDataExport
+            )
+            projectsTransferMessage =
+                "Exported \(counts.projectCount) project\(counts.projectCount == 1 ? "" : "s") to \(destination.path)."
+        } catch {
+            projectsTransferError = error.localizedDescription
+        }
+        isExportingProjects = false
+    }
+
+    func beginProjectsImport() async {
+        guard databaseURL != nil else {
+            projectsTransferError = "Database is not ready."
+            return
+        }
+        guard let archive = ProjectExportImportService.pickImportArchive() else { return }
+
+        isPreparingProjectsImport = true
+        projectsTransferError = nil
+        projectsTransferMessage = nil
+
+        do {
+            let prepared = try ProjectExportImportService.prepareImport(from: archive)
+            pendingProjectImport = (prepared.importId, prepared.summary)
+        } catch {
+            projectsTransferError = error.localizedDescription
+        }
+        isPreparingProjectsImport = false
+    }
+
+    func cancelProjectsImport() {
+        if let pendingProjectImport {
+            ProjectExportImportService.cancelImport(importId: pendingProjectImport.importId)
+        }
+        pendingProjectImport = nil
+    }
+
+    func completeProjectsImport(_ result: ProjectImportApplyResult) {
+        pendingProjectImport = nil
+        var parts: [String] = []
+        if !result.imported.isEmpty {
+            parts.append("Imported \(result.imported.count) project\(result.imported.count == 1 ? "" : "s").")
+        }
+        if !result.skipped.isEmpty {
+            parts.append("Skipped \(result.skipped.count).")
+        }
+        if !result.errors.isEmpty {
+            parts.append("\(result.errors.count) failed.")
+        }
+        projectsTransferMessage = parts.isEmpty ? "Import finished." : parts.joined(separator: " ")
     }
 
     func removePreviewDevice(id: String) async {

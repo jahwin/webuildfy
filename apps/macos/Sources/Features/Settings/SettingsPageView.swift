@@ -113,6 +113,88 @@ struct SettingsPageView: View {
             previewWelcomeSection
         case .previewSizes:
             previewSizesSection
+        case .projectsData:
+            projectsDataSection
+        }
+    }
+
+    private var projectsDataSection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if let projectsTransferError = viewModel.projectsTransferError {
+                SettingsAlertBanner(message: projectsTransferError, isError: true)
+            }
+            if let projectsTransferMessage = viewModel.projectsTransferMessage {
+                SettingsAlertBanner(message: projectsTransferMessage, isError: false)
+            }
+
+            if let pending = viewModel.pendingProjectImport, let databaseURL = viewModel.activeDatabaseURL {
+                SettingsProjectImportPanel(
+                    databaseURL: databaseURL,
+                    importId: pending.importId,
+                    summary: pending.summary,
+                    onClose: { viewModel.cancelProjectsImport() },
+                    onCompleted: { result in viewModel.completeProjectsImport(result) }
+                )
+            } else {
+                SettingsSubsectionHeader(title: "Export")
+                Text("Save spaces, project folders, actions, notes, skills, preview bookmarks, and optional `.webuildfy` plan data into one archive.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.white.opacity(0.48))
+
+                Toggle("Include space cover images", isOn: Binding(
+                    get: { viewModel.includeSpaceImagesExport },
+                    set: { viewModel.includeSpaceImagesExport = $0 }
+                ))
+                .toggleStyle(.checkbox)
+                Toggle("Include `.webuildfy` folders from project directories", isOn: Binding(
+                    get: { viewModel.includeWebuildfyDataExport },
+                    set: { viewModel.includeWebuildfyDataExport = $0 }
+                ))
+                .toggleStyle(.checkbox)
+
+                Button {
+                    Task { await viewModel.exportProjects() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if viewModel.isExportingProjects { ProgressView().controlSize(.small) }
+                        Image(systemName: "square.and.arrow.up")
+                        Text("Export all projects")
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background {
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isExportingProjects)
+
+                SettingsSubsectionHeader(title: "Import")
+                Text("Open a `.webuildfy-export.zip` from this Mac or from WeBuildfy Electron. Remap folders if your projects live somewhere else.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.white.opacity(0.48))
+
+                Button {
+                    Task { await viewModel.beginProjectsImport() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if viewModel.isPreparingProjectsImport { ProgressView().controlSize(.small) }
+                        Image(systemName: "square.and.arrow.down")
+                        Text("Import projects…")
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background {
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isPreparingProjectsImport)
+            }
         }
     }
 
