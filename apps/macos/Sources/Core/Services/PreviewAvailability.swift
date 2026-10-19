@@ -18,6 +18,21 @@ enum PreviewReachability {
         return false
     }
 
+    /// Main-frame preview load failed while a dev server may still be starting.
+    static func shouldRetryPreviewLoad(error: Error, url: String) -> Bool {
+        if isServerUnavailable(error) { return true }
+        guard PreviewAddress.isLocalDev(url) else { return false }
+        let nsError = error as NSError
+        if nsError.domain == "WebKitErrorDomain" {
+            return nsError.code != 102
+        }
+        return false
+    }
+
+    static func shouldRetryPreviewResponse(statusCode: Int?) -> Bool {
+        statusCode.map { (500..<600).contains($0) } ?? false
+    }
+
     private static func isUnavailable(_ error: NSError) -> Bool {
         guard error.domain == NSURLErrorDomain else { return false }
         switch error.code {

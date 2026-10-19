@@ -686,14 +686,16 @@ impl ProcessManager {
         let inner = Arc::clone(&self.inner);
         let on_event = Arc::clone(&self.on_event);
         thread::spawn(move || {
-            let ready = wait_for_preview_url(&url, Duration::from_secs(120), || {
+            if !wait_for_preview_url(&url, || {
                 inner
                     .running
                     .lock()
                     .unwrap()
                     .get(&key)
                     .is_some_and(|entry| entry.run_id == run_id)
-            });
+            }) {
+                return;
+            }
             let _lifecycle = inner.lifecycle.lock().unwrap();
             if !inner
                 .running
@@ -702,12 +704,6 @@ impl ProcessManager {
                 .get(&key)
                 .is_some_and(|entry| entry.run_id == run_id)
             {
-                return;
-            }
-            if !ready {
-                if let Some(entry) = inner.running.lock().unwrap().get_mut(&key) {
-                    entry.probe_started = false;
-                }
                 return;
             }
             if !inner.running.lock().unwrap().contains_key(&key) {
@@ -983,9 +979,10 @@ fn extract_dev_url(text: &str) -> Option<String> {
     None
 }
 
-fn wait_for_preview_url(url: &str, timeout: Duration, is_current: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline && is_current() {
+fn wait_for_preview_url(url: &str, is_current: impl Fn() -> bool) -> bool {
+    // A slow build can outlive any fixed startup timeout. The run identity is the
+    // lifetime of this probe, so stopping or replacing the action cancels it.
+    while is_current() {
         if probe_url(url) {
             return true;
         }
@@ -1090,10 +1087,43 @@ mod tests {
     fn canceled_readiness_probe_does_not_report_open_port() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        assert!(!wait_for_preview_url(&url, Duration::from_secs(2), || {
-            false
+        assert!(!wait_for_preview_url(&url, || false));
+        assert!(wait_for_preview_url(&url, || true));
+    }
+
+    #[test]
+    fn readiness_probe_waits_for_late_listener() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+        let current = Arc::new(AtomicBool::new(true));
+        let probe_current = Arc::clone(&current);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let probe = thread::spawn(move || {
+            let ready = wait_for_preview_url(&format!("http://{addr}"), || {
+                probe_current.load(Ordering::SeqCst)
+            });
+            sender.send(ready).unwrap();
+        });
+        thread::sleep(Duration::from_millis(100));
+        let listener = std::net::TcpListener::bind(addr).unwrap();
+        let ready = receiver.recv_timeout(Duration::from_secs(5));
+        current.store(false, Ordering::SeqCst);
+        probe.join().unwrap();
+        assert!(ready.unwrap());
+        drop(listener);
+    }
+
+    #[test]
+    fn readiness_probe_stops_when_run_ends() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", reserved.local_addr().unwrap());
+        drop(reserved);
+        let checks = AtomicUsize::new(0);
+        assert!(!wait_for_preview_url(&url, || {
+            checks.fetch_add(1, Ordering::SeqCst) == 0
         }));
-        assert!(wait_for_preview_url(&url, Duration::from_secs(2), || true));
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
     }
 
     #[test]

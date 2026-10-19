@@ -3042,6 +3042,7 @@ final class ProjectWorkspaceViewModel {
     }
 
     private func notePreviewDocumentFinished(_ tabId: String, succeeded: Bool) {
+        guard !webHost.isReleasingContent, previewTabs.contains(where: { $0.id == tabId }) else { return }
         if succeeded {
             previewLoadedTabs.insert(tabId)
             if let server = previewServerIdentity(for: tabId) {
@@ -3051,6 +3052,10 @@ final class ProjectWorkspaceViewModel {
             previewLoadedTabs.remove(tabId)
             if let server = previewServerIdentity(for: tabId), runningPreviewServers().contains(server) {
                 previewProbeAttempt[server] = max(previewProbeAttempt[server] ?? 0, 1)
+                if previewWatchTasks[server] == nil {
+                    syncPreviewWatches()
+                }
+                return
             }
         }
         syncPreviewWatches()
@@ -3091,6 +3096,10 @@ final class ProjectWorkspaceViewModel {
     }
 
     private func syncPreviewWatches() {
+        guard !webHost.isReleasingContent else {
+            stopPreviewWatches()
+            return
+        }
         let servers = runningPreviewServers()
         let needed = Set(servers.filter { !tabsWaiting(on: $0).isEmpty })
         for server in previewWatchTasks.keys where !needed.contains(server) {
@@ -3113,31 +3122,29 @@ final class ProjectWorkspaceViewModel {
                     try? await Task.sleep(for: PreviewReachability.retryDelay(afterAttempt: attempt - 1))
                 }
                 guard let self, !Task.isCancelled else { return }
-                guard self.runningPreviewServers().contains(server), !self.tabsWaiting(on: server).isEmpty else {
+                guard self.runningPreviewServers().contains(server) else {
                     self.stopPreviewWatch(server)
                     return
                 }
-                let open = await PreviewPortProbe.isOpen(server)
-                guard !Task.isCancelled else { return }
-                if open {
-                    self.previewServerBecameReachable(server)
+                if self.tabsWaiting(on: server).isEmpty {
+                    self.stopPreviewWatch(server)
+                    self.previewProbeAttempt[server] = nil
                     return
                 }
-                attempt += 1
+
+                let open = await PreviewPortProbe.isOpen(server)
+                guard !Task.isCancelled else { return }
+
+                if open {
+                    // Tabs may have loaded, closed, or navigated elsewhere during the probe.
+                    for tabId in self.tabsWaiting(on: server) where !self.webHost.isLoading(tabId) {
+                        self.refreshPreviewTab(tabId)
+                    }
+                }
+
+                attempt = min(attempt + 1, 5)
                 self.previewProbeAttempt[server] = attempt
             }
-        }
-    }
-
-    private func previewServerBecameReachable(_ server: PreviewServerIdentity) {
-        stopPreviewWatch(server)
-        var refreshed = false
-        for tabId in tabsWaiting(on: server) where !webHost.isLoading(tabId) {
-            refreshed = true
-            refreshPreviewTab(tabId)
-        }
-        if refreshed {
-            previewProbeAttempt[server, default: 0] += 1
         }
     }
 
@@ -3145,11 +3152,9 @@ final class ProjectWorkspaceViewModel {
         guard let urlString = previewTabs.first(where: { $0.id == tabId })?.url,
               let url = URL(string: urlString)
         else { return }
-        if webHost.existingWebView(for: tabId) != nil {
-            webHost.reload(tabId)
-        } else if tabId == activeTabId {
-            webHost.load(url, in: tabId)
-        }
+        // Reload can do nothing after a failed first load. Load the tab's intended
+        // address explicitly, bypassing URL deduplication for the failed document.
+        webHost.load(url, in: tabId, force: true)
     }
 
     private func stopPreviewWatch(_ server: PreviewServerIdentity) {

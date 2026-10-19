@@ -32,6 +32,25 @@ final class PreviewAvailabilityTests: XCTestCase {
         XCTAssertFalse(PreviewReachability.isServerUnavailable(cancelled))
     }
 
+    func testLocalPreviewLoadFailuresRetry() {
+        let url = "http://localhost:5173"
+        let webkit = NSError(domain: "WebKitErrorDomain", code: 101)
+        let interrupted = NSError(domain: "WebKitErrorDomain", code: 102)
+        let remote = NSError(domain: "WebKitErrorDomain", code: 101)
+        XCTAssertTrue(PreviewReachability.shouldRetryPreviewLoad(error: webkit, url: url))
+        XCTAssertFalse(PreviewReachability.shouldRetryPreviewLoad(error: interrupted, url: url))
+        XCTAssertFalse(PreviewReachability.shouldRetryPreviewLoad(error: webkit, url: "https://example.com"))
+        XCTAssertFalse(PreviewReachability.shouldRetryPreviewLoad(error: remote, url: "https://example.com"))
+    }
+
+    func testServerErrorResponsesRemainPending() {
+        XCTAssertTrue(PreviewReachability.shouldRetryPreviewResponse(statusCode: 503))
+        XCTAssertTrue(PreviewReachability.shouldRetryPreviewResponse(statusCode: 500))
+        XCTAssertFalse(PreviewReachability.shouldRetryPreviewResponse(statusCode: 200))
+        XCTAssertFalse(PreviewReachability.shouldRetryPreviewResponse(statusCode: 404))
+        XCTAssertFalse(PreviewReachability.shouldRetryPreviewResponse(statusCode: nil))
+    }
+
     func testClosedPortDoesNotWaitForTheTimeout() async {
         let started = Date()
         let open = await PreviewPortProbe.isOpen(host: "127.0.0.1", port: 1, timeout: 2)

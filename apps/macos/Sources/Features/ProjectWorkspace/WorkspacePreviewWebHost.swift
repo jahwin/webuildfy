@@ -41,7 +41,7 @@ private final class PreviewDownloadTicket {
 
 final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     var onStateChange: ((String) -> Void)?
-    /// Main-frame load finished. `false` means the server could not be reached.
+    /// Main-frame load finished. `false` means the preview should be retried while its action runs.
     var onDocumentFinished: ((String, Bool) -> Void)?
     var onOpenNewTab: ((URL) -> Void)?
     /// Filename suggestion plus completion with a file URL, or `nil` to cancel the download.
@@ -132,16 +132,16 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         views[tabId]
     }
 
-    func load(_ url: URL, in tabId: String) {
+    func load(_ url: URL, in tabId: String, force: Bool = false) {
         let webView = webView(for: tabId)
         let target = url.absoluteString
         // The action reports the same localhost URL more than once. Loading it again
         // cancels the page that is already there and looks like a refresh loop.
-        if let current = webView.url?.absoluteString, PreviewAddress.matches(current, target) {
+        if !force, let current = webView.url?.absoluteString, PreviewAddress.matches(current, target) {
             requestedURL[tabId] = target
             return
         }
-        if let pending = requestedURL[tabId], PreviewAddress.matches(pending, target), webView.isLoading {
+        if !force, let pending = requestedURL[tabId], PreviewAddress.matches(pending, target), webView.isLoading {
             return
         }
         requestedURL[tabId] = target
@@ -151,7 +151,22 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
 
     func reload(_ tabId: String) {
         userReloadTabs.insert(tabId)
-        views[tabId]?.reload()
+        guard let webView = views[tabId] else { return }
+        // WebKit can return a navigation from reload() after a failed first load
+        // without issuing a request. No history item means no document to reload.
+        if webView.backForwardList.currentItem == nil,
+           let target = requestedURL[tabId], let url = URL(string: target) {
+            userReloadTabs.remove(tabId)
+            load(url, in: tabId, force: true)
+            return
+        }
+        if webView.reload() == nil {
+            // A failed first navigation may leave no document for WebKit to reload.
+            userReloadTabs.remove(tabId)
+            if let target = requestedURL[tabId], let url = URL(string: target) {
+                load(url, in: tabId, force: true)
+            }
+        }
     }
 
     func goBack(_ tabId: String) {
@@ -745,7 +760,9 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         let navKey = navigation.map(ObjectIdentifier.init)
         let began = navKey.flatMap { navigationStartedAt.removeValue(forKey: $0) } ?? Date()
         let entryId = navKey.flatMap { entryIdByNavigation.removeValue(forKey: $0) }
+        var statusCode: Int?
         if let entryId, let index = entries.firstIndex(where: { $0.id == entryId }) {
+            statusCode = entries[index].status
             if let error, Self.shouldIgnore(error) {
                 if entries[index].status == nil && entries[index].durationMs == nil {
                     entries.remove(at: index)
@@ -784,11 +801,15 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         publish(webView)
         guard let tabId = tabByView[ObjectIdentifier(webView)] else { return }
         if let error {
-            if !Self.shouldIgnore(error), PreviewReachability.isServerUnavailable(error) {
-                onDocumentFinished?(tabId, false)
+            if !Self.shouldIgnore(error) {
+                let url = requestedURL[tabId] ?? webView.url?.absoluteString ?? ""
+                if PreviewReachability.shouldRetryPreviewLoad(error: error, url: url) {
+                    onDocumentFinished?(tabId, false)
+                }
             }
         } else {
-            onDocumentFinished?(tabId, true)
+            // An HTTP error page can finish loading while the dev server is still warming up.
+            onDocumentFinished?(tabId, !PreviewReachability.shouldRetryPreviewResponse(statusCode: statusCode))
         }
     }
 
