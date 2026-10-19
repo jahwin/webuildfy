@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Live smoke test: load Cursor credentials from webuildfy.db, run a minimal agent task.
+# Live smoke test: load Cursor credentials from webuildfy.db, verify a tool-free reply.
+# Override AGENT_TEST_TASK and AGENT_TEST_EXPECT to check greetings or simple questions.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -77,10 +78,13 @@ credentials = {
     "webFetch": web_fetch,
 }
 
-task = (
+task = os.environ.get("AGENT_TEST_TASK") or (
     "Smoke test only. Reply with exactly the single word PONG and nothing else. "
     "Do not run shell, read files, or use any tools."
 )
+expected = os.environ.get("AGENT_TEST_EXPECT", "PONG").strip()
+context_items = json.loads(os.environ.get("AGENT_TEST_CONTEXT_ITEMS", "[]"))
+preview_url = os.environ.get("AGENT_TEST_PREVIEW_URL", "")
 
 proc = subprocess.Popen(
     [BIN],
@@ -122,6 +126,7 @@ error_msg = ""
 final_status = ""
 processed = 0
 seen_bridge_ready = False
+unexpected_tools = set()
 
 deadline = t0 + TIMEOUT_SEC
 
@@ -144,7 +149,8 @@ while time.perf_counter() < deadline:
                     print(f"configure OK (+{(time.perf_counter()-t0):.2f}s)")
                 if not run_sent:
                     run_sent = True
-                    send({"cmd": "run", "id": "run", "projectId": project_id, "task": task})
+                    send({"cmd": "run", "id": "run", "projectId": project_id, "task": task,
+                          "contextItems": context_items, "previewUrl": preview_url})
             elif rid == "run" and evt.get("ok"):
                 if not run_ok:
                     run_ok = True
@@ -158,6 +164,9 @@ while time.perf_counter() < deadline:
         elif kind == "event":
             payload = evt.get("payload") or {}
             if payload.get("type") == "webuildfy-ui":
+                for activity in payload.get("activities") or []:
+                    if activity.get("kind") == "tool" and activity.get("id") != "connection":
+                        unexpected_tools.add(activity.get("title") or activity.get("id") or "Unknown tool")
                 if first_activity is None:
                     first_activity = time.perf_counter() - t0
                     print(f"first UI activity (+{first_activity:.2f}s)")
@@ -209,16 +218,20 @@ ok = (
     and finished
     and not error_msg
     and final_status == "done"
-    and "PONG" in summary.upper()
+    and expected.casefold() in summary.casefold()
+    and bool(summary.strip())
+    and not unexpected_tools
 )
 if not ok:
     print("FAIL: agent smoke test did not complete successfully", file=sys.stderr)
     if error_msg:
         print(f"error: {error_msg}", file=sys.stderr)
+    if unexpected_tools:
+        print(f"Unexpected tool activity: {', '.join(sorted(unexpected_tools))}", file=sys.stderr)
     sys.exit(1)
 
 if elapsed > 90:
     print("WARN: run slower than 90s — check network or model load", file=sys.stderr)
 
-print("PASS: coding agent smoke test completed")
+print("PASS: coding agent replied without tool activity")
 PY

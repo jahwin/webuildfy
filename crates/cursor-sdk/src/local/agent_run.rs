@@ -37,6 +37,42 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const ASSISTANT_FLUSH: Duration = Duration::from_millis(80);
 static SUBAGENT_DEPTH: AtomicU32 = AtomicU32::new(0);
 
+// Agent clones share ureq's connection pool and TLS state. Keep the owner alive
+// between turns (including workspace switches), while each turn keeps its own
+// bidi request id, headers, sequence numbers, cancellation, and recovery state.
+struct Transport {
+    http: Agent,
+    connected: AtomicBool,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            http: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(15))
+                .timeout_read(Duration::from_secs(25))
+                .timeout_write(Duration::from_secs(20))
+                .build(),
+            connected: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Transport {
+    fn connected_event(&self, resumed: bool, reconnecting: bool) -> Option<Value> {
+        let was_connected = self.connected.swap(true, Ordering::Relaxed);
+        if was_connected && !reconnecting {
+            return None;
+        }
+        Some(json!({"sdkMessage":{"type":"connection","state":"connected","resumed":resumed}}))
+    }
+}
+
+fn transport() -> &'static Transport {
+    static TRANSPORT: OnceLock<Transport> = OnceLock::new();
+    TRANSPORT.get_or_init(Transport::default)
+}
+
 pub type CheckpointCallback = Arc<dyn Fn(CheckpointState) -> Result<(), SdkError> + Send + Sync>;
 
 #[derive(Default)]
@@ -835,7 +871,7 @@ pub fn run_agent_turn(
 ) -> Result<(), SdkError> {
     let mut resume = false;
     for attempt in 0..=3 {
-        match run_agent_turn_inner(&config, &mut writer, resume) {
+        match run_agent_turn_inner(&config, &mut writer, resume, attempt > 0) {
             Ok(()) => return Ok(()),
             Err(_) if config.cancel.load(Ordering::Relaxed) => return emit_cancelled(&mut writer),
             Err(error)
@@ -843,6 +879,7 @@ pub fn run_agent_turn(
                     && retryable_transport(&error.to_string())
                     && !config.options.recovery.unsafe_exec.load(Ordering::Relaxed) =>
             {
+                transport().connected.store(false, Ordering::Relaxed);
                 let checkpoint = config
                     .options
                     .recovery
@@ -866,6 +903,9 @@ pub fn run_agent_turn(
                 }
             }
             Err(error) => {
+                if retryable_transport(&error.to_string()) {
+                    transport().connected.store(false, Ordering::Relaxed);
+                }
                 config.cancel.store(true, Ordering::Relaxed);
                 let bytes = serde_json::to_vec(&json!({"error":{"message":error.to_string()}}))?;
                 let _ = write_frame(&mut writer, true, &bytes);
@@ -889,6 +929,7 @@ fn run_agent_turn_inner(
     config: &RunConfig<'_>,
     writer: &mut Box<dyn Write + Send>,
     resume: bool,
+    reconnecting: bool,
 ) -> Result<(), SdkError> {
     if config.cancel.load(Ordering::Relaxed) {
         return emit_cancelled(writer);
@@ -946,27 +987,22 @@ fn run_agent_turn_inner(
     let access_token = resolve_access_token(config.api_key)?;
     let mut headers = build_headers(&access_token, &request_id);
     headers.extend(super::wire::tool_headers(&config.options.tool_options)?);
-    let http = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(25))
-        .timeout_write(Duration::from_secs(20))
-        .build();
+    let transport = transport();
     let policy = config.interaction_policy;
     let allow_web = config.web_fetch_allowed;
 
     let append_bus = Arc::new(AppendBus {
         base_url: BASE_URL.into(),
-        http,
+        http: transport.http.clone(),
         headers,
         request_id: request_id.clone(),
         seqno: Mutex::new(0),
         failure: Mutex::new(None),
     });
     append_bus.append(&message_body)?;
-    write_stream_event(
-        writer,
-        json!({"sdkMessage":{"type":"connection","state":"connected","resumed":resume}}),
-    )?;
+    if let Some(event) = transport.connected_event(resume, reconnecting) {
+        write_stream_event(writer, event)?;
+    }
 
     let read_rx = reconnecting_reader(
         Arc::clone(&append_bus),
@@ -1690,7 +1726,7 @@ mod tests {
         let mut length = 0usize;
         loop {
             let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
+            assert!(reader.read_line(&mut line).unwrap() > 0, "request ended before its headers");
             if line == "\r\n" {
                 break;
             }
@@ -1714,6 +1750,77 @@ mod tests {
             failure: Mutex::new(None),
         })
     }
+
+    #[test]
+    fn turns_reuse_the_connection_and_reconnect_after_the_server_closes_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            // Two independent task channels must arrive on this single socket.
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let ack = grpc_web_envelope(b"grpc-status: 0\r\n", 0x80);
+            for _ in 0..2 {
+                bodies.push(http_request(&mut socket));
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", ack.len()).unwrap();
+                socket.write_all(&ack).unwrap();
+            }
+            // Simulate an idle connection lost between tasks, without announcing
+            // Connection: close. The next task must replace the stale socket.
+            drop(socket);
+            closed_tx.send(()).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            bodies.push(http_request(&mut socket));
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ack.len()).unwrap();
+            socket.write_all(&ack).unwrap();
+            bodies
+        });
+        let transport = Transport::default();
+        for turn in 0..3 {
+            if turn == 2 {
+                closed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            let bus = AppendBus {
+                base_url: base.clone(),
+                http: transport.http.clone(),
+                headers: Vec::new(),
+                request_id: format!("task-{turn}"),
+                seqno: Mutex::new(0),
+                failure: Mutex::new(None),
+            };
+            bus.append(b"prompt").unwrap();
+            // Drop the task's client clone; the transport must retain its pool.
+        }
+        let bodies = server.join().unwrap();
+        for (turn, body) in bodies.iter().enumerate() {
+            let expected = grpc_web_envelope(
+                &encode_bidi_append_request(&hex::encode(b"prompt"), &format!("task-{turn}"), 0),
+                0,
+            );
+            assert_eq!(*body, expected, "each task needs an independent channel");
+        }
+    }
+
+    #[test]
+    fn connection_activity_is_emitted_only_initially_and_after_a_disconnect() {
+        let transport = Transport::default();
+        assert!(transport.connected_event(false, false).is_some());
+        assert!(transport.connected_event(false, false).is_none());
+        assert!(transport.connected_event(false, false).is_none());
+        transport.connected.store(false, Ordering::Relaxed);
+        // A failed attempt can reconnect before a checkpoint exists.
+        let event = transport.connected_event(false, true).unwrap();
+        assert_eq!(event["sdkMessage"]["state"], "connected");
+        assert_eq!(event["sdkMessage"]["resumed"], false);
+        assert!(transport.connected_event(false, false).is_none());
+        // Another concurrent turn may have already restored the shared state;
+        // this turn must still complete its own reconnecting activity.
+        assert!(transport.connected_event(true, true).is_some());
+    }
+
     #[test]
     fn append_retries_identical_bytes_and_sequence_after_a_lost_ack() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -100,7 +100,7 @@ crates/
 | `ensure-macos-resources.sh` | Verify icon + UI sounds in repo |
 | `ensure-rust-toolchain.sh` | Load `cargo` from rustup |
 | `run-agent-dev.sh` | Foreground agent for JSON debugging |
-| `test-coding-agent-from-db.sh` | Smoke test: Cursor key from `webuildfy.db`, minimal PONG run (`AGENT_TEST_PROJECT`, `AGENT_TEST_TIMEOUT`) |
+| `test-coding-agent-from-db.sh` | Smoke test: Cursor key from `webuildfy.db`, tool-free PONG reply. Set `AGENT_TEST_TASK` and `AGENT_TEST_EXPECT` for greetings or simple questions; optional `AGENT_TEST_PROJECT`, `AGENT_TEST_TIMEOUT`, `AGENT_TEST_PREVIEW_URL`, and `AGENT_TEST_CONTEXT_ITEMS` (JSON array) reproduce workspace context. |
 
 ### Database
 
