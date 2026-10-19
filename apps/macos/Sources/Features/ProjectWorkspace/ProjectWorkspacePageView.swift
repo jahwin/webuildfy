@@ -190,6 +190,9 @@ struct ProjectWorkspacePageView: View {
                     onChooseOtherLocation: { filename in
                         viewModel.savePreviewDownloadToOtherLocation(filename: filename)
                     },
+                    onSendToCodingAgent: { filename in
+                        viewModel.sendPreviewDownloadToCodingAgent(filename: filename)
+                    },
                     onCancel: {
                         viewModel.cancelPreviewDownloadPrompt()
                     }

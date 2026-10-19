@@ -29,6 +29,16 @@ struct WorkspaceNetworkEntry: Identifiable, Equatable {
     var error: String? = nil
 }
 
+private final class PreviewDownloadTicket {
+    let download: WKDownload
+    let destination: URL
+
+    init(download: WKDownload, destination: URL) {
+        self.download = download
+        self.destination = destination
+    }
+}
+
 final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     var onStateChange: ((String) -> Void)?
     var onOpenNewTab: ((URL) -> Void)?
@@ -36,6 +46,10 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     var requestDownloadDestination: ((String, @escaping (URL?) -> Void) -> Void)?
     /// Blob / data URL saves bridged from injected JavaScript.
     var onScriptDownload: ((String, Data) -> Void)?
+    /// Called after WebKit finishes writing a download to the URL we chose.
+    var onDownloadFinished: ((URL) -> Void)?
+    /// Called when WebKit fails after a destination was chosen.
+    var onDownloadFailed: ((URL, String) -> Void)?
 
     private let scriptProxy = WorkspaceNetworkScriptProxy()
     private let downloadScriptProxy = WorkspaceNetworkScriptProxy()
@@ -59,6 +73,8 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     private var cropCancel: (() -> Void)?
     private var authPopups: [WorkspacePreviewAuthPopup] = []
     private(set) var isReleasingContent = false
+    /// Keeps each in-flight download alive and remembers the file URL we handed WebKit.
+    private var previewDownloadTickets: [ObjectIdentifier: PreviewDownloadTicket] = [:]
 
     private let websiteDataStore: WKWebsiteDataStore
 
@@ -697,10 +713,30 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
             ? "download"
             : suggestedFilename
         if let requestDownloadDestination {
-            requestDownloadDestination(filename, completionHandler)
+            requestDownloadDestination(filename) { [weak self] url in
+                guard let self else {
+                    completionHandler(nil)
+                    return
+                }
+                if let url {
+                    let key = ObjectIdentifier(download)
+                    self.previewDownloadTickets[key] = PreviewDownloadTicket(download: download, destination: url)
+                }
+                completionHandler(url)
+            }
         } else {
             completionHandler(nil)
         }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let ticket = previewDownloadTickets.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        onDownloadFinished?(ticket.destination)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        guard let ticket = previewDownloadTickets.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        onDownloadFailed?(ticket.destination, error.localizedDescription)
     }
 
     private func finishDocument(_ webView: WKWebView, navigation: WKNavigation?, error: Error?) {

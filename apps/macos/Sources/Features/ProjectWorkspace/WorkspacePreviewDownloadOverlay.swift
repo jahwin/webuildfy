@@ -11,6 +11,7 @@ struct WorkspacePreviewDownloadOverlay: View {
     let downloadFolderPaths: [String]
     let onSaveToFolder: (String, String) -> Void
     let onChooseOtherLocation: (String) -> Void
+    let onSendToCodingAgent: (String) -> Void
     let onCancel: () -> Void
 
     @State private var editedFilename = ""
@@ -117,8 +118,60 @@ struct WorkspacePreviewDownloadOverlay: View {
                     }
                 }
             }
+
+            codingAgentSection
         }
         .padding(16)
+    }
+
+    private var codingAgentSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Or attach it")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.55))
+
+            Button {
+                guard let filename = validateFilenameForSave() else { return }
+                onSendToCodingAgent(filename)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(StarterTheme.purpleSoft)
+                        .frame(width: 28)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Coding agent")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.9))
+                        Text("Attach it to the next coding task")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.white.opacity(0.42))
+                            .lineLimit(2)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.35))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(StarterTheme.violet.opacity(0.12))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(StarterTheme.purpleSoft.opacity(0.28), lineWidth: 1)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSave)
+            .opacity(canSave ? 1 : 0.45)
+            .help("Attach this download to the coding agent")
+        }
     }
 
     private var filenameRow: some View {
@@ -325,26 +378,31 @@ enum WorkspacePreviewDownloadDestination {
         return lastComponent
     }
 
-    static func uniqueFileURL(inDirectory directoryPath: String, filename: String) -> URL {
+    static func uniqueFileURL(
+        inDirectory directoryPath: String,
+        filename: String,
+        reservedPaths: Set<String> = []
+    ) -> URL {
         let directory = URL(fileURLWithPath: directoryPath, isDirectory: true)
         let sanitized = sanitizedFilename(filename, fallback: "download") ?? "download"
-        var candidate = directory.appendingPathComponent(sanitized)
-        guard FileManager.default.fileExists(atPath: candidate.path) else { return candidate }
-
         let base = (sanitized as NSString).deletingPathExtension
         let ext = (sanitized as NSString).pathExtension
-        var counter = 1
-        while FileManager.default.fileExists(atPath: candidate.path) {
+        var counter = 0
+        while true {
             let nextName: String
-            if ext.isEmpty {
+            if counter == 0 {
+                nextName = sanitized
+            } else if ext.isEmpty {
                 nextName = "\(base) (\(counter))"
             } else {
                 nextName = "\(base) (\(counter)).\(ext)"
             }
-            candidate = directory.appendingPathComponent(nextName)
+            let candidate = directory.appendingPathComponent(nextName)
+            if !FileManager.default.fileExists(atPath: candidate.path), !reservedPaths.contains(candidate.path) {
+                return candidate
+            }
             counter += 1
         }
-        return candidate
     }
 
     @MainActor

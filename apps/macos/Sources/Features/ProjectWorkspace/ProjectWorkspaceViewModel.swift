@@ -193,6 +193,8 @@ final class ProjectWorkspaceViewModel {
     }
 
     private var pendingDownloadDestinations: [(filename: String, delivery: PendingPreviewDownloadDelivery)] = []
+    /// Destinations the user asked to attach. WebKit writes these after the dialog closes.
+    private var codingAgentDownloadPaths: Set<String> = []
 
     init(projectId: Int) {
         self.projectId = projectId
@@ -216,6 +218,16 @@ final class ProjectWorkspaceViewModel {
         webHost.onScriptDownload = { [weak self] filename, data in
             Task { @MainActor in
                 self?.enqueuePreviewDownloadFromScript(filename: filename, data: data)
+            }
+        }
+        webHost.onDownloadFinished = { [weak self] url in
+            Task { @MainActor in
+                self?.handlePreviewDownloadFinished(at: url)
+            }
+        }
+        webHost.onDownloadFailed = { [weak self] url, message in
+            Task { @MainActor in
+                self?.handlePreviewDownloadFailed(at: url, message: message)
             }
         }
         CodingAgentClient.shared.onEvent = { [weak self] eventProjectId, payload in
@@ -1551,6 +1563,31 @@ final class ProjectWorkspaceViewModel {
         finishPreviewDownloadPrompt(with: destination)
     }
 
+    func sendPreviewDownloadToCodingAgent(filename: String) {
+        guard let prompt = previewDownloadPrompt else { return }
+        guard let resolved = WorkspacePreviewDownloadDestination.sanitizedFilename(
+            filename,
+            fallback: prompt.suggestedFilename
+        ) else { return }
+        let destination: URL
+        do {
+            let directory = try WorkspacePreviewCapture.attachmentDirectory(projectId: projectId)
+            destination = WorkspacePreviewDownloadDestination.uniqueFileURL(
+                inDirectory: directory.path,
+                filename: resolved,
+                reservedPaths: codingAgentDownloadPaths
+            )
+        } catch {
+            codingAgentError = "Could not attach the download: \(error.localizedDescription)"
+            isProgressPanelVisible = true
+            return
+        }
+        codingAgentDownloadPaths.insert(destination.path)
+        if !finishPreviewDownloadPrompt(with: destination) {
+            codingAgentDownloadPaths.remove(destination.path)
+        }
+    }
+
     func cancelPreviewDownloadPrompt() {
         finishPreviewDownloadPrompt(with: nil)
     }
@@ -1561,10 +1598,11 @@ final class ProjectWorkspaceViewModel {
         previewDownloadPrompt = WorkspacePreviewDownloadPrompt(suggestedFilename: next.filename)
     }
 
-    private func finishPreviewDownloadPrompt(with destination: URL?) {
+    @discardableResult
+    private func finishPreviewDownloadPrompt(with destination: URL?) -> Bool {
         guard !pendingDownloadDestinations.isEmpty else {
             previewDownloadPrompt = nil
-            return
+            return false
         }
         let pending = pendingDownloadDestinations.removeFirst()
         previewDownloadPrompt = nil
@@ -1575,12 +1613,82 @@ final class ProjectWorkspaceViewModel {
             if let destination {
                 do {
                     try data.write(to: destination, options: .atomic)
+                    if codingAgentDownloadPaths.remove(destination.path) != nil {
+                        attachPreviewDownloadToCodingAgent(at: destination)
+                    }
                 } catch {
-                    self.error = "Could not save download: \(error.localizedDescription)"
+                    let forAgent = codingAgentDownloadPaths.remove(destination.path) != nil
+                    if forAgent {
+                        codingAgentError = "Could not attach the download: \(error.localizedDescription)"
+                        isProgressPanelVisible = true
+                    } else {
+                        self.error = "Could not save download: \(error.localizedDescription)"
+                    }
                 }
             }
         }
         presentNextPreviewDownloadPromptIfNeeded()
+        return true
+    }
+
+    private func handlePreviewDownloadFinished(at url: URL) {
+        guard codingAgentDownloadPaths.remove(url.path) != nil else { return }
+        attachPreviewDownloadToCodingAgent(at: url)
+    }
+
+    private func handlePreviewDownloadFailed(at url: URL, message: String) {
+        guard codingAgentDownloadPaths.remove(url.path) != nil else { return }
+        WorkspacePreviewCapture.deleteFile(url.path)
+        codingAgentError = "Could not attach the download: \(message)"
+        isProgressPanelVisible = true
+    }
+
+    private func attachPreviewDownloadToCodingAgent(at url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attributes[.size] as? NSNumber)?.intValue ?? 0 > 0
+        else {
+            WorkspacePreviewCapture.deleteFile(url.path)
+            codingAgentError = "The download did not finish, so it was not attached."
+            isProgressPanelVisible = true
+            return
+        }
+
+        let pageURL = activeTab?.url ?? webHost.currentURL(for: activeTabId)
+        if WorkspacePreviewCapture.isRasterImageFile(url) {
+            let source = imageSourceForAttachment(at: url)
+            agentContextItems.append(
+                WorkspaceAgentContextItem(
+                    path: url.path,
+                    name: url.lastPathComponent,
+                    isDirectory: false,
+                    kind: "image",
+                    pageURL: pageURL,
+                    ownsFile: true,
+                    thumbnailJPEG: WorkspacePreviewCapture.thumbnailJPEG(fromFile: url),
+                    sourceJPEG: source
+                )
+            )
+        } else {
+            agentContextItems.append(
+                WorkspaceAgentContextItem(
+                    path: url.path,
+                    name: url.lastPathComponent,
+                    isDirectory: false,
+                    ownsFile: true
+                )
+            )
+        }
+        isCodingChatVisible = true
+        isProgressPanelVisible = true
+    }
+
+    private func imageSourceForAttachment(at url: URL) -> Data? {
+        guard let data = try? Data(contentsOf: url),
+              data.count <= 8 * 1024 * 1024,
+              NSImage(data: data) != nil
+        else { return nil }
+        return data
     }
 
     func goBack() {

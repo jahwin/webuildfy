@@ -69,15 +69,46 @@ enum WorkspacePreviewCapture {
         return jpegData(from: thumb, quality: 0.6)
     }
 
-    static func writeJPEG(_ data: Data, projectId: Int) throws -> URL {
+    static func attachmentDirectory(projectId: Int) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("webuildfy", isDirectory: true)
             .appendingPathComponent("pending-attachments", isDirectory: true)
             .appendingPathComponent(String(projectId), isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    static func writeJPEG(_ data: Data, projectId: Int) throws -> URL {
+        let directory = try attachmentDirectory(projectId: projectId)
         let url = directory.appendingPathComponent("preview-\(UUID().uuidString.lowercased()).jpg")
         try data.write(to: url, options: .atomic)
         return url
+    }
+
+    /// True when the file bytes are a picture the coding agent can open, same as a preview capture.
+    static func isRasterImageFile(_ url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(source) > 0,
+              let typeId = CGImageSourceGetType(source) as String?,
+              let type = UTType(typeId)
+        else { return false }
+        guard type.conforms(to: .image) else { return false }
+        if type.conforms(to: .pdf) { return false }
+        if type.identifier == UTType.svg.identifier { return false }
+        return true
+    }
+
+    static func thumbnailJPEG(fromFile url: URL, maxPixelWidth: CGFloat = 96) -> Data? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelWidth,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else { return nil }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        return jpegData(from: image, quality: 0.6)
     }
 
     static func deleteFile(_ path: String) {
