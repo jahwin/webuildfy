@@ -12,7 +12,7 @@ if ! command -v swift >/dev/null 2>&1; then
   exit 1
 fi
 
-"$ROOT/scripts/ensure-macos-resources.sh"
+"$ROOT/scripts/check-dev-env.sh"
 
 # SwiftPM build (SwiftTerm + app) and embed Rust sidecars — see apps/macos/scripts/build-app.sh
 "$MACOS/scripts/build-app.sh" release

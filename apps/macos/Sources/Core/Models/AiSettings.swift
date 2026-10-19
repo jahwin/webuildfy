@@ -1,5 +1,35 @@
 import Foundation
 
+enum CursorInteractionPolicy: String, CaseIterable, Identifiable, Hashable {
+    case approve
+    case deny
+    case ask
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .approve: "Auto-approve prompts"
+        case .deny: "Auto-deny prompts"
+        case .ask: "Ask before actions"
+        }
+    }
+}
+
+enum CursorWebFetchPolicy: String, CaseIterable, Identifiable, Hashable {
+    case allow
+    case deny
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .allow: "Allow web fetch"
+        case .deny: "Block web fetch"
+        }
+    }
+}
+
 enum VoiceApiMode: String, CaseIterable, Identifiable, Hashable {
     case gptLive = "gpt-live"
     case realtime = "realtime"
@@ -99,6 +129,8 @@ enum AiSettingsCredentialKeys {
     static let previewComputerUse = "previewComputerUse"
     static let coding = "coding"
     static let backendApiKey = "openaiLiveBackendApiKey"
+    static let cursorInteractionPolicy = "cursorInteractionPolicy"
+    static let cursorWebFetch = "cursorWebFetch"
 }
 
 struct AiCredentialField: Identifiable {
@@ -205,6 +237,7 @@ enum AiSettingsSchema {
     static let codingAgentFields: [AiCredentialField] = [
         AiCredentialField(id: "cursorApiKey", key: "cursorApiKey", label: "Cursor API Key", placeholder: nil, isSecure: true, help: nil),
         AiCredentialField(id: "cursorAgentModel", key: "cursorAgentModel", label: "Cursor Agent Model", placeholder: "composer-2.5", isSecure: false, help: nil),
+        AiCredentialField(id: "cursorAgentModelParameters", key: "cursorAgentModelParameters", label: "Model parameters", placeholder: "[]", isSecure: false, help: "Optional model settings as id/value pairs, for example [{\"id\":\"fast\",\"value\":\"true\"}]."),
     ]
 
     static func voiceCredentialFields(mode: VoiceApiMode) -> [AiCredentialField] {
@@ -230,6 +263,20 @@ enum AiSettingsSchema {
         if live.hasPrefix("gpt-live") { return .gptLive }
         if !realtime.isEmpty, !realtime.hasPrefix("gpt-live") { return .realtime }
         return AiSettingsDefaults.defaultVoiceApiMode
+    }
+
+    static func normalizedCursorInteractionPolicy(_ raw: String?) -> CursorInteractionPolicy {
+        switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "deny", "reject": .deny
+        default: .approve
+        }
+    }
+
+    static func normalizedCursorWebFetch(_ raw: String?) -> CursorWebFetchPolicy {
+        switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "deny", "block", "reject": .deny
+        default: .allow
+        }
     }
 
     static func migrateCredentials(_ raw: [String: [String: String]]) -> [String: [String: String]] {

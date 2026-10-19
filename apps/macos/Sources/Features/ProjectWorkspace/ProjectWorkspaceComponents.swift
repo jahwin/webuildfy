@@ -447,7 +447,7 @@ struct ProjectWorkspaceTabSidebar: View {
                                 tab: tab,
                                 isExpanded: isExpanded,
                                 isActive: tab.id == viewModel.activeTabId,
-                                canClose: !tab.isBookmarked && viewModel.previewTabs.count > 1,
+                                canClose: !tab.isBookmarked,
                                 canDrag: viewModel.previewTabs.count > 1,
                                 isDragging: draggingTabId == tab.id,
                                 dropEdge: dropEdge(for: tab.id),

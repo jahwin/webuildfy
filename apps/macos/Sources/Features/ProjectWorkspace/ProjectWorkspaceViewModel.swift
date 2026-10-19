@@ -99,6 +99,7 @@ final class ProjectWorkspaceViewModel {
     var isSkillsOpen = false
     var isLastCommandOpen = false
     var codingChatDraft = ""
+    var codingInteractions: [CodingAgentInteraction] = []
     var voiceEditorTurn: WorkspaceVoiceEditorTarget?
     var previewComputerUse: PreviewComputerUseOverlayState?
     var computerUseHideTask: Task<Void, Never>?
@@ -170,6 +171,12 @@ final class ProjectWorkspaceViewModel {
     var isSavingProjectAction = false
 
     private var actionPreviewLoadedURL: [Int: String] = [:]
+    /// Tabs whose current document loaded. Cleared when that server is started again.
+    private var previewLoadedTabs: Set<String> = []
+    /// Actions whose preview address was not known when the process started.
+    private var previewRestartedActions: Set<Int> = []
+    private var previewProbeAttempt: [PreviewServerIdentity: Int] = [:]
+    private var previewWatchTasks: [PreviewServerIdentity: Task<Void, Never>] = [:]
     private var databaseURL: URL?
     private let projectId: Int
     private var dismissedCodingRunIds: Set<String> = []
@@ -206,6 +213,9 @@ final class ProjectWorkspaceViewModel {
         )
         webHost.onStateChange = { [weak self] tabId in
             self?.applyWebState(tabId)
+        }
+        webHost.onDocumentFinished = { [weak self] tabId, succeeded in
+            self?.notePreviewDocumentFinished(tabId, succeeded: succeeded)
         }
         webHost.onOpenNewTab = { [weak self] url in
             self?.openURLInNewTab(url)
@@ -376,9 +386,7 @@ final class ProjectWorkspaceViewModel {
             try? ProjectStore.touchLastOpened(databaseURL: databaseURL, projectId: projectId)
 
             if previewTabs.isEmpty {
-                if !restorePreviewSession() {
-                    installDefaultPrimaryTab()
-                }
+                _ = restorePreviewSession()
             }
             try loadBookmarks()
             loadPreviewTabsAfterRestore()
@@ -520,6 +528,19 @@ final class ProjectWorkspaceViewModel {
         if !ownedCaptures.isEmpty { captureFilesByRun[runId] = ownedCaptures }
 
         agentContextItems = []
+        return true
+    }
+
+    func steerCodingRun(_ text: String) async -> Bool {
+        guard let run = selectedCodingRun, run.status == "working", !isSendingCodingPrompt else { return false }
+        isSendingCodingPrompt = true
+        defer { isSendingCodingPrompt = false }
+        let result = await CodingAgentClient.shared.steer(projectId: projectId, runId: run.runId, text: text)
+        if !result.ok || result.outcome != "complete_delivered" {
+            codingAgentError = result.error ?? "The instruction could not be applied to this run. Send it as a new task."
+            return false
+        }
+        codingAgentError = nil
         return true
     }
 
@@ -1718,7 +1739,11 @@ final class ProjectWorkspaceViewModel {
     }
 
     func submitAddress(_ raw: String) {
-        guard let tab = activeTab, let normalized = PreviewAddress.normalize(raw) else { return }
+        guard let normalized = PreviewAddress.normalize(raw) else { return }
+        if activeTab == nil {
+            addTab()
+        }
+        guard let tab = activeTab else { return }
         PreviewAddressHistoryStore.record(url: normalized, title: nil, countVisit: true)
         rememberedPages[tab.id] = (normalized, rememberedPages[tab.id]?.title ?? "")
         addressHistoryRevision &+= 1
@@ -1764,15 +1789,21 @@ final class ProjectWorkspaceViewModel {
     func closeTab(_ id: String) {
         guard let index = previewTabs.firstIndex(where: { $0.id == id }) else { return }
         let tab = previewTabs[index]
-        guard !tab.isBookmarked, previewTabs.count > 1 else { return }
+        guard !tab.isBookmarked else { return }
         previewTabs.remove(at: index)
         webHost.remove(id)
+        previewLoadedTabs.remove(id)
         if activeTabId == id {
-            let fallback = previewTabs[min(index, previewTabs.count - 1)]
-            activeTabId = fallback.id
+            if previewTabs.isEmpty {
+                activeTabId = ""
+            } else {
+                let fallback = previewTabs[min(index, previewTabs.count - 1)]
+                activeTabId = fallback.id
+            }
         }
         syncNetworkEntries()
         persistPreviewSession()
+        syncPreviewWatches()
     }
 
     func toggleBookmark() {
@@ -1842,6 +1873,7 @@ final class ProjectWorkspaceViewModel {
 
     /// Close actions run first, then anything still running, then voice, then the coding agent.
     func prepareEndSession() async {
+        stopPreviewWatches()
         persistPreviewSession()
         webHost.releaseRunningContent()
         if let projectPayload = projectActionsPayload() {
@@ -1878,6 +1910,7 @@ final class ProjectWorkspaceViewModel {
         if result.ok {
             projectActions = result.actions
             projectActionsError = nil
+            syncPreviewWatches()
         } else {
             projectActionsError = result.error
         }
@@ -1956,6 +1989,9 @@ final class ProjectWorkspaceViewModel {
             await reloadProjectActions()
         } else {
             projectActionsError = result.error
+            if let error = result.error {
+                appendProjectActionError(action.id, error)
+            }
         }
     }
 
@@ -1970,9 +2006,32 @@ final class ProjectWorkspaceViewModel {
 
     func fetchProjectActionLogs(_ action: ProjectAction) async -> String {
         let result = await ProjectActionsClient.shared.getLogs(projectId: projectId, actionId: action.id)
-        let text = result.logs ?? projectActionLogs[action.id] ?? ""
+        let remote = result.logs ?? ""
+        let local = projectActionLogs[action.id] ?? ""
+        let text = Self.mergedActionLogs(local: local, remote: remote)
         projectActionLogs[action.id] = text
         return text
+    }
+
+    /// Keeps a startup failure such as "port already in use" when the host log is empty,
+    /// and keeps whichever copy already contains the other.
+    nonisolated static func mergedActionLogs(local: String, remote: String) -> String {
+        let remoteTrimmed = remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localTrimmed = local.trimmingCharacters(in: .whitespacesAndNewlines)
+        if remoteTrimmed.isEmpty { return local }
+        if localTrimmed.isEmpty { return remote }
+        if local.contains(remoteTrimmed) { return local }
+        if remote.contains(localTrimmed) { return remote }
+
+        var merged = remote
+        for line in local.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("[error]"), !merged.contains(trimmed) else { continue }
+            if !merged.hasSuffix("\n") { merged.append("\n") }
+            merged.append(trimmed)
+            merged.append("\n")
+        }
+        return merged
     }
 
     func syncVoiceProjectActions() async {
@@ -2010,6 +2069,24 @@ final class ProjectWorkspaceViewModel {
         ]
     }
 
+    private func appendProjectActionLog(_ actionId: Int, _ chunk: String) {
+        guard !chunk.isEmpty else { return }
+        let current = projectActionLogs[actionId] ?? ""
+        var next = current + chunk
+        if next.count > 512 * 1024 {
+            next = String(next.suffix(512 * 1024))
+        }
+        projectActionLogs[actionId] = next
+    }
+
+    private func appendProjectActionError(_ actionId: Int, _ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let current = projectActionLogs[actionId] ?? ""
+        if current.contains(trimmed) { return }
+        appendProjectActionLog(actionId, "\n[error] \(trimmed)\n")
+    }
+
     private func applyProjectActionStatus(_ payload: [String: Any]) {
         guard let actionId = payload["actionId"] as? Int ?? (payload["actionId"] as? NSNumber)?.intValue else {
             return
@@ -2017,37 +2094,52 @@ final class ProjectWorkspaceViewModel {
         let status = payload["status"] as? String ?? ""
 
         if status == "output", let chunk = payload["output"] as? String {
-            let current = projectActionLogs[actionId] ?? ""
-            var next = current + chunk
-            if next.count > 512 * 1024 {
-                next = String(next.suffix(512 * 1024))
-            }
-            projectActionLogs[actionId] = next
+            appendProjectActionLog(actionId, chunk)
+        }
+        if status == "error", let message = payload["error"] as? String {
+            appendProjectActionError(actionId, message)
         }
 
         if let index = projectActions.firstIndex(where: { $0.id == actionId }) {
             switch status {
             case "running":
+                let started = projectActions[index].status != "running"
                 projectActions[index].status = "running"
                 if let preview = payload["previewUrl"] as? String, !preview.isEmpty {
                     projectActions[index].livePreviewUrl = preview
                 }
+                if started {
+                    if let preview = projectActions[index].effectivePreviewURL {
+                        forgetPreviewLoads(matching: preview)
+                    } else {
+                        previewRestartedActions.insert(actionId)
+                    }
+                }
+                syncPreviewWatches()
             case "preview-ready":
                 projectActions[index].previewReady = true
                 if let preview = payload["previewUrl"] as? String, !preview.isEmpty {
                     projectActions[index].livePreviewUrl = preview
+                    if previewRestartedActions.remove(actionId) != nil {
+                        forgetPreviewLoads(matching: preview)
+                    }
                     if let action = projectActions.first(where: { $0.id == actionId }) {
                         openActionPreviewTab(action, url: preview)
                     }
                 }
+                syncPreviewWatches()
                 narrateProjectAction(projectActions[index], success: true, detail: "The preview is ready.")
             case "stopped":
                 projectActions[index].status = "idle"
                 projectActions[index].previewReady = false
+                previewRestartedActions.remove(actionId)
+                syncPreviewWatches()
                 narrateProjectAction(projectActions[index], success: true, detail: "It stopped.")
             case "error":
                 projectActions[index].status = "idle"
                 projectActions[index].previewReady = false
+                previewRestartedActions.remove(actionId)
+                syncPreviewWatches()
                 narrateProjectAction(projectActions[index], success: false, detail: "It failed.")
             default:
                 break
@@ -2059,15 +2151,18 @@ final class ProjectWorkspaceViewModel {
 
     private func openActionPreviewTab(_ action: ProjectAction, url: String? = nil, tabOnly: Bool = false) {
         let actionTabId = "action-\(action.id)"
-        let previewURL = (tabOnly ? nil : url)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shouldLoad = previewURL?.isEmpty == false
+        let requested = url?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previewURL = (requested?.isEmpty == false) ? requested : nil
+        let shouldLoad = !tabOnly && previewURL != nil
+        let serverURL = previewURL ?? (tabOnly ? nonempty(action.effectivePreviewURL) : nil)
 
-        if shouldLoad, let previewURL {
-            if let existing = previewTab(matchingURL: previewURL) {
+        if let serverURL, let existing = previewTab(matchingServer: serverURL) {
+            if let previewURL {
                 recordActionPreviewURL(action.id, raw: previewURL)
-                focusPreviewTab(existing.id, url: previewURL)
-                return
             }
+            selectPreviewTab(existing.id, reload: shouldLoad)
+            discardEmptyActionTab(actionTabId, keeping: existing.id)
+            return
         }
 
         if previewTabs.contains(where: { $0.id == actionTabId }) {
@@ -2166,9 +2261,18 @@ final class ProjectWorkspaceViewModel {
         }
         let coding = display.settings.credentials[AiSettingsCredentialKeys.coding] ?? [:]
         let text = display.settings.credentials[AiSettingsCredentialKeys.openAiText] ?? [:]
+        let interaction = AiSettingsSchema.normalizedCursorInteractionPolicy(
+            coding[AiSettingsCredentialKeys.cursorInteractionPolicy]
+        )
+        let webFetch = AiSettingsSchema.normalizedCursorWebFetch(
+            coding[AiSettingsCredentialKeys.cursorWebFetch]
+        )
         return [
             "apiKey": coding["cursorApiKey"] ?? "",
             "model": coding["cursorAgentModel"] ?? "",
+            "modelParameters": coding["cursorAgentModelParameters"] ?? "",
+            "interactionPolicy": interaction.rawValue,
+            "webFetch": webFetch.rawValue,
             "textApiKey": text["openaiTextApiKey"] ?? "",
             "textBaseUrl": text["openaiTextBaseUrl"] ?? "",
             "textModel": text["openaiTextModel"] ?? "",
@@ -2462,8 +2566,23 @@ final class ProjectWorkspaceViewModel {
         }
     }
 
+    func respondToCodingInteraction(_ request: CodingAgentInteraction, approved: Bool, answers: [[String: Any]]) async {
+        guard let project else { return }
+        let result = await CodingAgentClient.shared.respondToInteraction(projectId: project.id, requestId: request.id, response: ["approved": approved, "answers": answers])
+        if result.ok { codingInteractions.removeAll { $0.id == request.id } }
+        else { codingAgentError = result.error ?? "Could not send your answer." }
+    }
+
     private func applyCodingAgentEvent(_ payload: [String: Any]) {
         let type = payload["type"] as? String ?? ""
+        if type == "webuildfy-interaction" {
+            if let raw = payload["request"] as? [String: Any], let request = CodingAgentInteraction.parse(raw, runId: payload["runId"] as? String ?? "") {
+                codingInteractions.removeAll { $0.id == request.id }
+                codingInteractions.append(request)
+                isProgressPanelVisible = true
+            }
+            return
+        }
         if type == "webuildfy-bridge-setup" {
             let phase = payload["phase"] as? String ?? ""
             if phase == "ready" || phase == "done" || phase == "failed" {
@@ -2583,6 +2702,7 @@ final class ProjectWorkspaceViewModel {
             knownWorkingRunIds.insert(runId)
         } else {
             knownWorkingRunIds.remove(runId)
+            codingInteractions.removeAll { $0.runId == runId }
         }
 
         let existing = codingRuns.first { $0.runId == runId }
@@ -2686,20 +2806,6 @@ final class ProjectWorkspaceViewModel {
         return false
     }
 
-    private func installDefaultPrimaryTab() {
-        let tabId = "primary-\(projectId)"
-        previewTabs = [
-            WorkspacePreviewTab(
-                id: tabId,
-                label: displayProjectName,
-                url: nil,
-                isPrimary: true,
-                isBookmarked: false
-            ),
-        ]
-        activeTabId = tabId
-    }
-
     @discardableResult
     private func restorePreviewSession() -> Bool {
         guard let stored = PreviewSessionStore.load(projectId: projectId), !stored.tabs.isEmpty else {
@@ -2769,7 +2875,10 @@ final class ProjectWorkspaceViewModel {
                 bookmarkId: tab.bookmarkId
             )
         }
-        guard !tabs.isEmpty else { return }
+        guard !tabs.isEmpty else {
+            PreviewSessionStore.clear(projectId: projectId)
+            return
+        }
         let session = StoredPreviewSession(
             activeTabId: activeTabId,
             tabs: tabs,
@@ -2827,6 +2936,43 @@ final class ProjectWorkspaceViewModel {
             if let live = webHost.currentURL(for: tab.id), PreviewAddress.samePage(live, normalized) { return true }
             return false
         }
+    }
+
+    private func previewTab(matchingServer raw: String) -> WorkspacePreviewTab? {
+        guard let normalized = normalizedPreviewURL(raw) else { return nil }
+        let matches = previewTabs.filter { tab in
+            if let current = tab.url, PreviewAddress.sameServer(current, normalized) { return true }
+            if let live = webHost.currentURL(for: tab.id), PreviewAddress.sameServer(live, normalized) { return true }
+            return false
+        }
+        if let active = matches.first(where: { $0.id == activeTabId }) { return active }
+        return matches.first
+    }
+
+    private func nonempty(_ raw: String?) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func selectPreviewTab(_ tabId: String, reload: Bool) {
+        activeTabId = tabId
+        syncNetworkEntries()
+        if reload, webHost.existingWebView(for: tabId) != nil {
+            webHost.reload(tabId)
+        } else {
+            ensureLoaded(tabId)
+        }
+        webHost.notifyViewportResize(tabId: tabId)
+        persistPreviewSession()
+    }
+
+    private func discardEmptyActionTab(_ actionTabId: String, keeping tabId: String) {
+        guard actionTabId != tabId,
+              let tab = previewTabs.first(where: { $0.id == actionTabId }),
+              tab.url == nil,
+              webHost.currentURL(for: actionTabId) == nil
+        else { return }
+        closeTab(actionTabId)
     }
 
     private func recordActionPreviewURL(_ actionId: Int, raw: String) {
@@ -2893,6 +3039,129 @@ final class ProjectWorkspaceViewModel {
         if webHost.currentURL(for: id) == nil {
             webHost.load(url, in: id)
         }
+    }
+
+    private func notePreviewDocumentFinished(_ tabId: String, succeeded: Bool) {
+        if succeeded {
+            previewLoadedTabs.insert(tabId)
+            if let server = previewServerIdentity(for: tabId) {
+                previewProbeAttempt[server] = 0
+            }
+        } else {
+            previewLoadedTabs.remove(tabId)
+            if let server = previewServerIdentity(for: tabId), runningPreviewServers().contains(server) {
+                previewProbeAttempt[server] = max(previewProbeAttempt[server] ?? 0, 1)
+            }
+        }
+        syncPreviewWatches()
+    }
+
+    private func forgetPreviewLoads(matching raw: String) {
+        guard let server = PreviewServerIdentity(urlString: raw) else { return }
+        previewProbeAttempt[server] = 0
+        stopPreviewWatch(server)
+        for tab in previewTabs where PreviewServerIdentity(urlString: tab.url ?? "") == server {
+            previewLoadedTabs.remove(tab.id)
+        }
+    }
+
+    private func runningPreviewServers() -> Set<PreviewServerIdentity> {
+        var servers = Set<PreviewServerIdentity>()
+        for action in projectActions where action.isRunning || action.previewReady {
+            guard let raw = action.effectivePreviewURL, let server = PreviewServerIdentity(urlString: raw) else { continue }
+            servers.insert(server)
+        }
+        return servers
+    }
+
+    private func previewServerIdentity(for tabId: String) -> PreviewServerIdentity? {
+        guard let url = previewTabs.first(where: { $0.id == tabId })?.url else { return nil }
+        return PreviewServerIdentity(urlString: url)
+    }
+
+    /// Tabs on this server that are on screen and have not loaded since the server started.
+    private func tabsWaiting(on server: PreviewServerIdentity) -> [String] {
+        previewTabs.compactMap { tab in
+            guard !previewLoadedTabs.contains(tab.id),
+                  tab.id == activeTabId || webHost.existingWebView(for: tab.id) != nil,
+                  PreviewServerIdentity(urlString: tab.url ?? "") == server
+            else { return nil }
+            return tab.id
+        }
+    }
+
+    private func syncPreviewWatches() {
+        let servers = runningPreviewServers()
+        let needed = Set(servers.filter { !tabsWaiting(on: $0).isEmpty })
+        for server in previewWatchTasks.keys where !needed.contains(server) {
+            previewWatchTasks.removeValue(forKey: server)?.cancel()
+            if !servers.contains(server) {
+                previewProbeAttempt[server] = nil
+            }
+        }
+        for server in needed {
+            startPreviewWatch(server)
+        }
+    }
+
+    private func startPreviewWatch(_ server: PreviewServerIdentity) {
+        guard previewWatchTasks[server] == nil else { return }
+        previewWatchTasks[server] = Task { [weak self] in
+            var attempt = self?.previewProbeAttempt[server] ?? 0
+            while !Task.isCancelled {
+                if attempt > 0 {
+                    try? await Task.sleep(for: PreviewReachability.retryDelay(afterAttempt: attempt - 1))
+                }
+                guard let self, !Task.isCancelled else { return }
+                guard self.runningPreviewServers().contains(server), !self.tabsWaiting(on: server).isEmpty else {
+                    self.stopPreviewWatch(server)
+                    return
+                }
+                let open = await PreviewPortProbe.isOpen(server)
+                guard !Task.isCancelled else { return }
+                if open {
+                    self.previewServerBecameReachable(server)
+                    return
+                }
+                attempt += 1
+                self.previewProbeAttempt[server] = attempt
+            }
+        }
+    }
+
+    private func previewServerBecameReachable(_ server: PreviewServerIdentity) {
+        stopPreviewWatch(server)
+        var refreshed = false
+        for tabId in tabsWaiting(on: server) where !webHost.isLoading(tabId) {
+            refreshed = true
+            refreshPreviewTab(tabId)
+        }
+        if refreshed {
+            previewProbeAttempt[server, default: 0] += 1
+        }
+    }
+
+    private func refreshPreviewTab(_ tabId: String) {
+        guard let urlString = previewTabs.first(where: { $0.id == tabId })?.url,
+              let url = URL(string: urlString)
+        else { return }
+        if webHost.existingWebView(for: tabId) != nil {
+            webHost.reload(tabId)
+        } else if tabId == activeTabId {
+            webHost.load(url, in: tabId)
+        }
+    }
+
+    private func stopPreviewWatch(_ server: PreviewServerIdentity) {
+        previewWatchTasks.removeValue(forKey: server)?.cancel()
+    }
+
+    private func stopPreviewWatches() {
+        for task in previewWatchTasks.values {
+            task.cancel()
+        }
+        previewWatchTasks.removeAll()
+        previewRestartedActions.removeAll()
     }
 
     private func applyWebState(_ tabId: String) {

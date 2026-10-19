@@ -53,6 +53,19 @@ struct WorkspaceCodingChatBar: View {
                     )
             }
 
+            if viewModel.selectedCodingRun?.status == "working" {
+                Button("Steer") {
+                    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task {
+                        if await viewModel.steerCodingRun(text) { draft = ""; viewModel.codingChatDraft = "" }
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(StarterTheme.purpleSoft)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isSendingCodingPrompt || !viewModel.agentContextItems.isEmpty)
+                .help("Apply a text instruction to the selected running task. Attachments can be sent with a new task.")
+            }
+
             Button(action: send) {
                 HStack(spacing: 6) {
                     if viewModel.isSendingCodingPrompt || viewModel.codingBridgeSetup != nil {
@@ -420,6 +433,11 @@ struct WorkspaceCodingAgentPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 12)
                     .padding(.top, 6)
+            }
+            ForEach(viewModel.codingInteractions) { request in
+                CodingAgentInteractionCard(request: request) { approved, answers in
+                    await viewModel.respondToCodingInteraction(request, approved: approved, answers: answers)
+                }.padding(10)
             }
             steps
             pendingSection

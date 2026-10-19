@@ -15,6 +15,15 @@ final class PreviewAddressTests: XCTestCase {
         XCTAssertFalse(PreviewAddress.matches("http://localhost:3000/a", "http://localhost:3000/b"))
     }
 
+    func testSameServerIgnoresPath() {
+        XCTAssertTrue(PreviewAddress.sameServer("http://localhost:3000", "http://localhost:3000/dashboard"))
+        XCTAssertTrue(PreviewAddress.sameServer("http://127.0.0.1:3000/a?x=1", "http://localhost:3000/b#section"))
+        XCTAssertTrue(PreviewAddress.sameServer("http://localhost", "http://localhost:80/app"))
+        XCTAssertFalse(PreviewAddress.sameServer("http://localhost:3000", "http://localhost:3001/"))
+        XCTAssertFalse(PreviewAddress.sameServer("http://localhost", "http://localhost:3000"))
+        XCTAssertFalse(PreviewAddress.sameServer("http://example.com/a", "http://other.com/a"))
+    }
+
     func testFragmentAndQueryNavigationRemainDistinct() {
         XCTAssertFalse(PreviewAddress.matches("http://localhost:3000/#one", "http://localhost:3000/#two"))
         XCTAssertFalse(PreviewAddress.matches("http://localhost:3000/?page=1", "http://localhost:3000/?page=2"))

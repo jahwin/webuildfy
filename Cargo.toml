@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/db",
     "crates/ffi",
+    "crates/cursor-sdk",
     "crates/agent",
     "crates/actions",
 ]

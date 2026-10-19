@@ -92,7 +92,13 @@ mod tests {
             })
             .expect("schema_meta row");
 
-        assert_eq!(version, 7);
+        let expected_version = migrations::runner()
+            .get_migrations()
+            .iter()
+            .map(|migration| i64::from(migration.version()))
+            .max()
+            .expect("embedded migrations");
+        assert_eq!(version, expected_version);
 
         let _ = std::fs::remove_file(path);
     }

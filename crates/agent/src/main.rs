@@ -1,5 +1,4 @@
 mod checkpoints;
-mod sdk_bridge;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -7,9 +6,10 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sdk_bridge::{read_frame, SetupProgress, SdkBridge};
+use base64::Engine;
+use cursor_sdk::{read_frame, Client, SetupProgress};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -42,10 +42,14 @@ struct RunRecord {
 struct State {
     api_key: String,
     model: String,
+    model_params: Value,
+    pending_interactions: HashMap<String,i64>,
+    interaction_policy: String,
+    web_fetch: String,
     projects: HashMap<i64, Project>,
     agents: HashMap<i64, AgentSlot>,
     runs: HashMap<i64, Vec<RunRecord>>,
-    bridge: Option<Arc<SdkBridge>>,
+    bridge: Option<Arc<Client>>,
     bridge_workspace: Option<String>,
     input_tokens: i64,
     checkpoint_sessions: HashMap<String, checkpoints::CheckpointSession>,
@@ -60,6 +64,10 @@ fn main() {
     let state: Shared = Arc::new(Mutex::new(State {
         api_key: String::new(),
         model: "composer-2.5".into(),
+        model_params: json!([]),
+        pending_interactions: HashMap::new(),
+        interaction_policy: "approve".into(),
+        web_fetch: "allow".into(),
         projects: HashMap::new(),
         agents: HashMap::new(),
         runs: HashMap::new(),
@@ -95,8 +103,14 @@ fn main() {
 fn handle_message(state: &Shared, message: Value) {
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     let cmd = message.get("cmd").and_then(Value::as_str).unwrap_or("");
+    if cmd == "steer" {
+        let state = Arc::clone(state);
+        std::thread::spawn(move || { let result=steer_task(&state,&message);match result {Ok(data)=>reply(&id,true,data,None),Err(error)=>reply(&id,false,Value::Null,Some(error))} });
+        return;
+    }
     let result = match cmd {
         "configure" => configure(state, &message),
+        "interactionRespond" => interaction_respond(state,&message),
         "run" => run_task(state, &message),
         "stop" => stop_task(state, &message),
         "reset" => reset_agent(state, &message),
@@ -126,11 +140,19 @@ fn configure(state: &Shared, message: &Value) -> Result<Value, String> {
         let model = text_field(&credentials, "model");
         if model.is_empty() { "composer-2.5".into() } else { model }
     };
+    let params_text=text_field(&credentials,"modelParameters");
+    let model_params:Value=if params_text.trim().is_empty(){json!([])}else{serde_json::from_str(&params_text).map_err(|_|"Model parameters must be a JSON array of id/value pairs".to_string())?};
+    let _:Vec<cursor_sdk::options::ModelParameterValue>=serde_json::from_value(model_params.clone()).map_err(|e|format!("Invalid model parameters: {e}"))?;
+    let interaction_policy = normalize_interaction_policy(&text_field(&credentials, "interactionPolicy"));
+    let web_fetch = normalize_web_fetch(&text_field(&credentials, "webFetch"));
     let project_id = project_id_of(message.get("project"))?;
     {
         let mut guard = state.lock().expect("coding agent state");
         guard.api_key = api_key;
         guard.model = model;
+        guard.model_params = model_params;
+        guard.interaction_policy = interaction_policy;
+        guard.web_fetch = web_fetch;
         guard.projects.insert(project_id, project);
     }
     let project = state.lock().expect("coding agent state").projects.get(&project_id).unwrap().clone_project();
@@ -174,6 +196,7 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
         message.get("contextItems").and_then(Value::as_array),
         message.get("previewUrl").and_then(Value::as_str),
     );
+    let images=task_images(message.get("contextItems").and_then(Value::as_array))?;
     let checkpoint_session = match checkpoints::begin(&project.primary, &project.folders, &task) {
         Ok(session) => Some(session),
         Err(error) => {
@@ -184,11 +207,11 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
     // A run ended by a stop is still "active" in the bridge store, so the
     // first send after a stop has to take over the agent.
     let force = !ephemeral && state.lock().expect("coding agent state").force_send.remove(&project_id);
-    let reader = match open_task_stream(&bridge, &agent_id, &prompt, force) {
+    let reader = match open_task_stream(state, &bridge, &agent_id, &prompt, &images, force) {
         Ok(reader) => reader,
         Err(error) if !ephemeral && session_expired(&error) => {
             agent_id = renew_primary(state, &bridge, project_id, &project, &api_key, &model, Some(&agent_id))?;
-            match open_task_stream(&bridge, &agent_id, &prompt, false) {
+            match open_task_stream(state, &bridge, &agent_id, &prompt, &images, false) {
                 Ok(reader) => reader,
                 Err(error) => {
                     release_busy(state, project_id, &agent_id, false, &bridge);
@@ -241,6 +264,7 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
             ephemeral,
             task_for_thread,
             prompt_for_thread,
+            images,
             project_for_thread,
             api_key_for_thread,
             model_for_thread,
@@ -258,13 +282,14 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
 
 fn drive_run(
     state: Shared,
-    bridge: Arc<SdkBridge>,
+    bridge: Arc<Client>,
     project_id: i64,
     run_id: String,
     mut agent_id: String,
     ephemeral: bool,
     task: String,
     prompt: String,
+    images: Value,
     project: Project,
     api_key: String,
     model: String,
@@ -282,7 +307,7 @@ fn drive_run(
         let Ok(new_id) = renew_primary(&state, &bridge, project_id, &project, &api_key, &model, Some(&agent_id)) else {
             break (outcome.summary, outcome.failed, outcome.cancelled);
         };
-        let Ok(next) = open_task_stream(&bridge, &new_id, &prompt, false) else {
+        let Ok(next) = open_task_stream(&state, &bridge, &new_id, &prompt, &images, false) else {
             break (outcome.summary, outcome.failed, outcome.cancelled);
         };
         agent_id = new_id;
@@ -410,7 +435,7 @@ fn reset_agent(state: &Shared, message: &Value) -> Result<Value, String> {
         let _ = bridge.post_json("SdkAgentService", "CloseAgent", json!({ "agentId": agent_id }));
     }
     let _ = fs::remove_file(store_path(&project.primary));
-    let agent_id = create_agent(&bridge, &project, &api_key, &model)?;
+    let agent_id = create_agent(state, &bridge, &project, &api_key, &model)?;
     persist_agent(&project.primary, &agent_id, &model);
     state.lock().expect("coding agent state").agents.insert(project_id, AgentSlot { agent_id: agent_id.clone(), busy: false });
     state.lock().expect("coding agent state").runs.insert(project_id, Vec::new());
@@ -444,7 +469,7 @@ fn release(state: &Shared, project_id: i64) -> Result<Value, String> {
 
 fn acquire_agent(
     state: &Shared,
-    bridge: &SdkBridge,
+    bridge: &Client,
     project_id: i64,
     project: &Project,
     api_key: &str,
@@ -476,22 +501,26 @@ fn acquire_agent(
             }
         }
     } else {
-        create_agent(bridge, project, api_key, model).map(|agent_id| (agent_id, true))
+        create_agent(state, bridge, project, api_key, model).map(|agent_id| (agent_id, true))
     }
 }
 
 fn ensure_primary(
     state: &Shared,
-    bridge: &SdkBridge,
+    bridge: &Client,
     project_id: i64,
     project: &Project,
     api_key: &str,
     model: &str,
 ) -> Result<String, String> {
     if let Some(saved) = load_agent(&project.primary) {
+        let (interaction_policy, web_fetch) = {
+            let guard = state.lock().expect("coding agent state");
+            (guard.interaction_policy.clone(), guard.web_fetch.clone())
+        };
         let body = json!({
             "agentId": saved,
-            "options": agent_options(project, api_key, model)
+            "options": agent_options(state, project, api_key, model, &interaction_policy, &web_fetch)
         });
         if let Ok(response) = bridge.post_json("SdkAgentService", "ResumeAgent", body) {
             if let Some(agent_id) = response.get("agentId").and_then(Value::as_str) {
@@ -505,7 +534,7 @@ fn ensure_primary(
         }
     }
     let _ = fs::remove_file(store_path(&project.primary));
-    let agent_id = create_agent(bridge, project, api_key, model)?;
+    let agent_id = create_agent(state, bridge, project, api_key, model)?;
     persist_agent(&project.primary, &agent_id, model);
     state.lock().expect("coding agent state").agents.insert(project_id, AgentSlot {
         agent_id: agent_id.clone(),
@@ -516,7 +545,7 @@ fn ensure_primary(
 
 fn renew_primary(
     state: &Shared,
-    bridge: &SdkBridge,
+    bridge: &Client,
     project_id: i64,
     project: &Project,
     api_key: &str,
@@ -527,7 +556,7 @@ fn renew_primary(
         let _ = bridge.post_json("SdkAgentService", "CloseAgent", json!({ "agentId": agent_id }));
     }
     let _ = fs::remove_file(store_path(&project.primary));
-    let agent_id = create_agent(bridge, project, api_key, model)?;
+    let agent_id = create_agent(state, bridge, project, api_key, model)?;
     persist_agent(&project.primary, &agent_id, model);
     state.lock().expect("coding agent state").agents.insert(project_id, AgentSlot {
         agent_id: agent_id.clone(),
@@ -536,12 +565,22 @@ fn renew_primary(
     Ok(agent_id)
 }
 
-fn open_task_stream(bridge: &SdkBridge, agent_id: &str, prompt: &str, force: bool) -> Result<Box<dyn std::io::Read + Send>, String> {
-    match bridge.open_stream("SdkAgentService", "Send", send_body(agent_id, prompt, force)) {
+fn open_task_stream(
+    state: &Shared,
+    bridge: &Client,
+    agent_id: &str,
+    prompt: &str,
+    images: &Value,
+    force: bool,
+) -> Result<Box<dyn std::io::Read + Send>, String> {
+    match bridge
+        .open_stream("SdkAgentService", "Send", send_body(state, agent_id, prompt, images, force))
+        .map_err(|error| error.to_string())
+    {
         Ok(reader) => Ok(reader),
-        Err(error) if error.to_lowercase().contains("active run") => {
-            bridge.open_stream("SdkAgentService", "Send", send_body(agent_id, prompt, true))
-        }
+        Err(error) if error.to_lowercase().contains("active run") => bridge
+            .open_stream("SdkAgentService", "Send", send_body(state, agent_id, prompt, images, true))
+            .map_err(|error| error.to_string()),
         Err(error) => Err(error),
     }
 }
@@ -584,6 +623,8 @@ fn consume_stream(
     let mut summary = String::new();
     let mut failed = false;
     let mut cancelled = false;
+    let mut last_ui = Instant::now() - Duration::from_secs(1);
+    let mut ui_dirty = false;
     loop {
         let frame = match read_frame(&mut **reader) {
             Ok(Some(frame)) => frame,
@@ -613,21 +654,39 @@ fn consume_stream(
         }
         let Ok(value) = serde_json::from_slice::<Value>(&frame.payload) else { continue };
         note_usage(state, project_id, &value);
+        if let Some(interaction)=value.get("interaction") {
+            if let Some(id)=interaction["id"].as_str(){state.lock().expect("coding state").pending_interactions.insert(id.into(),project_id);}
+            emit(&json!({"kind":"event","projectId":project_id,"payload":{"type":"webuildfy-interaction","request":interaction,"runId":run_id}}));
+        }
         if let Some(sdk_run_id) = find_run_id(&value) {
             remember_sdk_run(state, project_id, run_id, &sdk_run_id);
         }
         if let Some(message) = value.get("sdkMessage") {
             if let Some(update) = activity_from_message(message) {
+                let quiet = update.status == "in_progress" && last_ui.elapsed() < Duration::from_millis(70);
                 upsert_step(items, update);
-                publish_ui(state, project_id, run_id, "working", task, items.clone(), None, "idle");
+                if quiet {
+                    ui_dirty = true;
+                } else {
+                    publish_ui(state, project_id, run_id, "working", task, items.clone(), None, "idle");
+                    last_ui = Instant::now();
+                    ui_dirty = false;
+                }
             }
             if let Some(text) = assistant_text(message) {
                 summary = text;
             }
         } else if let Some(step_value) = value.get("step") {
             if let Some(update) = activity_from_message(step_value) {
+                let quiet = update.status == "in_progress" && last_ui.elapsed() < Duration::from_millis(70);
                 upsert_step(items, update);
-                publish_ui(state, project_id, run_id, "working", task, items.clone(), None, "idle");
+                if quiet {
+                    ui_dirty = true;
+                } else {
+                    publish_ui(state, project_id, run_id, "working", task, items.clone(), None, "idle");
+                    last_ui = Instant::now();
+                    ui_dirty = false;
+                }
             }
         } else if let Some(result) = value.get("result") {
             let status = result.get("status").map(status_name).unwrap_or_default().to_uppercase();
@@ -647,6 +706,9 @@ fn consume_stream(
                 }
             }
         }
+    }
+    if ui_dirty {
+        publish_ui(state, project_id, run_id, "working", task, items.clone(), None, "idle");
     }
     if !cancelled && stop_was_requested(state, project_id, run_id) {
         cancelled = true;
@@ -733,12 +795,24 @@ fn remember_run_agent(state: &Shared, project_id: i64, run_id: &str, agent_id: &
     }
 }
 
-fn create_agent(bridge: &SdkBridge, project: &Project, api_key: &str, model: &str) -> Result<String, String> {
-    let response = bridge.post_json(
-        "SdkAgentService",
-        "CreateAgent",
-        json!({ "options": agent_options(project, api_key, model) }),
-    )?;
+fn create_agent(
+    state: &Shared,
+    bridge: &Client,
+    project: &Project,
+    api_key: &str,
+    model: &str,
+) -> Result<String, String> {
+    let (interaction_policy, web_fetch) = {
+        let guard = state.lock().expect("coding agent state");
+        (guard.interaction_policy.clone(), guard.web_fetch.clone())
+    };
+    let response = bridge
+        .post_json(
+            "SdkAgentService",
+            "CreateAgent",
+            json!({ "options": agent_options(state, project, api_key, model, &interaction_policy, &web_fetch) }),
+        )
+        .map_err(|error| error.to_string())?;
     response
         .get("agentId")
         .and_then(Value::as_str)
@@ -747,7 +821,7 @@ fn create_agent(bridge: &SdkBridge, project: &Project, api_key: &str, model: &st
         .ok_or_else(|| "Cursor did not return an agent id.".to_string())
 }
 
-fn ensure_bridge(state: &Shared, project_id: i64, project: &Project, api_key: &str) -> Result<Arc<SdkBridge>, String> {
+fn ensure_bridge(state: &Shared, project_id: i64, project: &Project, api_key: &str) -> Result<Arc<Client>, String> {
     static LAUNCH: Mutex<()> = Mutex::new(());
     let _guard = LAUNCH.lock().expect("bridge launch");
     {
@@ -763,15 +837,14 @@ fn ensure_bridge(state: &Shared, project_id: i64, project: &Project, api_key: &s
     let on_setup: SetupProgress = Arc::new(move |phase, received, total| {
         publish_bridge_setup(project_id, phase, received, total);
     });
-    let bridge = match SdkBridge::launch(Path::new(&project.primary), api_key, Some(on_setup)) {
+    let bridge = match Client::launch(Path::new(&project.primary), api_key, Some(on_setup)) {
         Ok(bridge) => bridge,
         Err(error) => {
             publish_bridge_setup(project_id, "failed", 0, None);
-            return Err(error);
+            return Err(error.to_string());
         }
     };
     publish_bridge_setup(project_id, "ready", 0, None);
-    let bridge = Arc::new(bridge);
     let mut guard = state.lock().expect("coding agent state");
     guard.bridge_workspace = Some(project.primary.clone());
     guard.bridge = Some(Arc::clone(&bridge));
@@ -791,15 +864,24 @@ fn publish_bridge_setup(project_id: i64, phase: &str, received: u64, total: Opti
             "received": received,
             "total": total,
             "percent": percent,
-            "version": "1.0.37"
+            "version": "cursor-sdk-0.1.0"
         }
     }));
 }
 
-fn agent_options(project: &Project, api_key: &str, model: &str) -> Value {
+fn agent_options(
+    state: &Shared,
+    project: &Project,
+    api_key: &str,
+    model: &str,
+    interaction_policy: &str,
+    web_fetch: &str,
+) -> Value {
     let mut local = json!({
         "cwd": [project.primary],
-        "sandboxOptions": { "enabled": false }
+        "sandboxOptions": { "enabled": false },
+        "interactionPolicy": interaction_policy,
+        "webFetch": web_fetch,
     });
     let extras: Vec<&str> = project
         .folders
@@ -811,22 +893,81 @@ fn agent_options(project: &Project, api_key: &str, model: &str) -> Value {
         local["dirs"] = json!(extras);
     }
     json!({
-        "model": { "id": model },
+        "model": { "id": model, "params":state.lock().expect("coding state").model_params.clone() },
         "apiKey": api_key,
         "name": "webuildfy-coding-agent",
         "local": local
     })
 }
 
-fn send_body(agent_id: &str, text: &str, force: bool) -> Value {
+fn send_body(state: &Shared, agent_id: &str, text: &str, images: &Value, force: bool) -> Value {
+    let (interaction_policy, web_fetch) = {
+        let guard = state.lock().expect("coding agent state");
+        (guard.interaction_policy.clone(), guard.web_fetch.clone())
+    };
+    let mut message=images.clone();
+    message["text"]=json!(text);
     json!({
         "agentId": agent_id,
-        "message": { "text": text },
+        "message": message,
         "options": {
             "enableSteps": true,
-            "local": { "force": force }
+            "local": {
+                "force": force,
+                "interactionPolicy": interaction_policy,
+                "webFetch": web_fetch,
+            }
         }
     })
+}
+
+fn interaction_respond(state:&Shared,message:&Value)->Result<Value,String>{
+    let id=message["requestId"].as_str().ok_or("requestId is required")?;
+    let project=number_id(message.get("projectId"));
+    let bridge={let guard=state.lock().expect("coding state");if guard.pending_interactions.get(id)!=Some(&project){return Err("This request is no longer pending for this project".into());}guard.bridge.clone().ok_or("Coding agent is unavailable")?};
+    let response=bridge.post_json("SdkAgentService","RespondInteraction",json!({"requestId":id,"response":message["response"]})).map_err(|e|e.to_string())?;
+    state.lock().expect("coding state").pending_interactions.remove(id);Ok(response)
+}
+fn steer_task(state:&Shared,message:&Value)->Result<Value,String>{
+    let project=number_id(message.get("projectId"));let requested=message["runId"].as_str().unwrap_or("");
+    let (bridge,run)={let guard=state.lock().expect("coding state");let active=guard.runs.get(&project).and_then(|runs|runs.iter().rev().find(|r|r.status=="working"&&(requested.is_empty()||r.run_id==requested))).ok_or("This task has finished. Send the instruction as a new task.")?;
+        (guard.bridge.clone().ok_or("Coding agent is unavailable")?,active.sdk_run_id.clone().ok_or("The task is still starting. Try steering again in a moment.")?)};
+    bridge.post_json("SdkAgentService","SteerRun",json!({"runId":run,"text":message["text"]})).map_err(|e|e.to_string())
+}
+fn task_images(items:Option<&Vec<Value>>)->Result<Value,String>{
+    let mut media=json!({"images":[],"videos":[],"documents":[],"audio":[]});
+    if let Some(items)=items{for item in items{
+        let Some(path)=item["path"].as_str() else{continue;};
+        let extension=Path::new(path).extension().and_then(|v|v.to_str()).unwrap_or("").to_ascii_lowercase();
+        let (key,mime)=match extension.as_str(){
+            "png"=>("images","image/png"),"jpg"|"jpeg"=>("images","image/jpeg"),"gif"=>("images","image/gif"),"webp"=>("images","image/webp"),
+            "pdf"=>("documents","application/pdf"),"mp4"=>("videos","video/mp4"),"mov"=>("videos","video/quicktime"),"webm"=>("videos","video/webm"),
+            "wav"=>("audio","audio/wav"),"mp3"=>("audio","audio/mpeg"),"m4a"=>("audio","audio/mp4"),"flac"=>("audio","audio/flac"),"ogg"=>("audio","audio/ogg"),
+            _ if item["kind"]=="image"=>return Err("Unsupported image attachment format".into()),_=>continue,
+        };
+        let metadata=fs::metadata(path).map_err(|e|format!("Cannot open attachment: {e}"))?;
+        if metadata.len()>40*1024*1024{return Err("Attachment exceeds 40 MiB".into());}
+        let bytes=fs::read(path).map_err(|e|format!("Cannot read attachment: {e}"))?;
+        let filename=Path::new(path).file_name().and_then(|v|v.to_str()).unwrap_or("Attachment");
+        let mut attachment=json!({"data":base64::engine::general_purpose::STANDARD.encode(bytes),"mimeType":mime});
+        if key!="images"{attachment["filename"]=json!(filename);}
+        media[key].as_array_mut().unwrap().push(attachment);
+    }}Ok(media)
+}
+
+fn normalize_interaction_policy(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "deny" | "reject" => "deny".into(),
+        "ask" | "interactive" => "ask".into(),
+        _ => "approve".into(),
+    }
+}
+
+fn normalize_web_fetch(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "deny" | "block" | "reject" => "deny".into(),
+        _ => "allow".into(),
+    }
 }
 
 fn prepare_task(project: &Project, task: &str, items: Option<&Vec<Value>>, preview_url: Option<&str>) -> String {
@@ -892,7 +1033,7 @@ fn prepare_task(project: &Project, task: &str, items: Option<&Vec<Value>>, previ
     }
     if !images.is_empty() {
         sections.push(format!(
-            "The user captured a region of the live app preview and attached it. Open each image file and use what is visible, including drawings and text written on the image, as visual context for this request. These image paths are outside the project folders: you may read them, but do not modify them or browse other paths outside the project.\n{}",
+            "The user captured a region of the live app preview. The images are attached directly to this message. Use what is visible, including drawings and text written on the image, as visual context for this request. Source paths identify the captures; do not open, modify, or browse outside the registered workspace roots.\n{}",
             images.join("\n")
         ));
     }
@@ -969,6 +1110,9 @@ fn activity_from_message(message: &Value) -> Option<Step> {
             let text = find_string(body, &["message", "text"]).unwrap_or_else(|| "Working on the project".into());
             Some(step("status", &trim_text(&text, 140), "in_progress"))
         }
+        "connection" => Some(step("connection",if body["state"]=="reconnecting" {"Reconnecting to Cursor"}else{"Connected to Cursor"},if body["state"]=="reconnecting" {"in_progress"}else{"completed"})),
+        "shell_output" => Some(step("shell-output", &trim_text(body["text"].as_str().unwrap_or(""),140), "in_progress")),
+        "steering" => Some(step("steering",match body["state"].as_str().unwrap_or(""){"delivered"=>"Instruction applied","queued"=>"Instruction queued for this run","submitted"=>"Sending instruction",_=>"Instruction needs a follow-up"},"in_progress")),
         "thinking" => Some(step("thinking", "Planning next steps", "in_progress")),
         _ => None,
     }
@@ -1042,7 +1186,7 @@ fn finish_record(state: &Shared, project_id: i64, run_id: &str) {
     prune_runs(&mut guard, project_id);
 }
 
-fn release_busy(state: &Shared, project_id: i64, agent_id: &str, ephemeral: bool, bridge: &SdkBridge) {
+fn release_busy(state: &Shared, project_id: i64, agent_id: &str, ephemeral: bool, bridge: &Client) {
     if ephemeral {
         let _ = bridge.post_json("SdkAgentService", "CloseAgent", json!({ "agentId": agent_id }));
         return;
@@ -1407,7 +1551,7 @@ mod tests {
         })];
         let prompt = prepare_task(&sample_project(), "Fix the button", Some(&items), Some("http://localhost:5173/login"));
         assert!(prompt.contains("Fix the button"));
-        assert!(prompt.contains("Open each image file"));
+        assert!(prompt.contains("attached directly to this message"));
         assert!(prompt.contains("drawings and text written on the image"));
         assert!(prompt.contains("/tmp/webuildfy/pending-attachments/1/preview.jpg"));
         assert!(prompt.contains("http://localhost:5173/login"));

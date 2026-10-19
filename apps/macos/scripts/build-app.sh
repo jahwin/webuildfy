@@ -13,18 +13,10 @@ MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 RUST_ROOT="$(cd "$MACOS_DIR/../.." && pwd)"
 CARGO_TARGET_DIR="$RUST_ROOT/target"
 
-export PATH="${HOME}/.cargo/bin:${PATH}"
 export CARGO_TARGET_DIR
 
 echo "==> Building Rust sidecars ($CONFIG)…"
-(
-  cd "$RUST_ROOT"
-  if [[ "$CONFIG" == "release" ]]; then
-    cargo build --release -p webuildfy-agent -p webuildfy-actions
-  else
-    cargo build -p webuildfy-agent -p webuildfy-actions
-  fi
-)
+"$RUST_ROOT/scripts/build-sidecars.sh" "$CONFIG"
 
 echo "==> Building Webuildfy ($CONFIG)…"
 (
@@ -35,7 +27,7 @@ echo "==> Building Webuildfy ($CONFIG)…"
 SWIFT_BIN="$(cd "$MACOS_DIR" && swift build -c "$CONFIG" --show-bin-path)"
 RUST_BIN="$CARGO_TARGET_DIR/$CONFIG"
 
-for helper in webuildfy-agent webuildfy-actions; do
+for helper in webuildfy-agent webuildfy-actions cursor-shell-supervisor webuildfy-transcribe webuildfy-media; do
   if [[ ! -f "$RUST_BIN/$helper" ]]; then
     echo "Missing $RUST_BIN/$helper" >&2
     exit 1
@@ -58,7 +50,10 @@ mkdir -p "$MACOS_EXE" "$RES_DIR"
 cp "$SWIFT_BIN/Webuildfy" "$MACOS_EXE/"
 cp "$SWIFT_BIN/webuildfy-agent" "$MACOS_EXE/"
 cp "$SWIFT_BIN/webuildfy-actions" "$MACOS_EXE/"
-chmod +x "$MACOS_EXE/Webuildfy" "$MACOS_EXE/webuildfy-agent" "$MACOS_EXE/webuildfy-actions"
+cp "$SWIFT_BIN/cursor-shell-supervisor" "$MACOS_EXE/"
+cp "$SWIFT_BIN/webuildfy-transcribe" "$MACOS_EXE/"
+cp "$SWIFT_BIN/webuildfy-media" "$MACOS_EXE/"
+chmod +x "$MACOS_EXE/Webuildfy" "$MACOS_EXE/webuildfy-agent" "$MACOS_EXE/webuildfy-actions" "$MACOS_EXE/cursor-shell-supervisor"
 
 BUNDLE_ID="com.webuildfy.macos"
 VERSION="0.1.0"
@@ -88,6 +83,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Webuildfy transcribes audio attachments so the coding agent can use their contents.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Webuildfy uses the microphone so the voice agent can hear you and run project actions.</string>
 </dict>

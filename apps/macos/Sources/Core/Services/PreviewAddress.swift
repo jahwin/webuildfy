@@ -51,6 +51,15 @@ enum PreviewAddress {
         samePage(lhs, rhs) && URL(string: lhs)?.fragment == URL(string: rhs)?.fragment
     }
 
+    /// Same host and port. Path, query, and fragment are ignored. A missing port uses the
+    /// scheme default (80 or 443). `127.0.0.1` and `localhost` count as the same host.
+    static func sameServer(_ lhs: String, _ rhs: String) -> Bool {
+        guard let left = URL(string: lhs), let right = URL(string: rhs) else {
+            return lhs == rhs
+        }
+        return previewHost(left) == previewHost(right) && previewPort(left) == previewPort(right)
+    }
+
     /// Same document, including the port. `127.0.0.1` and `localhost` count as the same host,
     /// and a missing path counts as `/`. Used so an action does not reload a preview it already opened.
     static func samePage(_ lhs: String, _ rhs: String) -> Bool {

@@ -4,7 +4,7 @@ use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,6 +41,9 @@ struct RunningEntry {
     preview_url: Option<String>,
     output_buffer: String,
     probe_started: bool,
+    /// Stdout and stderr readers still draining. `finish_run` waits for this
+    /// so a fast failure (port already taken) is not dropped when the process exits.
+    readers_remaining: Arc<AtomicUsize>,
 }
 
 struct OutputQueueEntry {
@@ -190,17 +193,27 @@ impl ProcessManager {
                     Some("localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]")
                 ) && probe_url(url.as_str())
                 {
-                    return Err(format!(
+                    let message = format!(
                         "Preview address {} is already in use. Stop its server or choose another port before starting this action.",
                         url
-                    ));
+                    );
+                    self.note_startup_failure(project_id, action_id, &message);
+                    return Err(message);
                 }
             }
         }
 
-        let mut child = spawn_action_command(command, cwd)?;
+        let mut child = match spawn_action_command(command, cwd) {
+            Ok(child) => child,
+            Err(error) => {
+                self.note_startup_failure(project_id, action_id, &error);
+                return Err(error);
+            }
+        };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let reader_count = usize::from(stdout.is_some()) + usize::from(stderr.is_some());
+        let readers_remaining = Arc::new(AtomicUsize::new(reader_count));
 
         let active_preview = preview_url.as_deref().and_then(normalize_detected_url);
 
@@ -218,6 +231,7 @@ impl ProcessManager {
                     preview_url: active_preview.clone(),
                     output_buffer: String::new(),
                     probe_started: false,
+                    readers_remaining: Arc::clone(&readers_remaining),
                 },
             );
         }
@@ -241,39 +255,27 @@ impl ProcessManager {
         let on_event = Arc::clone(&self.on_event);
         let pm = ProcessManager { inner, on_event };
 
-        if let Some(mut out) = stdout {
-            let pm2 = pm.clone();
-            let key2 = key.clone();
-            thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match out.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                            pm2.handle_output(&key2, run_id, project_id, action_id, &text);
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
+        if let Some(out) = stdout {
+            Self::spawn_output_reader(
+                pm.clone(),
+                out,
+                key.clone(),
+                run_id,
+                project_id,
+                action_id,
+                Arc::clone(&readers_remaining),
+            );
         }
-        if let Some(mut err) = stderr {
-            let pm2 = pm.clone();
-            let key2 = key.clone();
-            thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match err.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                            pm2.handle_output(&key2, run_id, project_id, action_id, &text);
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
+        if let Some(err) = stderr {
+            Self::spawn_output_reader(
+                pm.clone(),
+                err,
+                key.clone(),
+                run_id,
+                project_id,
+                action_id,
+                Arc::clone(&readers_remaining),
+            );
         }
 
         let pm3 = pm.clone();
@@ -333,6 +335,76 @@ impl Clone for ProcessManager {
 }
 
 impl ProcessManager {
+    fn note_startup_failure(&self, project_id: i64, action_id: i64, message: &str) {
+        let key = Self::key(project_id, action_id);
+        let line = format!("[error] {message}\n");
+        self.append_completed(&key, &line);
+        (self.on_event)(ActionStatusEvent {
+            project_id,
+            action_id,
+            status: "output".into(),
+            preview_url: None,
+            is_long_running: None,
+            output: Some(line),
+            exit_code: None,
+            error: None,
+        });
+        (self.on_event)(ActionStatusEvent {
+            project_id,
+            action_id,
+            status: "error".into(),
+            preview_url: None,
+            is_long_running: None,
+            output: None,
+            exit_code: None,
+            error: Some(message.to_string()),
+        });
+    }
+
+    fn spawn_output_reader<R>(
+        pm: ProcessManager,
+        mut reader: R,
+        key: String,
+        run_id: u64,
+        project_id: i64,
+        action_id: i64,
+        readers_remaining: Arc<AtomicUsize>,
+    ) where
+        R: Read + Send + 'static,
+    {
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        pm.handle_output(&key, run_id, project_id, action_id, &text);
+                    }
+                    Err(_) => break,
+                }
+            }
+            readers_remaining.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    fn wait_for_readers(&self, key: &str, run_id: u64) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let remaining = {
+                let running = self.inner.running.lock().unwrap();
+                match running.get(key).filter(|entry| entry.run_id == run_id) {
+                    Some(entry) => entry.readers_remaining.load(Ordering::SeqCst),
+                    None => return,
+                }
+            };
+            if remaining == 0 || Instant::now() >= deadline {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn handle_output(&self, key: &str, run_id: u64, project_id: i64, action_id: i64, text: &str) {
         let _lifecycle = self.inner.lifecycle.lock().unwrap();
         let mut detected_url: Option<String> = None;
@@ -429,6 +501,20 @@ impl ProcessManager {
         }
     }
 
+    fn append_completed(&self, key: &str, text: &str) {
+        let existing = self
+            .inner
+            .completed_output
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        let mut output = existing;
+        output.push_str(text);
+        self.store_completed(key, &output);
+    }
+
     fn store_completed(&self, key: &str, output: &str) {
         let mut completed = self.inner.completed_output.lock().unwrap();
         if output.is_empty() {
@@ -472,6 +558,9 @@ impl ProcessManager {
         action_id: i64,
         exit: Result<i32, String>,
     ) {
+        // Drain pipes before taking the lifecycle lock. Otherwise the exit is
+        // recorded while stderr still holds the failure, and that text is dropped.
+        self.wait_for_readers(key, run_id);
         let _lifecycle = self.inner.lifecycle.lock().unwrap();
         let failure_hint = {
             let mut running = self.inner.running.lock().unwrap();
@@ -547,7 +636,7 @@ impl ProcessManager {
                 });
             }
             Ok(code) => {
-                let _ = failure_hint;
+                let hint = failure_hint.trim();
                 (self.on_event)(ActionStatusEvent {
                     project_id,
                     action_id,
@@ -556,7 +645,11 @@ impl ProcessManager {
                     is_long_running: None,
                     output: None,
                     exit_code: Some(code),
-                    error: None,
+                    error: if hint.is_empty() {
+                        Some(format!("Process exited with code {code}."))
+                    } else {
+                        Some(hint.to_string())
+                    },
                 });
             }
             Err(message) => {
@@ -982,6 +1075,7 @@ mod tests {
                 preview_url: None,
                 output_buffer: String::new(),
                 probe_started: false,
+                readers_remaining: Arc::new(AtomicUsize::new(0)),
             },
         );
         pm.handle_output("1:1", 1, 1, 1, "old output http://localhost:3000");
@@ -1019,6 +1113,36 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("already in use"));
         assert!(port_is_open("127.0.0.1", port));
+        let output = pm.get_action_output(1, 2).0;
+        assert!(
+            output.contains("already in use"),
+            "port conflict should be stored for the logs modal, got {output:?}"
+        );
+    }
+
+    #[test]
+    fn failed_action_keeps_stderr_in_logs() {
+        let pm = manager();
+        pm.run_action(
+            1,
+            3,
+            "echo 'port is taken' >&2; exit 1",
+            &std::env::temp_dir(),
+            false,
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pm.is_action_running(1, 3) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pm.is_action_running(1, 3));
+        let output = pm.get_action_output(1, 3).0;
+        assert!(
+            output.contains("port is taken"),
+            "stderr from a fast failure should stay in the logs, got {output:?}"
+        );
+        assert!(output.contains("exited with code 1"), "{output}");
     }
 
     #[test]

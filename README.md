@@ -6,25 +6,62 @@ SwiftUI macOS app scaffold modeled after the RustWinBridge (`/Applications/www/o
 
 - macOS 14+
 - Xcode Command Line Tools (`xcode-select --install`)
+- [Rust](https://rustup.rs) (builds `webuildfy-agent`, `webuildfy-actions`, optional DB FFI)
+- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) recommended — local grep/glob tools in the coding agent use it
+- **Cursor API key** in the app: **Settings → Coding Agent** (or `CURSOR_API_KEY` for CLI agent debugging)
 
-## Run (SwiftPM)
+## Run the app (recommended)
+
+Builds the Swift app, embeds Rust sidecars (`webuildfy-agent` + `webuildfy-actions`), opens the dev bundle:
 
 ```bash
 ./scripts/run-macos-app.sh
+# same as ./scripts/run-macos.sh
 ```
 
-Or:
+Preflight only:
 
 ```bash
-cd apps/macos
-swift run
+./scripts/check-dev-env.sh
 ```
 
-## Build `.app` bundle
+## Build `.app` bundle (release)
 
 ```bash
 ./scripts/build-macos-app.sh
 open dist/Webuildfy.app
+```
+
+Release app + DMG:
+
+```bash
+./scripts/build-macos-dmg.sh
+```
+
+Everything (Rust + release `.app`):
+
+```bash
+./scripts/build-all.sh
+```
+
+## Rust / coding agent only
+
+```bash
+./scripts/build-sidecars.sh debug    # cursor-sdk + webuildfy-agent + webuildfy-actions
+./scripts/run-agent-dev.sh debug     # stdin JSON host (debug)
+```
+
+The Rust Cursor runtime is a partial port of `@cursor/sdk` 1.0.38. See
+[its support matrix and verification instructions](crates/cursor-sdk/README.md)
+for supported features and current limits.
+
+## SwiftPM without bundling (advanced)
+
+Sidecars must exist under repo `target/debug/` (run `./scripts/build-sidecars.sh` first):
+
+```bash
+cd apps/macos
+swift run
 ```
 
 ## Project layout
@@ -36,15 +73,34 @@ apps/macos/Sources/
   DesignSystem/     Colors, typography, reusable UI
   Features/Starter/ Electron-matched starter (choose a space)
   Features/Home/    App shell / content root
-scripts/            Build and run helpers
+scripts/            Build and run helpers (see table below)
 dist/               Generated app bundle (gitignored)
 ```
 
 ```
 crates/
+  cursor-sdk/       Rust Cursor runtime (recovery, tools, persistent PTYs, media)
+  agent/            `webuildfy-agent` binary (embedded in .app)
+  actions/          `webuildfy-actions` binary (embedded in .app)
   db/               SQLite + migrations (Refinery), CLI `webuildfy-db`
-  ffi/              Static lib linked into the Swift app for bootstrap
+  ffi/              Static lib (optional CLI / future native linking)
 ```
+
+### Scripts
+
+| Script | Purpose |
+| --- | --- |
+| `run-macos-app.sh` / `run-macos.sh` | Dev: preflight, build debug `.app`, launch |
+| `build-macos-app.sh` | Release `.app` with embedded sidecars |
+| `build-macos-dmg.sh` | Signed DMG installer |
+| `build-all.sh` | DB FFI + sidecars + release `.app` |
+| `build-rust.sh` | DB FFI + tests + sidecars |
+| `build-sidecars.sh` | `cursor-sdk`, `webuildfy-agent`, `webuildfy-actions` |
+| `check-dev-env.sh` | Swift, Rust, icons/sounds, optional `rg` warning |
+| `ensure-macos-resources.sh` | Verify icon + UI sounds in repo |
+| `ensure-rust-toolchain.sh` | Load `cargo` from rustup |
+| `run-agent-dev.sh` | Foreground agent for JSON debugging |
+| `test-coding-agent-from-db.sh` | Smoke test: Cursor key from `webuildfy.db`, minimal PONG run (`AGENT_TEST_PROJECT`, `AGENT_TEST_TIMEOUT`) |
 
 ### Database
 

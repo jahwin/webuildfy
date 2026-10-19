@@ -36,6 +36,7 @@ struct CodingAgentCommandResult: Sendable {
     var checkpoints: [CodingCheckpoint] = []
     var pendingCount: Int = 0
     var diff: CodingCheckpointDiff?
+    var outcome: String? = nil
 }
 
 struct CodingAgentStep: Identifiable, Equatable, Sendable {
@@ -115,7 +116,7 @@ enum CodingAgentLaunchError: LocalizedError {
     }
 }
 
-/// Talks to the in-app Rust host, which drives Cursor's official `cursor-sdk-bridge`.
+/// Talks to the in-app Rust host, which uses the in-repo `cursor-sdk` crate.
 @MainActor
 final class CodingAgentClient {
     static let shared = CodingAgentClient()
@@ -170,6 +171,14 @@ final class CodingAgentClient {
             payload["runId"] = runId
         }
         return await send(payload)
+    }
+
+    func respondToInteraction(projectId: Int, requestId: String, response: [String: Any]) async -> CodingAgentCommandResult {
+        await send(["cmd": "interactionRespond", "projectId": projectId, "requestId": requestId, "response": response])
+    }
+
+    func steer(projectId: Int, runId: String, text: String) async -> CodingAgentCommandResult {
+        await send(["cmd": "steer", "projectId": projectId, "runId": runId, "text": text])
     }
 
     func reset(projectId: Int) async -> CodingAgentCommandResult {
@@ -375,7 +384,8 @@ final class CodingAgentClient {
                         runId: (data?["runId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
                         checkpoints: listed.checkpoints,
                         pendingCount: listed.pendingCount,
-                        diff: Self.parseCheckpointDiff(data)
+                        diff: Self.parseCheckpointDiff(data),
+                        outcome: data?["outcome"] as? String
                     )
                 )
             }

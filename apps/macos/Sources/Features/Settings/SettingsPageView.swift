@@ -105,10 +105,7 @@ struct SettingsPageView: View {
                 fields: AiSettingsSchema.previewComputerUseFields
             )
         case .codingAgent:
-            credentialFieldsSection(
-                bucket: AiSettingsCredentialKeys.coding,
-                fields: AiSettingsSchema.codingAgentFields
-            )
+            codingAgentSection
         case .previewWelcome:
             previewWelcomeSection
         case .previewSizes:
@@ -304,6 +301,71 @@ struct SettingsPageView: View {
                                 .foregroundStyle(Color.white.opacity(0.42))
                         }
                     }
+                }
+            }
+        }
+    }
+
+    private var codingAgentSection: some View {
+        VStack(spacing: 0) {
+            credentialFieldsSection(
+                bucket: AiSettingsCredentialKeys.coding,
+                fields: AiSettingsSchema.codingAgentFields
+            )
+            SettingsFieldRow(label: "Interaction prompts") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("", selection: Binding(
+                        get: {
+                            AiSettingsSchema.normalizedCursorInteractionPolicy(
+                                viewModel.credentials[AiSettingsCredentialKeys.coding]?[AiSettingsCredentialKeys.cursorInteractionPolicy]
+                            )
+                        },
+                        set: { mode in
+                            viewModel.updateCredential(
+                                bucket: AiSettingsCredentialKeys.coding,
+                                field: AiSettingsCredentialKeys.cursorInteractionPolicy,
+                                value: mode.rawValue
+                            )
+                        }
+                    )) {
+                        ForEach(CursorInteractionPolicy.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 320, alignment: .leading)
+                    Text("Choose automatic approval, automatic denial, or a prompt before each action. Questions require an answer unless prompts are denied.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.white.opacity(0.42))
+                }
+            }
+            SettingsFieldRow(label: "Web fetch") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("", selection: Binding(
+                        get: {
+                            AiSettingsSchema.normalizedCursorWebFetch(
+                                viewModel.credentials[AiSettingsCredentialKeys.coding]?[AiSettingsCredentialKeys.cursorWebFetch]
+                            )
+                        },
+                        set: { mode in
+                            viewModel.updateCredential(
+                                bucket: AiSettingsCredentialKeys.coding,
+                                field: AiSettingsCredentialKeys.cursorWebFetch,
+                                value: mode.rawValue
+                            )
+                        }
+                    )) {
+                        ForEach(CursorWebFetchPolicy.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 320, alignment: .leading)
+                    Text("When allowed, the coding agent may approve fetch requests from Cursor during a run.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.white.opacity(0.42))
                 }
             }
         }

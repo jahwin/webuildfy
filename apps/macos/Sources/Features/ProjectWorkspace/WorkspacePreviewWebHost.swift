@@ -41,6 +41,8 @@ private final class PreviewDownloadTicket {
 
 final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     var onStateChange: ((String) -> Void)?
+    /// Main-frame load finished. `false` means the server could not be reached.
+    var onDocumentFinished: ((String, Bool) -> Void)?
     var onOpenNewTab: ((URL) -> Void)?
     /// Filename suggestion plus completion with a file URL, or `nil` to cancel the download.
     var requestDownloadDestination: ((String, @escaping (URL?) -> Void) -> Void)?
@@ -780,6 +782,14 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
             refreshPageIcon(webView)
         }
         publish(webView)
+        guard let tabId = tabByView[ObjectIdentifier(webView)] else { return }
+        if let error {
+            if !Self.shouldIgnore(error), PreviewReachability.isServerUnavailable(error) {
+                onDocumentFinished?(tabId, false)
+            }
+        } else {
+            onDocumentFinished?(tabId, true)
+        }
     }
 
     private func refreshPageIcon(_ webView: WKWebView) {

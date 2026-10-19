@@ -42,11 +42,11 @@ enum PreviewSessionStore {
         guard let session = try? JSONDecoder().decode(StoredPreviewSession.self, from: data) else {
             return nil
         }
-        return normalize(session, projectId: projectId)
+        return normalize(session)
     }
 
     static func save(_ session: StoredPreviewSession, projectId: Int) {
-        let normalized = normalize(session, projectId: projectId)
+        let normalized = normalize(session)
         guard let data = try? JSONEncoder().encode(normalized) else { return }
         UserDefaults.standard.set(data, forKey: storageKey(projectId: projectId))
     }
@@ -75,25 +75,14 @@ enum PreviewSessionStore {
         storagePrefix + String(projectId)
     }
 
-    private static func normalize(_ session: StoredPreviewSession, projectId: Int) -> StoredPreviewSession {
-        var tabs = session.tabs.filter { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if !tabs.contains(where: \.isPrimary) {
-            let primaryId = "primary-\(projectId)"
-            tabs.insert(
-                StoredPreviewTab(
-                    id: primaryId,
-                    label: "Project",
-                    url: nil,
-                    isPrimary: true,
-                    isBookmarked: false,
-                    bookmarkId: nil
-                ),
-                at: 0
-            )
+    private static func normalize(_ session: StoredPreviewSession) -> StoredPreviewSession {
+        let tabs = session.tabs.filter { tab in
+            guard !tab.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            return !tab.isPrimary
         }
         let activeTabId = tabs.contains(where: { $0.id == session.activeTabId })
             ? session.activeTabId
-            : (tabs.first(where: \.isPrimary)?.id ?? tabs[0].id)
+            : (tabs.first?.id ?? "")
         return StoredPreviewSession(
             activeTabId: activeTabId,
             tabs: tabs,
