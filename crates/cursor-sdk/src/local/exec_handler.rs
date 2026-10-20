@@ -249,8 +249,9 @@ pub fn handle_exec_server_message(
             };
             let (stdout, stderr, code) = if let Some(message) = declined {
                 (String::new(), message, 1)
-            } else if let Some(resources) = ctx.resources {
-                let background = integer(11) == Some(1);
+            } else if ctx.resources.is_some() && integer(11) == Some(1) {
+                let resources = ctx.resources.unwrap();
+                let background = true;
                 let tool = first_string_field(inner, 4).unwrap_or_else(|| exec_id.clone());
                 let shell_id = resources
                     .sessions
@@ -319,27 +320,39 @@ pub fn handle_exec_server_message(
             if kind == 46 {
                 result = encode_pi_result(id, kind, &format!("{stdout}{stderr}"), code != 0);
             } else if kind == 14 {
-                if !stdout.is_empty() && ctx.on_shell_output.is_none() {
+                // The server fills the model's shell output from stream events
+                // and closes the tool on the exit. Output has to be queued
+                // before that exit. A ShellResult carries the same text.
+                let cwd_text = cwd.to_string_lossy().into_owned();
+                if !stdout.is_empty() {
                     replies.push(encode_exec_client(
                         id,
                         14,
                         &encode_message_field(1, &encode_string_field(1, &stdout)),
                     ));
                 }
-                if !stderr.is_empty() && ctx.on_shell_output.is_none() {
+                if !stderr.is_empty() {
                     replies.push(encode_exec_client(
                         id,
                         14,
                         &encode_message_field(2, &encode_string_field(1, &stderr)),
                     ));
                 }
+                replies.push(encode_exec_client_shell_result(
+                    id,
+                    &command,
+                    &cwd_text,
+                    &stdout,
+                    &stderr,
+                    code,
+                ));
                 let exit = concat_fields(&[
-                    encode_uint32_field(1, code as u32),
-                    encode_string_field(2, &cwd.to_string_lossy()),
+                    encode_uint32_field_always(1, code as u32),
+                    encode_string_field(2, &cwd_text),
                 ]);
                 result = encode_exec_client(id, 14, &encode_message_field(3, &exit));
             } else {
-                let mut shell = encode_exec_client_shell_result(
+                let shell = encode_exec_client_shell_result(
                     id,
                     &command,
                     &cwd.to_string_lossy(),
@@ -347,10 +360,11 @@ pub fn handle_exec_server_message(
                     &stderr,
                     code,
                 );
-                if kind == 52 {
-                    shell = encode_exec_client(id, 55, &first_bytes(&shell, 2));
-                }
-                result = shell;
+                result = if kind == 52 {
+                    encode_exec_client(id, 55, &first_bytes(&shell, 2))
+                } else {
+                    shell
+                };
             }
         }
         7 | 29 | 45 => {
@@ -1006,5 +1020,89 @@ mod tests {
         assert_eq!(std::fs::read_to_string(allowed).unwrap(), "allowed");
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn shell_stream_result_includes_stdout_for_the_model() {
+        let root = std::env::temp_dir().join(format!("cursor-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let streamed = std::sync::atomic::AtomicBool::new(false);
+        let callback = |_stderr: bool, chunk: &[u8]| {
+            if !chunk.is_empty() {
+                streamed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        let context = ExecHandlerContext {
+            workspace: &root,
+            resources: None,
+            cancel: &cancel,
+            web_fetch_allowed: false,
+            subagent_runner: None,
+            on_shell_output: Some(&callback),
+            outside_commands: &[],
+        };
+        let request = concat_fields(&[
+            encode_uint32_field_always(1, 4),
+            encode_string_field(15, "exec-shell"),
+            encode_message_field(
+                14,
+                &concat_fields(&[
+                    encode_string_field(1, "printf 'hello-port\\n'"),
+                    encode_string_field(2, &root.to_string_lossy()),
+                ]),
+            ),
+        ]);
+        let dispatch = handle_exec_server_message(&context, &request).unwrap();
+        let joined = dispatch.responses.concat();
+        let text = String::from_utf8_lossy(&joined);
+        assert!(
+            text.contains("hello-port"),
+            "shell stream result omitted stdout: {text}"
+        );
+        assert!(
+            dispatch.responses.len() >= 2,
+            "stdout must be sent before the stream exit"
+        );
+        let first = first_bytes(&dispatch.responses[0], 2);
+        let stream = first_bytes(&first, 14);
+        let stdout_msg = first_bytes(&stream, 1);
+        let data = first_string_field(&stdout_msg, 1).unwrap_or_default();
+        assert!(
+            data.contains("hello-port"),
+            "first stream event was not the command output: {data}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_read_still_sets_the_output_oneof() {
+        let root = std::env::temp_dir().join(format!("cursor-empty-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("empty.txt"), "").unwrap();
+        let cancel = AtomicBool::new(false);
+        let context = ExecHandlerContext {
+            workspace: &root,
+            resources: None,
+            cancel: &cancel,
+            web_fetch_allowed: false,
+            subagent_runner: None,
+            on_shell_output: None,
+            outside_commands: &[],
+        };
+        let request = concat_fields(&[
+            encode_uint32_field_always(1, 3),
+            encode_message_field(7, &encode_string_field(1, "empty.txt")),
+        ]);
+        let dispatch = handle_exec_server_message(&context, &request).unwrap();
+        let reply = first_bytes(&dispatch.responses[0], 2);
+        let read = first_bytes(&reply, 7);
+        let success = first_bytes(&read, 1);
+        assert!(
+            parse_proto_fields(&success).iter().any(|field| field.field_number == 2),
+            "empty file dropped the content oneof"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

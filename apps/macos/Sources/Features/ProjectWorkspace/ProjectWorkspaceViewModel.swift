@@ -1079,6 +1079,15 @@ final class ProjectWorkspaceViewModel {
         let result = await CodingAgentClient.shared.reset(projectId: projectId)
         if !result.ok {
             codingAgentError = result.error ?? "Could not reset the coding agent."
+        } else {
+            clearCodingContextUsage()
+        }
+    }
+
+    private func clearCodingContextUsage() {
+        contextUsage = .empty
+        for index in codingRuns.indices {
+            codingRuns[index].contextUsage = .empty
         }
     }
 

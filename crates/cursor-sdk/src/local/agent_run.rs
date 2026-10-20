@@ -1464,31 +1464,12 @@ fn run_agent_turn_inner(
                 web_fetch_allowed,
             };
             let runner = |prompt: &str| owned.run(prompt);
-            let streamed_replies = Mutex::new(Vec::<Vec<u8>>::new());
-            let streaming = parse_proto_fields(&bytes)
-                .iter()
-                .any(|f| f.field_number == 14);
             let shell_output = |stderr: bool, chunk: &[u8]| -> Result<(), SdkError> {
                 let text = String::from_utf8_lossy(chunk).into_owned();
-                if streaming {
-                    let response = super::proto::encode_exec_client(
-                        id,
-                        14,
-                        &super::proto::encode_message_field(
-                            if stderr { 2 } else { 1 },
-                            &super::proto::encode_string_field(1, &text),
-                        ),
-                    );
-                    let mut replies = streamed_replies.lock().expect("stream journal");
-                    if replies.iter().map(Vec::len).sum::<usize>() + response.len()
-                        <= 8 * 1024 * 1024
-                    {
-                        replies.push(response.clone());
-                    }
-                    // Streamed chunks are pipelined so a chatty command never
-                    // waits a round trip per line.
-                    bus.send(response);
-                }
+                // Live bytes stay on the local UI stream. The model-visible copy
+                // is the final shell result, sent in order after the command
+                // exits. Pipelining chunks here let the exit land first, so the
+                // model saw a successful command with no output.
                 interaction_tx.send(json!({"sdkMessage":{"type":"shell_output","call_id":call_id,"stream":if stderr {"stderr"}else{"stdout"},"text":text}})).map_err(|_|SdkError::Agent("Shell output stream closed".into()))
             };
             let exec_ctx = ExecHandlerContext {
@@ -1627,20 +1608,17 @@ fn run_agent_turn_inner(
                 }
             };
             if !exec_id.is_empty() {
-                let mut saved = dispatch.clone();
-                let mut prefix = streamed_replies.lock().expect("stream journal").clone();
-                prefix.extend(saved.responses);
-                saved.responses = prefix;
                 options
                     .recovery
                     .completed
                     .lock()
                     .expect("exec journal")
-                    .insert(exec_id, (fingerprint, saved));
+                    .insert(exec_id, (fingerprint, dispatch.clone()));
             }
             let mut status = "completed";
-            // Replies go out back to back; only the close waits for its ack, so
-            // a tool call costs one round trip instead of one per message.
+            // Sequence numbers preserve stdout/result/exit order. Pipeline the
+            // messages and only wait for the close, matching the bridge's
+            // single-round-trip completion path.
             for response in dispatch.responses {
                 bus.send(response);
             }

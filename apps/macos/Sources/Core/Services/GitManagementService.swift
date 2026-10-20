@@ -18,7 +18,8 @@ struct GitBranchInfo: Identifiable, Equatable, Sendable {
     var name: String
     var upstream: String?
     var isCurrent: Bool
-    var id: String { name }
+    var isRemote: Bool = false
+    var id: String { isRemote ? "remote:\(name)" : name }
 }
 
 struct GitStatus: Equatable, Sendable {
@@ -179,9 +180,29 @@ enum GitManagementService {
         return try buildStatus(context)
     }
 
+    static func fetch(folderPath: String, gitRootOverride: String?) throws -> GitStatus {
+        let context = try requireRepo(folderPath: folderPath, gitRootOverride: gitRootOverride)
+        _ = try preferredRemote(gitRootPath: context.gitRootPath)
+        let result = runGit(in: context.gitRootPath, arguments: ["fetch", "--all", "--prune"])
+        guard result.ok else {
+            throw GitManagementError(message: failureMessage(result, fallback: "Failed to fetch from remote."))
+        }
+        return try buildStatus(context)
+    }
+
     static func push(folderPath: String, gitRootOverride: String?) throws -> GitStatus {
         let context = try requireRepo(folderPath: folderPath, gitRootOverride: gitRootOverride)
-        let result = runGit(in: context.gitRootPath, arguments: ["push"])
+        let status = try buildStatus(context)
+        let result: GitCommandResult
+        if status.upstream == nil {
+            guard let branch = publishableBranchName(status.branch) else {
+                throw GitManagementError(message: "Create a branch before pushing. Detached HEAD cannot be published.")
+            }
+            let remote = try preferredRemote(gitRootPath: context.gitRootPath)
+            result = runGit(in: context.gitRootPath, arguments: ["push", "--set-upstream", remote, branch])
+        } else {
+            result = runGit(in: context.gitRootPath, arguments: ["push"])
+        }
         guard result.ok else {
             throw GitManagementError(message: failureMessage(result, fallback: "Failed to push changes."))
         }
@@ -251,21 +272,40 @@ enum GitManagementService {
         }
         let currentResult = runGit(in: gitRootPath, arguments: ["rev-parse", "--abbrev-ref", "HEAD"])
         let current = currentResult.ok && currentResult.stdout != "HEAD" ? currentResult.stdout : nil
-        let branches = listed.stdout.split(separator: "\n", omittingEmptySubsequences: true).map { line -> GitBranchInfo in
+        let localBranches = listed.stdout.split(separator: "\n", omittingEmptySubsequences: true).map { line -> GitBranchInfo in
             let parts = line.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             let name = parts.first ?? ""
             let upstream = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             return GitBranchInfo(name: name, upstream: upstream.isEmpty ? nil : upstream, isCurrent: name == current)
         }
-        return GitBranchesResult(currentBranch: current, branches: branches)
+        let remoteBranches = remoteOnlyBranches(gitRootPath: gitRootPath, localBranches: localBranches)
+        return GitBranchesResult(currentBranch: current, branches: localBranches + remoteBranches)
     }
 
-    static func checkout(folderPath: String, gitRootOverride: String?, branchName: String) throws -> GitStatus {
+    static func checkout(folderPath: String, gitRootOverride: String?, branchName: String, trackRemote: Bool = false) throws -> GitStatus {
         let name = branchName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
             throw GitManagementError(message: "Branch name is required.")
         }
         let context = try requireRepo(folderPath: folderPath, gitRootOverride: gitRootOverride)
+        if trackRemote {
+            let localName = localBranchName(forRemoteRef: name)
+            guard isValidBranchName(localName) else {
+                throw GitManagementError(message: "Branch name contains invalid characters.")
+            }
+            let tracked = runGit(in: context.gitRootPath, arguments: ["switch", "--track", name])
+            if tracked.ok {
+                return try buildStatus(context)
+            }
+            if tracked.stderr.localizedCaseInsensitiveContains("already exists") {
+                let existing = runGit(in: context.gitRootPath, arguments: ["switch", localName])
+                guard existing.ok else {
+                    throw GitManagementError(message: failureMessage(existing, fallback: "Failed to switch branch."))
+                }
+                return try buildStatus(context)
+            }
+            throw GitManagementError(message: failureMessage(tracked, fallback: "Failed to switch branch."))
+        }
         let result = runGit(in: context.gitRootPath, arguments: ["switch", name])
         guard result.ok else {
             throw GitManagementError(message: failureMessage(result, fallback: "Failed to switch branch."))
@@ -408,6 +448,18 @@ enum GitManagementService {
     static func isValidBranchName(_ name: String) -> Bool {
         guard !name.isEmpty, !name.hasPrefix("/"), !name.hasSuffix("/"), !name.contains("..") else { return false }
         return name.range(of: #"^[A-Za-z0-9._/-]+$"#, options: .regularExpression) != nil
+    }
+
+    static func localBranchName(forRemoteRef ref: String) -> String {
+        guard let slash = ref.firstIndex(of: "/") else { return ref }
+        let local = String(ref[ref.index(after: slash)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return local.isEmpty ? ref : local
+    }
+
+    static func publishableBranchName(_ branch: String?) -> String? {
+        let name = branch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !name.isEmpty, name != "HEAD" else { return nil }
+        return name
     }
 
     private struct GitContext {
@@ -560,6 +612,39 @@ enum GitManagementService {
         }
         guard current.path == parent.path else { return parent.path }
         return ups.joined(separator: "/")
+    }
+
+    private static func preferredRemote(gitRootPath: String) throws -> String {
+        let result = runGit(in: gitRootPath, arguments: ["remote"])
+        guard result.ok else {
+            throw GitManagementError(message: failureMessage(result, fallback: "Failed to read git remotes."))
+        }
+        let remotes = result.stdout
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if remotes.contains("origin") { return "origin" }
+        if let first = remotes.first { return first }
+        throw GitManagementError(message: "No git remote is configured. Add a remote before pushing or fetching.")
+    }
+
+    private static func remoteOnlyBranches(gitRootPath: String, localBranches: [GitBranchInfo]) -> [GitBranchInfo] {
+        let listed = runGit(
+            in: gitRootPath,
+            arguments: ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/remotes/"]
+        )
+        guard listed.ok else { return [] }
+        let localNames = Set(localBranches.map(\.name))
+        let localUpstreams = Set(localBranches.compactMap(\.upstream))
+        var seen = Set<String>()
+        return listed.stdout.split(whereSeparator: \.isNewline).compactMap { line -> GitBranchInfo? in
+            let name = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !name.hasSuffix("/HEAD"), seen.insert(name).inserted else { return nil }
+            if localUpstreams.contains(name) || localNames.contains(localBranchName(forRemoteRef: name)) {
+                return nil
+            }
+            return GitBranchInfo(name: name, upstream: nil, isCurrent: false, isRemote: true)
+        }
     }
 
     private static func hasGitMetadata(_ folderPath: String) -> Bool {

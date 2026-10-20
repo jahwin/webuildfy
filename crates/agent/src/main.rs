@@ -712,8 +712,12 @@ fn reset_agent(state: &Shared, message: &Value) -> Result<Value, String> {
     let _ = fs::remove_file(store_path(&project.primary, bridge.backend()));
     let agent_id = create_agent(state, &bridge, &project, &api_key, &model)?;
     persist_agent(&project.primary, &agent_id, &model, bridge.backend());
-    state.lock().expect("coding agent state").agents.insert(project_id, AgentSlot { agent_id: agent_id.clone(), busy: false });
-    state.lock().expect("coding agent state").runs.insert(project_id, Vec::new());
+    {
+        let mut guard = state.lock().expect("coding agent state");
+        guard.agents.insert(project_id, AgentSlot { agent_id: agent_id.clone(), busy: false });
+        guard.runs.insert(project_id, Vec::new());
+        guard.input_tokens = 0;
+    }
     broadcast_runs(state, project_id);
     publish_info(state, project_id);
     Ok(json!({ "ok": true, "agentId": agent_id, "message": "Started a fresh coding agent conversation." }))

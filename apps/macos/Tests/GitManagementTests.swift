@@ -50,6 +50,14 @@ final class GitManagementTests: XCTestCase {
         XCTAssertEqual(GitManagementService.parentDepthLabel(relativePath: "../.."), "2 levels up")
     }
 
+    func testRemoteBranchNames() {
+        XCTAssertEqual(GitManagementService.localBranchName(forRemoteRef: "origin/feature/login"), "feature/login")
+        XCTAssertEqual(GitManagementService.localBranchName(forRemoteRef: "origin/main"), "main")
+        XCTAssertEqual(GitManagementService.publishableBranchName(" feature/login "), "feature/login")
+        XCTAssertNil(GitManagementService.publishableBranchName("HEAD"))
+        XCTAssertNil(GitManagementService.publishableBranchName("  "))
+    }
+
     func testBranchNameRules() {
         XCTAssertTrue(GitManagementService.isValidBranchName("feature/login"))
         XCTAssertFalse(GitManagementService.isValidBranchName("feature..login"))
@@ -125,6 +133,73 @@ final class GitManagementTests: XCTestCase {
 
         status = try GitManagementService.checkout(folderPath: root.path, gitRootOverride: nil, branchName: initialBranch)
         XCTAssertEqual(status.branch, initialBranch)
+    }
+
+    func testPublishFetchAndSwitchRemoteBranch() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("webuildfy-git-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let origin = base.appendingPathComponent("origin.git")
+        let local = base.appendingPathComponent("local", isDirectory: true)
+        let other = base.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+
+        let bare = GitManagementService.runGit(in: base.path, arguments: ["init", "--bare", origin.path])
+        XCTAssertTrue(bare.ok, bare.stderr)
+
+        XCTAssertTrue(GitManagementService.runGit(in: local.path, arguments: ["init"]).ok)
+        XCTAssertTrue(GitManagementService.runGit(in: local.path, arguments: ["config", "user.email", "test@example.com"]).ok)
+        XCTAssertTrue(GitManagementService.runGit(in: local.path, arguments: ["config", "user.name", "Test"]).ok)
+        try "hello\n".write(to: local.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+
+        var status = try GitManagementService.commit(folderPath: local.path, gitRootOverride: nil, message: "feat: add notes")
+        let initialBranch = try XCTUnwrap(status.branch)
+        XCTAssertNil(status.upstream)
+        XCTAssertTrue(GitManagementService.runGit(in: local.path, arguments: ["remote", "add", "origin", origin.path]).ok)
+
+        status = try GitManagementService.push(folderPath: local.path, gitRootOverride: nil)
+        XCTAssertEqual(status.branch, initialBranch)
+        XCTAssertEqual(status.upstream, "origin/\(initialBranch)")
+        XCTAssertEqual(status.ahead, 0)
+
+        status = try GitManagementService.createBranch(folderPath: local.path, gitRootOverride: nil, branchName: "feature/login")
+        XCTAssertEqual(status.branch, "feature/login")
+        XCTAssertNil(status.upstream)
+        try "feature\n".write(to: local.appendingPathComponent("feature.txt"), atomically: true, encoding: .utf8)
+        status = try GitManagementService.commit(folderPath: local.path, gitRootOverride: nil, message: "feat: login")
+        status = try GitManagementService.push(folderPath: local.path, gitRootOverride: nil)
+        XCTAssertEqual(status.upstream, "origin/feature/login")
+        XCTAssertEqual(status.ahead, 0)
+
+        try "more\n".write(to: local.appendingPathComponent("feature.txt"), atomically: true, encoding: .utf8)
+        status = try GitManagementService.commit(folderPath: local.path, gitRootOverride: nil, message: "feat: more")
+        XCTAssertEqual(status.ahead, 1)
+        status = try GitManagementService.push(folderPath: local.path, gitRootOverride: nil)
+        XCTAssertEqual(status.ahead, 0)
+        XCTAssertEqual(status.upstream, "origin/feature/login")
+
+        XCTAssertTrue(GitManagementService.runGit(in: other.path, arguments: ["init"]).ok)
+        XCTAssertTrue(GitManagementService.runGit(in: other.path, arguments: ["remote", "add", "origin", origin.path]).ok)
+        _ = try GitManagementService.fetch(folderPath: other.path, gitRootOverride: nil)
+        let fetched = try GitManagementService.branches(gitRootPath: other.path)
+        XCTAssertTrue(fetched.branches.contains { $0.name == "origin/feature/login" && $0.isRemote })
+
+        status = try GitManagementService.checkout(
+            folderPath: other.path,
+            gitRootOverride: nil,
+            branchName: "origin/feature/login",
+            trackRemote: true
+        )
+        XCTAssertEqual(status.branch, "feature/login")
+        XCTAssertEqual(status.upstream, "origin/feature/login")
+        let feature = try String(contentsOf: other.appendingPathComponent("feature.txt"), encoding: .utf8)
+        XCTAssertTrue(feature.contains("more"))
+
+        let afterSwitch = try GitManagementService.branches(gitRootPath: other.path)
+        XCTAssertTrue(afterSwitch.branches.contains { $0.name == "feature/login" && $0.isCurrent && !$0.isRemote })
+        XCTAssertFalse(afterSwitch.branches.contains { $0.name == "origin/feature/login" && $0.isRemote })
     }
 
     func testCommitMessageDropsReasoning() {

@@ -104,15 +104,23 @@ pub(super) fn session_command(text: &str) -> String {
 
 pub(super) fn guidance(restricted: &[String]) -> String {
     let platform = if cfg!(target_os = "macos") {
-        "macOS (Darwin), with BSD system utilities. Do not assume GNU-only flags or Linux package managers."
+        "macOS with BSD utilities"
     } else {
         std::env::consts::OS
     };
     let rg = match super::tools::ripgrep_path() {
-        Some(path) => format!("ripgrep is available at {}; its directory is included in command PATH.", path.display()),
-        None => "ripgrep was not found; use the search tools or grep/find instead of repeatedly retrying rg. Do not install tools unless the task requires it.".into(),
+        Some(path) => format!(" ripgrep: {}.", path.display()),
+        None => " ripgrep is unavailable.".into(),
     };
-    format!("Execution environment: {platform} Architecture: {}. Commands execute in {SHELL}, non-interactively with POSIX shell syntax. {rg}\nWorkspace roots are project context, not a filesystem sandbox. Access other paths only when relevant to the user's request. Commands blocked outside the registered roots by Settings: {}. Do not bypass these restrictions using another tool, interpreter, script, or stdin. A blocked action needs a Settings change by the user, not an approval retry.", std::env::consts::ARCH, if restricted.is_empty() { "none".into() } else { restricted.join(", ") })
+    format!(
+        "Shell: {platform}, {}, non-interactive {SHELL}.{rg} Treat successful tool output as authoritative. When multiple independent reads, searches, or checks are needed, issue their tool calls together so they run concurrently. Keep dependent steps and overlapping writes sequential. For one simple shell request, combine safe discovery, action, and verification in one command when practical. Once output confirms the requested action and verification succeeded, finish immediately: do not inspect shell logs or call another tool to verify the same result. Workspace roots are context, not a sandbox. Commands blocked outside those roots: {}. Never bypass a blocked command.",
+        std::env::consts::ARCH,
+        if restricted.is_empty() {
+            "none".into()
+        } else {
+            restricted.join(", ")
+        }
+    )
 }
 
 #[cfg(test)]

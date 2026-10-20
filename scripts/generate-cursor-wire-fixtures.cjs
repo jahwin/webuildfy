@@ -35,7 +35,7 @@ add('execClose', { execClientControlMessage: { streamClose: { id: 7 } } });
 add('execHeartbeat', { execClientControlMessage: { heartbeat: { id: 7 } } });
 add('webSearchApproved', { interactionResponse: { id: 7, webSearchRequestResponse: { approved: {} } } });
 add('webFetchRejected', { interactionResponse: { id: 7, webFetchRequestResponse: { rejected: {} } } });
-add('shell', { execClientMessage: { id: 7, shellResult: { success: { command: 'echo hello', workingDirectory: '/workspace', stdout: 'hello\n', stderr: '', exitCode: 0 } } } });
+add('shell', { execClientMessage: { id: 7, shellResult: { success: { command: 'echo hello', workingDirectory: '/workspace', stdout: 'hello\n', stderr: '', exitCode: 0, interleavedOutput: 'hello\n' } } } });
 add('read', { execClientMessage: { id: 7, readResult: { success: { path: 'a.txt', content: 'hello\n', totalLines: 1, fileSize: '6' } } } });
 add('write', { execClientMessage: { id: 7, writeResult: { success: { path: 'a.txt', linesCreated: 1, fileSize: 6, fileContentAfterWrite: 'hello\n' } } } });
 for (const [request, result] of [['Read',46],['Bash',47],['Write',49],['Grep',50],['Find',51],['Ls',52]]) {

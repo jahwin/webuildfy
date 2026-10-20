@@ -113,6 +113,12 @@ pub fn encode_string_field(field_number: u32, value: &str) -> Vec<u8> {
     if value.is_empty() {
         return Vec::new();
     }
+    encode_string_field_always(field_number, value)
+}
+
+/// Encodes an empty string too. Oneof fields such as read `content` must be
+/// present even when the file is empty, or the server reports an unknown output.
+pub fn encode_string_field_always(field_number: u32, value: &str) -> Vec<u8> {
     let tag = encode_tag(field_number, 2);
     let data = value.as_bytes();
     let length = encode_varint(data.len() as u64);
@@ -273,12 +279,15 @@ pub fn encode_exec_client_shell_result(
     stderr: &str,
     exit_code: i32,
 ) -> Vec<u8> {
+    let interleaved = format!("{stdout}{stderr}");
     let success = concat_fields(&[
         encode_string_field(1, command),
         encode_string_field(2, cwd),
         encode_int64_field(3, exit_code as i64 as u64),
         encode_string_field(5, stdout),
         encode_string_field(6, stderr),
+        // The model reads this field. stdout alone is treated as "no output".
+        encode_string_field(10, &interleaved),
     ]);
     encode_exec_client(id, 2, &encode_message_field(1, &success))
 }
@@ -286,7 +295,7 @@ pub fn encode_exec_client_shell_result(
 pub fn encode_exec_client_read_result(id: u32, path: &str, content: &str) -> Vec<u8> {
     let success = concat_fields(&[
         encode_string_field(1, path),
-        encode_string_field(2, content),
+        encode_string_field_always(2, content),
         encode_uint32_field(3, content.lines().count() as u32),
         encode_int64_field(4, content.len() as u64),
     ]);

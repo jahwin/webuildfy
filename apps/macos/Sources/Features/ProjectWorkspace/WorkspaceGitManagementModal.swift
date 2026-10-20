@@ -15,6 +15,7 @@ struct WorkspaceGitManagementModal: View {
     @State private var isBusy = false
     @State private var isGeneratingMessage = false
     @State private var isLoadingBranches = false
+    @State private var isFetching = false
     @State private var error: String?
     @State private var commitMessage = ""
     @State private var selectedFile: GitChangedFile?
@@ -141,11 +142,15 @@ struct WorkspaceGitManagementModal: View {
                     isLoadingBranches: isLoadingBranches,
                     disabled: controlsDisabled,
                     onOpen: { Task { await loadBranches() } },
-                    onCheckout: { name in
-                        await checkout(name)
+                    onCheckout: { name, trackRemote in
+                        await checkout(name, trackRemote: trackRemote)
                     },
                     onCreate: { name in
                         await createBranch(name)
+                    },
+                    isFetching: isFetching,
+                    onFetch: {
+                        await fetch()
                     }
                 )
             } else if hasLoaded {
@@ -404,13 +409,20 @@ struct WorkspaceGitManagementModal: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 6) {
+                    syncButton(title: "Fetch", systemImage: "arrow.triangle.2.circlepath", help: "Download remote branches") {
+                        Task { await fetch() }
+                    }
                     if status.behind > 0 {
-                        syncButton(title: "Pull \(status.behind)", systemImage: "arrow.down.to.line") {
+                        syncButton(title: "Pull \(status.behind)", systemImage: "arrow.down.to.line", help: "Update this branch from its upstream") {
                             Task { await pull() }
                         }
                     }
-                    if status.ahead > 0 {
-                        syncButton(title: "Push \(status.ahead)", systemImage: "arrow.up.from.line") {
+                    if showPush {
+                        syncButton(
+                            title: pushTitle,
+                            systemImage: "arrow.up.from.line",
+                            help: status.upstream == nil ? "Publish this branch and set its upstream" : "Push commits to the remote"
+                        ) {
                             Task { await push() }
                         }
                     }
@@ -537,7 +549,7 @@ struct WorkspaceGitManagementModal: View {
         .help(help)
     }
 
-    private func syncButton(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+    private func syncButton(title: String, systemImage: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: systemImage)
@@ -556,6 +568,7 @@ struct WorkspaceGitManagementModal: View {
         }
         .buttonStyle(.plain)
         .disabled(controlsDisabled)
+        .help(help)
     }
 
     private func actionButton(
@@ -624,6 +637,17 @@ struct WorkspaceGitManagementModal: View {
         }
         if status.upstream != nil { return "synced" }
         return "no upstream"
+    }
+
+    private var showPush: Bool {
+        if status.ahead > 0 { return true }
+        guard status.upstream == nil else { return false }
+        return GitManagementService.publishableBranchName(status.branch) != nil
+    }
+
+    private var pushTitle: String {
+        if status.upstream == nil { return "Push" }
+        return "Push \(status.ahead)"
     }
 
     private var commitHint: String {
@@ -791,9 +815,21 @@ struct WorkspaceGitManagementModal: View {
     }
 
     private func push() async {
-        _ = await gitCall { folder, root in
+        let ok = await gitCall { folder, root in
             try GitManagementService.push(folderPath: folder, gitRootOverride: root)
         }
+        if ok { await loadBranches() }
+    }
+
+    private func fetch() async -> String? {
+        isFetching = true
+        let ok = await gitCall { folder, root in
+            try GitManagementService.fetch(folderPath: folder, gitRootOverride: root)
+        }
+        if ok { await loadBranches() }
+        let message = ok ? nil : (error ?? "Could not fetch from remote.")
+        isFetching = false
+        return message
     }
 
     private func discard(paths: [String]?, closeDiffOnSuccess: Bool) async {
@@ -883,12 +919,17 @@ struct WorkspaceGitManagementModal: View {
         }
     }
 
-    private func checkout(_ branchName: String) async -> Bool {
-        if branchName == status.branch { return true }
+    private func checkout(_ branchName: String, trackRemote: Bool = false) async -> Bool {
+        if !trackRemote, branchName == status.branch { return true }
         let folder = activeFolder.path
         let root = gitRootPath
         let ok = await mutate {
-            try GitManagementService.checkout(folderPath: folder, gitRootOverride: root, branchName: branchName)
+            try GitManagementService.checkout(
+                folderPath: folder,
+                gitRootOverride: root,
+                branchName: branchName,
+                trackRemote: trackRemote
+            )
         }
         if ok { await loadBranches() }
         return ok
@@ -1019,8 +1060,10 @@ private struct GitBranchMenu: View {
     let isLoadingBranches: Bool
     var disabled: Bool
     let onOpen: () -> Void
-    let onCheckout: (String) async -> Bool
+    let onCheckout: (String, Bool) async -> Bool
     let onCreate: (String) async -> Bool
+    var isFetching: Bool
+    let onFetch: () async -> String?
 
     @State private var open = false
     @State private var isCreating = false
@@ -1032,6 +1075,14 @@ private struct GitBranchMenu: View {
     private var branchLabel: String {
         let name = currentBranch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return name.isEmpty ? "detached" : name
+    }
+
+    private var localBranches: [GitBranchInfo] {
+        branches.filter { !$0.isRemote }
+    }
+
+    private var remoteBranches: [GitBranchInfo] {
+        branches.filter(\.isRemote)
     }
 
     var body: some View {
@@ -1085,47 +1136,55 @@ private struct GitBranchMenu: View {
                 .padding(.top, 8)
                 .padding(.bottom, 6)
 
+                Button {
+                    Task { await fetch() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isFetching {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        Text(isFetching ? "Fetching..." : "Fetch")
+                        Spacer(minLength: 6)
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.86))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+                .buttonStyle(.plain)
+                .disabled(isSubmitting || isFetching)
+
+                Divider().overlay(Color.white.opacity(0.08))
+
                 ScrollView {
                     VStack(spacing: 1) {
-                        if branches.isEmpty && !isLoadingBranches {
-                            Text("No local branches found.")
+                        if localBranches.isEmpty && remoteBranches.isEmpty && !isLoadingBranches {
+                            Text("No branches found.")
                                 .font(.system(size: 11))
                                 .foregroundStyle(Color.white.opacity(0.42))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
                         } else {
-                            ForEach(branches) { branch in
-                                Button {
-                                    Task { await checkout(branch.name) }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(branch.name)
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundStyle(Color.white.opacity(0.9))
-                                                .lineLimit(1)
-                                            if let upstream = branch.upstream, !upstream.isEmpty {
-                                                Text(upstream)
-                                                    .font(.system(size: 10))
-                                                    .foregroundStyle(Color.white.opacity(0.4))
-                                                    .lineLimit(1)
-                                            }
-                                        }
-                                        Spacer(minLength: 6)
-                                        if branch.isCurrent {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 11, weight: .bold))
-                                                .foregroundStyle(GitChrome.violet)
-                                        }
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
+                            ForEach(localBranches) { branch in
+                                branchRow(branch)
+                            }
+                            if !remoteBranches.isEmpty {
+                                Text("REMOTE")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .tracking(0.5)
+                                    .foregroundStyle(Color.white.opacity(0.42))
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(branch.isCurrent ? Color.white.opacity(0.06) : Color.clear)
+                                    .padding(.horizontal, 10)
+                                    .padding(.top, 8)
+                                    .padding(.bottom, 4)
+                                ForEach(remoteBranches) { branch in
+                                    branchRow(branch)
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(isSubmitting)
                             }
                         }
                     }
@@ -1205,7 +1264,7 @@ private struct GitBranchMenu: View {
                         .padding(.bottom, 8)
                 }
             }
-            .frame(width: 256)
+            .frame(width: 280)
             .background(GitChrome.menu)
             .presentationBackground(GitChrome.menu)
             .preferredColorScheme(.dark)
@@ -1221,20 +1280,66 @@ private struct GitBranchMenu: View {
         }
     }
 
-    private func checkout(_ name: String) async {
-        if name == currentBranch {
+    private func branchRow(_ branch: GitBranchInfo) -> some View {
+        Button {
+            Task { await checkout(branch) }
+        } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(branch.name)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.9))
+                        .lineLimit(1)
+                    if branch.isRemote {
+                        Text("Fetched branch")
+                            .font(.system(size: 10))
+                            .foregroundStyle(GitChrome.sky.opacity(0.85))
+                            .lineLimit(1)
+                    } else if let upstream = branch.upstream, !upstream.isEmpty {
+                        Text(upstream)
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.white.opacity(0.4))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 6)
+                if branch.isCurrent {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(GitChrome.violet)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(branch.isCurrent ? Color.white.opacity(0.06) : Color.clear)
+        }
+        .buttonStyle(.plain)
+        .disabled(isSubmitting || isFetching)
+    }
+
+    private func checkout(_ branch: GitBranchInfo) async {
+        if !branch.isRemote, branch.name == currentBranch {
             open = false
             return
         }
         isSubmitting = true
         formError = nil
-        let success = await onCheckout(name)
+        let success = await onCheckout(branch.name, branch.isRemote)
         isSubmitting = false
         if success {
             open = false
             isCreating = false
         } else {
-            formError = "Could not switch branch."
+            formError = branch.isRemote ? "Could not switch to fetched branch." : "Could not switch branch."
+        }
+    }
+
+    private func fetch() async {
+        guard !isFetching else { return }
+        formError = nil
+        if let message = await onFetch() {
+            formError = message
         }
     }
 
