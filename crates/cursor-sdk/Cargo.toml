@@ -2,7 +2,7 @@
 name = "cursor-sdk"
 version = "0.1.0"
 edition = "2021"
-description = "Pure Rust Cursor SDK (local agent runtime + cloud REST)"
+description = "Cursor SDK with a native Rust runtime, official bridge adapter, and cloud REST"
 license = "MIT OR Apache-2.0"
 
 [features]

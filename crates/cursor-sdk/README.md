@@ -5,6 +5,53 @@ vendored `@cursor/sdk` **1.0.38** and [the upstream SDK contracts](https://curso
 The application has no Node or TypeScript runtime dependency. This remains a
 partial port of the overall SDK; the supported surface is listed below.
 
+## Official bridge backend
+
+`Client::launch_with_backend(workspace, key, progress, RuntimeBackend::Bridge)`
+uses the unmodified standalone binary from
+[Cursor sdk-bridge v1.0.39](https://github.com/cursor/sdk-bridge/tree/v1.0.39).
+`Client::launch` continues to use Rust for API compatibility.
+
+The pinned contract, upstream MIT license, release manifest and published
+SHA-256 hashes are checked into `bridge-contract/`. Connect JSON is used directly;
+no TypeScript runtime, protobuf generator or Node installation is required.
+Downloads are staged, verified before extraction, and cached under
+`~/.cache/webuildfy/cursor-sdk-bridge/1.0.39/<os>-<arch>/`.
+`CURSOR_SDK_BRIDGE_BIN=/absolute/path/to/cursor-sdk-bridge` explicitly overrides
+the verified distribution for development. That binary must support `sdk.v1`.
+
+Each client owns a loopback bridge, reads its private token file, verifies Ping
+and GetVersion, and authenticates unary and streaming calls. Stderr is drained
+without logging discovery tokens. On macOS/Linux a parent-lifetime pipe and
+process group clean up the bridge and tools even if the host crashes. Normal
+shutdown tries the bridge RPC before bounded process cleanup. Windows has normal
+child cleanup but has not been validated for host-crash cleanup.
+
+Images are converted from app paths/base64 into the bridge's nested `SdkImage`
+format. PDF/video/audio use the existing host text, preview-image and transcript
+conversion; the bridge contract itself carries only text and images (no native
+video payload). The host reconnects interrupted streams through ObserveRun,
+never uses Send offsets for durable replay, and never resends an accepted bridge
+task as a recovery strategy. Stream failures retain upstream status messages.
+
+Rust-specific policies are rejected by the bridge adapter when restrictive;
+they cannot be silently ignored. The app explicitly selects native bridge
+permissions and retains the separate Rust settings. The original bridge has no
+SteerRun or RespondInteraction RPC; these extensions remain Rust-only.
+The table below describes the **Rust** backend, not additional bridge features.
+
+Verification:
+
+```sh
+cargo test -p cursor-sdk -p webuildfy-agent --lib --bins
+swift test --package-path apps/macos --filter CursorRuntimeSettingsTests
+AGENT_TEST_RUNTIME=bridge scripts/test-coding-agent-from-db.sh debug
+AGENT_TEST_RUNTIME=rust scripts/test-coding-agent-from-db.sh debug
+```
+
+The live commands use the locally configured Cursor account and consume API
+usage. Set `AGENT_TEST_PROJECT` to a temporary workspace for isolated tests.
+
 ## Supported surface
 
 | Area | Implementation |

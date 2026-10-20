@@ -150,6 +150,7 @@ final class ProjectWorkspaceViewModel {
     var agentContextItems: [WorkspaceAgentContextItem] = []
     var codingRuns: [CodingAgentRunState] = []
     var selectedCodingRunId: String?
+    var codingRuntime: CursorRuntime = .rust
     var contextUsage = CodingAgentContextUsage.empty
     var codingAgentError: String?
     var codingBridgeSetup: CodingBridgeSetupState?
@@ -498,7 +499,8 @@ final class ProjectWorkspaceViewModel {
         isProgressPanelVisible = true
         defer { isSendingCodingPrompt = false }
 
-        if !codingAgentPrepared {
+        // Read saved engine/settings before each task, including warmed sessions.
+        do {
             let configured = await CodingAgentClient.shared.configure(
                 project: codingProjectPayload() ?? [:],
                 credentials: codingCredentials()
@@ -2343,6 +2345,7 @@ final class ProjectWorkspaceViewModel {
         }
         let coding = display.settings.credentials[AiSettingsCredentialKeys.coding] ?? [:]
         let text = display.settings.credentials[AiSettingsCredentialKeys.openAiText] ?? [:]
+        let runtime = CursorRuntime.normalized(coding[AiSettingsCredentialKeys.cursorRuntime])
         let interaction = AiSettingsSchema.normalizedCursorInteractionPolicy(
             coding[AiSettingsCredentialKeys.cursorInteractionPolicy]
         )
@@ -2352,12 +2355,13 @@ final class ProjectWorkspaceViewModel {
         let outsideCommands = coding[AiSettingsCredentialKeys.cursorOutsideCommands]?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return [
+            "runtime": runtime.rawValue,
             "apiKey": coding["cursorApiKey"] ?? "",
             "model": coding["cursorAgentModel"] ?? "",
             "modelParameters": coding["cursorAgentModelParameters"] ?? "",
-            "interactionPolicy": interaction.rawValue,
-            "webFetch": webFetch.rawValue,
-            "outsideCommands": outsideCommands.isEmpty ? "rm, mkdir" : outsideCommands,
+            "interactionPolicy": runtime == .rust ? interaction.rawValue : "approve",
+            "webFetch": runtime == .rust ? webFetch.rawValue : "allow",
+            "outsideCommands": runtime == .rust ? (outsideCommands.isEmpty ? "rm, mkdir" : outsideCommands) : "",
             "textApiKey": text["openaiTextApiKey"] ?? "",
             "textBaseUrl": text["openaiTextBaseUrl"] ?? "",
             "textModel": text["openaiTextModel"] ?? "",
@@ -2689,6 +2693,7 @@ final class ProjectWorkspaceViewModel {
                 mergeRunSummaries(runs)
             }
             if type == "webuildfy-coding-agent-info" {
+                codingRuntime = CursorRuntime.normalized(payload["runtime"] as? String)
                 applyContextUsage(payload["contextUsage"] as? [String: Any])
             }
             return

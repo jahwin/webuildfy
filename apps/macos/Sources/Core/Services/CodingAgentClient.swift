@@ -117,7 +117,7 @@ enum CodingAgentLaunchError: LocalizedError {
     }
 }
 
-/// Talks to the in-app Rust host, which uses the in-repo `cursor-sdk` crate.
+/// Talks to the Rust host, which selects the Rust SDK or official Cursor bridge.
 @MainActor
 final class CodingAgentClient {
     static let shared = CodingAgentClient()

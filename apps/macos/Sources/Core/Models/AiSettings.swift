@@ -1,5 +1,23 @@
 import Foundation
 
+enum CursorRuntime: String, CaseIterable, Identifiable, Hashable {
+    case rust
+    case bridge
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .rust: "Rust SDK"
+        case .bridge: "Official Cursor bridge"
+        }
+    }
+
+    /// Keep existing installations on their current engine until explicitly changed.
+    static func normalized(_ raw: String?) -> CursorRuntime {
+        CursorRuntime(rawValue: raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? .rust
+    }
+}
+
 enum CursorInteractionPolicy: String, CaseIterable, Identifiable, Hashable {
     case approve
     case deny
@@ -129,6 +147,7 @@ enum AiSettingsCredentialKeys {
     static let previewComputerUse = "previewComputerUse"
     static let coding = "coding"
     static let backendApiKey = "openaiLiveBackendApiKey"
+    static let cursorRuntime = "cursorRuntime"
     static let cursorInteractionPolicy = "cursorInteractionPolicy"
     static let cursorWebFetch = "cursorWebFetch"
     static let cursorOutsideCommands = "cursorOutsideCommands"
@@ -269,6 +288,7 @@ enum AiSettingsSchema {
     static func normalizedCursorInteractionPolicy(_ raw: String?) -> CursorInteractionPolicy {
         switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "deny", "reject": .deny
+        case "ask", "interactive": .ask
         default: .approve
         }
     }

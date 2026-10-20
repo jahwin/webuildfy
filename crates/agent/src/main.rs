@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cursor_sdk::{read_frame, Client, SetupProgress};
+use cursor_sdk::{read_frame, Client, RuntimeBackend, SetupProgress};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -42,6 +42,7 @@ struct RunRecord {
 
 struct State {
     api_key: String,
+    backend: RuntimeBackend,
     model: String,
     model_params: Value,
     pending_interactions: HashMap<String,i64>,
@@ -61,26 +62,33 @@ struct State {
 
 type Shared = Arc<Mutex<State>>;
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            backend: RuntimeBackend::Rust,
+            model: "composer-2.5".into(),
+            model_params: json!([]),
+            pending_interactions: HashMap::new(),
+            interaction_policy: "approve".into(),
+            web_fetch: "allow".into(),
+            outside_commands: String::new(),
+            projects: HashMap::new(),
+            agents: HashMap::new(),
+            runs: HashMap::new(),
+            bridge: None,
+            bridge_workspace: None,
+            input_tokens: 0,
+            stop_requested: HashSet::new(),
+            force_send: HashSet::new(),
+            warm_generation: 0,
+        }
+    }
+}
+
 fn main() {
     emit(&json!({ "kind": "ready" }));
-    let state: Shared = Arc::new(Mutex::new(State {
-        api_key: String::new(),
-        model: "composer-2.5".into(),
-        model_params: json!([]),
-        pending_interactions: HashMap::new(),
-        interaction_policy: "approve".into(),
-        web_fetch: "allow".into(),
-        outside_commands: String::new(),
-        projects: HashMap::new(),
-        agents: HashMap::new(),
-        runs: HashMap::new(),
-        bridge: None,
-        bridge_workspace: None,
-        input_tokens: 0,
-        stop_requested: HashSet::new(),
-        force_send: HashSet::new(),
-        warm_generation: 0,
-    }));
+    let state: Shared = Arc::new(Mutex::new(State::default()));
 
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
@@ -150,9 +158,16 @@ fn handle_message(state: &Shared, message: Value) {
 }
 
 fn configure(state: &Shared, message: &Value) -> Result<Value, String> {
+    let _configuration = configuration_gate();
+    configure_session(state, message)
+}
+
+fn configure_session(state: &Shared, message: &Value) -> Result<Value, String> {
+    let _agents = agent_gate();
     let project = parse_project(message.get("project").ok_or("Project folder path is not configured.")?)?;
     let credentials = message.get("credentials").cloned().unwrap_or(Value::Null);
     let api_key = text_field(&credentials, "apiKey");
+    let backend = RuntimeBackend::parse(&text_field(&credentials, "runtime")).map_err(|e| e.to_string())?;
     let model = {
         let model = text_field(&credentials, "model");
         if model.is_empty() { "composer-2.5".into() } else { model }
@@ -163,9 +178,27 @@ fn configure(state: &Shared, message: &Value) -> Result<Value, String> {
     let interaction_policy = normalize_interaction_policy(&text_field(&credentials, "interactionPolicy"));
     let web_fetch = normalize_web_fetch(&text_field(&credentials, "webFetch"));
     let outside_commands = text_field(&credentials, "outsideCommands");
+    if backend == RuntimeBackend::Bridge && (interaction_policy != "approve" || web_fetch != "allow" || !outside_commands.is_empty()) {
+        return Err("The official Cursor bridge cannot enforce Rust permission rules. Select Rust SDK to retain them, or select the bridge's native permissions in Settings.".into());
+    }
     let project_id = project_id_of(message.get("project"))?;
-    {
+    let previous = {
         let mut guard = state.lock().expect("coding agent state");
+        let changed = guard.backend != backend || guard.api_key != api_key;
+        let workspace_changed = guard.bridge_workspace.as_deref().is_some_and(|path| path != project.primary);
+        if (changed || workspace_changed) && guard.runs.values().flatten().any(|run| run.status == "working") {
+            return Err("Stop running coding tasks before changing the coding runtime, API key, or workspace.".into());
+        }
+        let previous = if changed || workspace_changed {
+            guard.agents.clear();
+            guard.pending_interactions.clear();
+            guard.force_send.clear();
+            guard.input_tokens = 0;
+            guard.warm_generation = guard.warm_generation.wrapping_add(1);
+            guard.bridge_workspace = None;
+            guard.bridge.take()
+        } else { None };
+        guard.backend = backend;
         guard.api_key = api_key;
         guard.model = model;
         guard.model_params = model_params;
@@ -173,7 +206,9 @@ fn configure(state: &Shared, message: &Value) -> Result<Value, String> {
         guard.web_fetch = web_fetch;
         guard.outside_commands = outside_commands;
         guard.projects.insert(project_id, project);
-    }
+        previous
+    };
+    if let Some(previous) = previous { previous.shutdown(); }
     let project = state.lock().expect("coding agent state").projects.get(&project_id).unwrap().clone_project();
     let api_key = state.lock().expect("coding agent state").api_key.clone();
     if !api_key.is_empty() {
@@ -181,13 +216,15 @@ fn configure(state: &Shared, message: &Value) -> Result<Value, String> {
     }
     let runs = serialize_runs(state, project_id);
     let has_agent = state.lock().expect("coding agent state").agents.contains_key(&project_id);
-    Ok(json!({ "configured": true, "hasAgent": has_agent, "runs": runs }))
+    publish_info(state, project_id);
+    Ok(json!({ "configured": true, "hasAgent": has_agent, "runs": runs, "runtime": backend.as_str() }))
 }
 
 /// Connect the Cursor session in the background: bridge, agent, access token,
 /// project context and the host connection. A later task only sends its prompt.
 fn prepare_session(state: &Shared, message: &Value) -> Result<Value, String> {
-    configure(state, message)?;
+    let _configuration = configuration_gate();
+    configure_session(state, message)?;
     let project_id = project_id_of(message.get("project"))?;
     let api_key = state.lock().expect("coding agent state").api_key.clone();
     if api_key.trim().is_empty() {
@@ -220,6 +257,7 @@ fn prepare_session(state: &Shared, message: &Value) -> Result<Value, String> {
 const START_HANDOFF: Duration = Duration::from_millis(300);
 
 fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
+    let _configuration = configuration_gate();
     let handoff_started = Instant::now();
     let project_id = number_id(message.get("projectId"));
     let task = message.get("task").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -241,6 +279,10 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
     let started_at = now_ms();
     {
         let mut guard = state.lock().expect("coding agent state");
+        if guard.bridge_workspace.as_deref().is_some_and(|path| path != project.primary)
+            && guard.runs.iter().any(|(id, runs)| *id != project_id && runs.iter().any(|run| run.status == "working")) {
+            return Err("Stop running tasks in the other workspace before starting this task.".into());
+        }
         if working_count_locked(&guard, project_id) >= MAX_CONCURRENT_RUNS {
             return Err(format!(
                 "Already running {MAX_CONCURRENT_RUNS} coding tasks. Stop one before starting another."
@@ -476,10 +518,24 @@ fn drive_run(
     checkpoint: std::thread::JoinHandle<Result<checkpoints::CheckpointSession, String>>,
     mut items: Vec<Step>,
 ) {
+    let mut recovered = 0;
     let mut renewed = false;
     let (summary, failed, cancelled) = loop {
         let outcome = consume_stream(&state, project_id, &run_id, &task, &mut items, &mut reader);
-        let retry = outcome.failed && !outcome.cancelled && !ephemeral && !renewed && session_expired(&outcome.summary);
+        if bridge.backend() == RuntimeBackend::Bridge && outcome.interrupted && !outcome.cancelled && recovered < 2 {
+            let sdk_id = state.lock().expect("coding state").runs.get(&project_id)
+                .and_then(|runs| runs.iter().find(|run| run.run_id == run_id)).and_then(|run| run.sdk_run_id.clone());
+            if let Some(id) = sdk_id {
+                recovered += 1;
+                // Live Send offsets are not ObserveRun offsets. Replay durable
+                // events and let stable activity IDs replace their earlier rows.
+                if let Ok(next) = bridge.open_stream("SdkAgentService", "ObserveRun", json!({"runId": id})) {
+                    reader = next;
+                    continue;
+                }
+            }
+        }
+        let retry = bridge.backend() == RuntimeBackend::Rust && outcome.failed && !outcome.cancelled && !ephemeral && !renewed && session_expired(&outcome.summary);
         if !retry {
             break (outcome.summary, outcome.failed, outcome.cancelled);
         }
@@ -625,6 +681,7 @@ fn stop_task(state: &Shared, message: &Value) -> Result<Value, String> {
 }
 
 fn reset_agent(state: &Shared, message: &Value) -> Result<Value, String> {
+    let _configuration = configuration_gate();
     let project_id = number_id(message.get("projectId"));
     if working_count(state, project_id) > 0 {
         return Err("Stop running coding tasks before resetting the agent.".into());
@@ -652,9 +709,9 @@ fn reset_agent(state: &Shared, message: &Value) -> Result<Value, String> {
     if let Some(agent_id) = previous {
         let _ = bridge.post_json("SdkAgentService", "CloseAgent", json!({ "agentId": agent_id }));
     }
-    let _ = fs::remove_file(store_path(&project.primary));
+    let _ = fs::remove_file(store_path(&project.primary, bridge.backend()));
     let agent_id = create_agent(state, &bridge, &project, &api_key, &model)?;
-    persist_agent(&project.primary, &agent_id, &model);
+    persist_agent(&project.primary, &agent_id, &model, bridge.backend());
     state.lock().expect("coding agent state").agents.insert(project_id, AgentSlot { agent_id: agent_id.clone(), busy: false });
     state.lock().expect("coding agent state").runs.insert(project_id, Vec::new());
     broadcast_runs(state, project_id);
@@ -667,6 +724,7 @@ fn info(state: &Shared, project_id: i64) -> Value {
     let agent_id = guard.agents.get(&project_id).map(|slot| slot.agent_id.clone());
     json!({
         "hasAgent": agent_id.is_some(),
+        "runtime": guard.backend.as_str(),
         "agentId": agent_id,
         "contextUsage": context_usage(&guard, project_id),
         "runs": run_values(&guard, project_id)
@@ -733,7 +791,7 @@ fn ensure_primary(
     api_key: &str,
     model: &str,
 ) -> Result<String, String> {
-    if let Some(saved) = load_agent(&project.primary) {
+    if let Some(saved) = load_agent(&project.primary, bridge.backend()) {
         let (interaction_policy, web_fetch, outside_commands) = {
             let guard = state.lock().expect("coding agent state");
             (guard.interaction_policy.clone(), guard.web_fetch.clone(), guard.outside_commands.clone())
@@ -753,9 +811,9 @@ fn ensure_primary(
             }
         }
     }
-    let _ = fs::remove_file(store_path(&project.primary));
+    let _ = fs::remove_file(store_path(&project.primary, bridge.backend()));
     let agent_id = create_agent(state, bridge, project, api_key, model)?;
-    persist_agent(&project.primary, &agent_id, model);
+    persist_agent(&project.primary, &agent_id, model, bridge.backend());
     state.lock().expect("coding agent state").agents.insert(project_id, AgentSlot {
         agent_id: agent_id.clone(),
         busy: true,
@@ -825,6 +883,11 @@ fn refresh_ready_agent(
         .map_err(|error| error.to_string())
 }
 
+fn configuration_gate() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: Mutex<()> = Mutex::new(());
+    GATE.lock().expect("configuration gate")
+}
+
 fn agent_gate() -> std::sync::MutexGuard<'static, ()> {
     static GATE: Mutex<()> = Mutex::new(());
     GATE.lock().expect("agent gate")
@@ -843,9 +906,9 @@ fn renew_primary(
     if let Some(agent_id) = previous {
         let _ = bridge.post_json("SdkAgentService", "CloseAgent", json!({ "agentId": agent_id }));
     }
-    let _ = fs::remove_file(store_path(&project.primary));
+    let _ = fs::remove_file(store_path(&project.primary, bridge.backend()));
     let agent_id = create_agent(state, bridge, project, api_key, model)?;
-    persist_agent(&project.primary, &agent_id, model);
+    persist_agent(&project.primary, &agent_id, model, bridge.backend());
     state.lock().expect("coding agent state").agents.insert(project_id, AgentSlot {
         agent_id: agent_id.clone(),
         busy: true,
@@ -895,6 +958,7 @@ fn session_expired(error: &str) -> bool {
 }
 
 struct StreamOutcome {
+    interrupted: bool,
     failed: bool,
     cancelled: bool,
     summary: String,
@@ -911,6 +975,9 @@ fn consume_stream(
     let mut summary = String::new();
     let mut failed = false;
     let mut cancelled = false;
+    let mut interrupted = false;
+    let mut terminal = false;
+    let mut status_error = None;
     let mut last_ui = Instant::now() - Duration::from_secs(1);
     let mut ui_dirty = false;
     loop {
@@ -923,6 +990,7 @@ fn consume_stream(
                     summary = "Stopped.".into();
                 } else {
                     failed = true;
+                    interrupted = true;
                     summary = format!("The coding stream stopped: {error}");
                 }
                 break;
@@ -948,8 +1016,19 @@ fn consume_stream(
         }
         if let Some(sdk_run_id) = find_run_id(&value) {
             remember_sdk_run(state, project_id, run_id, &sdk_run_id);
+            if stop_was_requested(state, project_id, run_id) {
+                let bridge = state.lock().expect("coding state").bridge.clone();
+                if let Some(bridge) = bridge { let _ = bridge.post_json("SdkAgentService", "CancelRun", json!({"runId": sdk_run_id})); }
+            }
         }
         if let Some(message) = value.get("sdkMessage") {
+            if message["type"] == "status" {
+                let payload = &message["message"];
+                let status = payload["status"].as_str().unwrap_or("").to_lowercase();
+                if status.contains("error") || status.contains("fail") {
+                    status_error = payload["message"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                }
+            }
             if let Some(update) = activity_from_message(message) {
                 let quiet = update.status == "in_progress" && last_ui.elapsed() < Duration::from_millis(70);
                 upsert_step(items, update);
@@ -977,6 +1056,7 @@ fn consume_stream(
                 }
             }
         } else if let Some(result) = value.get("result") {
+            terminal = true;
             let status = result.get("status").map(status_name).unwrap_or_default().to_uppercase();
             cancelled = status.contains("CANCEL");
             failed = !cancelled && (status.contains("ERROR") || status.contains("EXPIRED"));
@@ -985,7 +1065,7 @@ fn consume_stream(
             } else if failed {
                 if status.contains("EXPIRED") {
                     summary = "session expired".into();
-                } else if let Some(message) = result_failure_text(result) {
+                } else if let Some(message) = status_error.clone().or_else(|| result_failure_text(result)) {
                     summary = message;
                 }
             } else if let Some(text) = result.pointer("/result/result").and_then(Value::as_str) {
@@ -995,6 +1075,11 @@ fn consume_stream(
             }
         }
     }
+    if !terminal && !failed && !cancelled {
+        interrupted = true;
+        failed = true;
+        summary = "The coding stream ended before a final result. Check the task before retrying.".into();
+    }
     if ui_dirty {
         publish_ui(state, project_id, run_id, "working", task, items.clone(), None, "idle");
     }
@@ -1003,7 +1088,7 @@ fn consume_stream(
         failed = false;
         summary = "Stopped.".into();
     }
-    StreamOutcome { failed, cancelled, summary }
+    StreamOutcome { interrupted, failed, cancelled, summary }
 }
 
 fn stop_was_requested(state: &Shared, _project_id: i64, run_id: &str) -> bool {
@@ -1011,7 +1096,7 @@ fn stop_was_requested(state: &Shared, _project_id: i64, run_id: &str) -> bool {
 }
 
 fn result_failure_text(result: &Value) -> Option<String> {
-    for pointer in ["/error/message", "/message", "/errorCode", "/result/error/message"] {
+    for pointer in ["/error/message", "/message", "/result/errorMessage", "/errorCode", "/result/error/message"] {
         if let Some(text) = result.pointer(pointer).and_then(Value::as_str) {
             if !text.is_empty() {
                 return Some(text.to_string());
@@ -1138,27 +1223,29 @@ fn ensure_bridge(state: &Shared, project_id: i64, project: &Project, api_key: &s
         let mut guard = state.lock().expect("coding agent state");
         guard.warm_generation = guard.warm_generation.wrapping_add(1);
         guard.bridge_workspace = None;
+        guard.agents.clear();
         guard.bridge.take()
     };
-    drop(previous);
+    if let Some(previous) = previous { previous.shutdown(); }
+    let backend = state.lock().expect("coding agent state").backend;
     let on_setup: SetupProgress = Arc::new(move |phase, received, total| {
-        publish_bridge_setup(project_id, phase, received, total);
+        publish_bridge_setup(project_id, phase, received, total, backend);
     });
-    let bridge = match Client::launch(Path::new(&project.primary), api_key, Some(on_setup)) {
+    let bridge = match Client::launch_with_backend(Path::new(&project.primary), api_key, Some(on_setup), backend) {
         Ok(bridge) => bridge,
         Err(error) => {
-            publish_bridge_setup(project_id, "failed", 0, None);
+            publish_bridge_setup(project_id, "failed", 0, None, backend);
             return Err(error.to_string());
         }
     };
-    publish_bridge_setup(project_id, "ready", 0, None);
+    publish_bridge_setup(project_id, "ready", 0, None, backend);
     let mut guard = state.lock().expect("coding agent state");
     guard.bridge_workspace = Some(project.primary.clone());
     guard.bridge = Some(Arc::clone(&bridge));
     Ok(bridge)
 }
 
-fn publish_bridge_setup(project_id: i64, phase: &str, received: u64, total: Option<u64>) {
+fn publish_bridge_setup(project_id: i64, phase: &str, received: u64, total: Option<u64>, backend: RuntimeBackend) {
     let percent = total.filter(|total| *total > 0).map(|total| {
         ((received as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as i64
     });
@@ -1171,7 +1258,7 @@ fn publish_bridge_setup(project_id: i64, phase: &str, received: u64, total: Opti
             "received": received,
             "total": total,
             "percent": percent,
-            "version": "cursor-sdk-0.1.0"
+            "version": if backend == RuntimeBackend::Bridge { cursor_sdk::runtime::BRIDGE_VERSION } else { "Rust SDK" }
         }
     }));
 }
@@ -1498,7 +1585,7 @@ fn collect_text(value: &Value) -> String {
                 None
             }
         }).collect::<Vec<_>>().join(""),
-        Value::Object(_) => value.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+        Value::Object(_) => value.get("content").map(collect_text).unwrap_or_else(|| value.get("text").and_then(Value::as_str).unwrap_or("").to_string()),
         _ => String::new(),
     }
 }
@@ -1703,6 +1790,7 @@ fn publish_info(state: &Shared, project_id: i64) {
         "payload": {
             "type": "webuildfy-coding-agent-info",
             "hasAgent": agent_id.is_some(),
+            "runtime": guard.backend.as_str(),
             "agentId": agent_id,
             "contextUsage": context_usage(&guard, project_id),
             "runs": run_values(&guard, project_id)
@@ -1886,6 +1974,7 @@ fn start_keepalive(state: &Shared, project_id: i64) {
 }
 
 fn restore_session(state: &Shared, project_id: i64) {
+    let _configuration = configuration_gate();
     let (project, api_key, model) = {
         let guard = state.lock().expect("coding agent state");
         let Some(project) = guard.projects.get(&project_id).map(|project| project.clone_project()) else {
@@ -1984,28 +2073,30 @@ fn text_field(value: &Value, key: &str) -> String {
 }
 
 fn status_name(value: &Value) -> String {
-    value.as_str().unwrap_or("").to_string()
+    if let Some(status) = value.as_str() { return status.to_owned(); }
+    match value.as_u64() { Some(3) => "FINISHED", Some(4) => "ERROR", Some(5) => "CANCELLED", Some(6) => "EXPIRED", _ => "UNKNOWN" }.into()
 }
 
-fn persist_agent(primary: &str, agent_id: &str, model: &str) {
-    let path = store_path(primary);
+fn persist_agent(primary: &str, agent_id: &str, model: &str, backend: RuntimeBackend) {
+    let path = store_path(primary, backend);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::write(path, serde_json::to_vec_pretty(&json!({ "agentId": agent_id, "model": model })).unwrap_or_default());
 }
 
-fn load_agent(primary: &str) -> Option<String> {
-    let bytes = fs::read(store_path(primary)).ok()?;
+fn load_agent(primary: &str, backend: RuntimeBackend) -> Option<String> {
+    let bytes = fs::read(store_path(primary, backend)).ok()?;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     let id = value.get("agentId").and_then(Value::as_str)?.trim().to_string();
     if id.is_empty() { None } else { Some(id) }
 }
 
-fn store_path(primary: &str) -> PathBuf {
+fn store_path(primary: &str, backend: RuntimeBackend) -> PathBuf {
     let digest = Sha256::digest(primary.as_bytes());
     let key = hex::encode(&digest[..8]);
-    support_dir().join("coding-agents").join(format!("{key}.json"))
+    let suffix = if backend == RuntimeBackend::Bridge { ".bridge" } else { "" };
+    support_dir().join("coding-agents").join(format!("{key}{suffix}.json"))
 }
 
 fn support_dir() -> PathBuf {
@@ -2070,6 +2161,44 @@ mod tests {
             is_workspace: false,
             workspace_name: String::new(),
         }
+    }
+
+    fn stream_outcome(values: Vec<Value>) -> StreamOutcome {
+        let bytes: Vec<u8> = values.iter().flat_map(|value| cursor_sdk::frame_message(&serde_json::to_vec(value).unwrap())).collect();
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut reader: Box<dyn std::io::Read + Send> = Box::new(std::io::Cursor::new(bytes));
+        consume_stream(&state, 1, "test-run", "test", &mut Vec::new(), &mut reader)
+    }
+
+    #[test]
+    fn bridge_stream_ignores_keepalives_but_requires_a_terminal_result() {
+        let outcome = stream_outcome(vec![json!({}), json!({"futureEnvelope":{}}), json!({"result":{"status":"RUN_LIFECYCLE_STATUS_FINISHED","result":{"result":"done"}}}), json!({"done":{}})]);
+        assert!(!outcome.failed);
+        assert_eq!(outcome.summary, "done");
+        let dropped = stream_outcome(vec![json!({}), json!({"sdkMessage":{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}]}}})]);
+        assert!(dropped.failed && dropped.interrupted);
+    }
+
+    #[test]
+    fn bridge_failures_keep_the_upstream_reason_and_cancellation_is_not_failure() {
+        let failure = stream_outcome(vec![json!({"sdkMessage":{"type":"status","message":{"status":"error","message":"Account quota exceeded"}}}), json!({"result":{"status":"RUN_LIFECYCLE_STATUS_ERROR"}})]);
+        assert!(failure.failed);
+        assert_eq!(failure.summary, "Account quota exceeded");
+        let cancelled = stream_outcome(vec![json!({"result":{"status":5}})]);
+        assert!(cancelled.cancelled && !cancelled.failed);
+    }
+
+    #[test]
+    fn engines_have_isolated_sessions_and_cannot_switch_during_a_run() {
+        assert_ne!(store_path("/tmp/project", RuntimeBackend::Rust), store_path("/tmp/project", RuntimeBackend::Bridge));
+        let state = Arc::new(Mutex::new(State::default()));
+        state.lock().unwrap().runs.insert(1, vec![RunRecord { run_id:"test".into(), sdk_run_id:None, agent_id:"a".into(), ephemeral:false, task:"test".into(),status:"working".into(),started_at:0,input_tokens:0 }]);
+        let request = json!({"project":{"projectId":1,"primaryProjectPath":"/tmp/project"},"credentials":{"runtime":"bridge"}});
+        assert!(configure(&state, &request).unwrap_err().contains("Stop running"));
+        assert_eq!(state.lock().unwrap().backend, RuntimeBackend::Rust);
+        state.lock().unwrap().runs.clear();
+        assert!(configure(&state, &request).is_ok());
+        assert_eq!(state.lock().unwrap().backend, RuntimeBackend::Bridge);
     }
 
     #[test]

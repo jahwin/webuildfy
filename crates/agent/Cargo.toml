@@ -2,7 +2,7 @@
 name = "webuildfy-agent"
 version = "0.1.0"
 edition = "2021"
-description = "Coding agent host built on the in-repo cursor-sdk crate"
+description = "Coding agent host with selectable Rust SDK and official Cursor bridge runtimes"
 
 [[bin]]
 name = "webuildfy-agent"

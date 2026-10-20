@@ -23,6 +23,9 @@ impl RunHandle {
         })
     }
     pub fn supports(&self, operation: &str) -> bool {
+        if operation == "steer" && self.client.backend() == crate::RuntimeBackend::Bridge {
+            return false;
+        }
         matches!(
             operation,
             "stream" | "wait" | "cancel" | "conversation" | "steer"
@@ -32,7 +35,7 @@ impl RunHandle {
         if self.supports(operation) {
             None
         } else {
-            Some("Unknown run operation")
+            Some("This run operation is unavailable with the selected runtime")
         }
     }
     pub fn snapshot(&self) -> Result<Value, SdkError> {
@@ -91,13 +94,39 @@ impl RunStream {
         agent: &str,
         mut reader: Box<dyn Read + Send>,
     ) -> Result<Self, SdkError> {
-        let frame = read_frame(&mut reader)?
-            .ok_or_else(|| SdkError::Transport("Run stream did not initialize".into()))?;
-        let value: Value = serde_json::from_slice(&frame.payload)?;
-        let id = value["runId"]
-            .as_str()
-            .ok_or_else(|| SdkError::Transport("Missing run id".into()))?
-            .to_string();
+        let (frame, id) = loop {
+            let frame = read_frame(&mut reader)?.ok_or_else(|| {
+                SdkError::Transport("Run stream ended before initialization".into())
+            })?;
+            let value: Value = serde_json::from_slice(&frame.payload)?;
+            if frame.end {
+                return Err(SdkError::Transport(
+                    value
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Run stream ended before initialization")
+                        .into(),
+                ));
+            }
+            let id = value["runId"]
+                .as_str()
+                .or_else(|| {
+                    value
+                        .pointer("/sdkMessage/message/run_id")
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| {
+                    value
+                        .pointer("/sdkMessage/message/runId")
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| value.pointer("/result/runId").and_then(Value::as_str));
+            if let Some(id) = id.filter(|id| !id.is_empty()) {
+                let id = id.to_owned();
+                break (frame, id);
+            }
+            // Empty envelopes are keepalives; unknown envelopes are compatible.
+        };
         Ok(Self {
             reader,
             handle: RunHandle {

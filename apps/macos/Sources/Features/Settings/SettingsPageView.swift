@@ -306,81 +306,113 @@ struct SettingsPageView: View {
         }
     }
 
+    private var codingRuntime: CursorRuntime {
+        CursorRuntime.normalized(viewModel.credentials[AiSettingsCredentialKeys.coding]?[AiSettingsCredentialKeys.cursorRuntime])
+    }
+
     private var codingAgentSection: some View {
         VStack(spacing: 0) {
+            SettingsFieldRow(label: "Coding engine") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("", selection: Binding(
+                        get: { codingRuntime },
+                        set: { runtime in
+                            viewModel.updateCredential(bucket: AiSettingsCredentialKeys.coding,
+                                field: AiSettingsCredentialKeys.cursorRuntime, value: runtime.rawValue)
+                        }
+                    )) {
+                        ForEach(CursorRuntime.allCases) { runtime in
+                            Text(runtime.label).tag(runtime)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 320, alignment: .leading)
+                    Text("Stop active tasks before switching. Each engine keeps its own conversation; switching back restores it. The official bridge downloads automatically on first use.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                    if codingRuntime == .bridge {
+                        Text("Uses Cursor’s native tool permissions with sandboxing off, as in the Rust engine. Custom approval prompts, web-fetch blocking, outside-project command rules, and live steering are available only with Rust SDK. Your Rust settings are saved but do not apply to bridge runs.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.white.opacity(0.65))
+                    }
+                }
+            }
             credentialFieldsSection(
                 bucket: AiSettingsCredentialKeys.coding,
                 fields: AiSettingsSchema.codingAgentFields
             )
-            SettingsFieldRow(label: "Interaction prompts") {
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("", selection: Binding(
-                        get: {
-                            AiSettingsSchema.normalizedCursorInteractionPolicy(
-                                viewModel.credentials[AiSettingsCredentialKeys.coding]?[AiSettingsCredentialKeys.cursorInteractionPolicy]
-                            )
-                        },
-                        set: { mode in
-                            viewModel.updateCredential(
-                                bucket: AiSettingsCredentialKeys.coding,
-                                field: AiSettingsCredentialKeys.cursorInteractionPolicy,
-                                value: mode.rawValue
-                            )
+            if codingRuntime == .rust {
+                SettingsFieldRow(label: "Interaction prompts") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("", selection: Binding(
+                            get: {
+                                AiSettingsSchema.normalizedCursorInteractionPolicy(
+                                    viewModel.credentials[AiSettingsCredentialKeys.coding]?[AiSettingsCredentialKeys.cursorInteractionPolicy]
+                                )
+                            },
+                            set: { mode in
+                                viewModel.updateCredential(
+                                    bucket: AiSettingsCredentialKeys.coding,
+                                    field: AiSettingsCredentialKeys.cursorInteractionPolicy,
+                                    value: mode.rawValue
+                                )
+                            }
+                        )) {
+                            ForEach(CursorInteractionPolicy.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
                         }
-                    )) {
-                        ForEach(CursorInteractionPolicy.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: 320, alignment: .leading)
+                        Text("Choose automatic approval, automatic denial, or a prompt before each action. Questions require an answer unless prompts are denied.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.white.opacity(0.42))
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(maxWidth: 320, alignment: .leading)
-                    Text("Choose automatic approval, automatic denial, or a prompt before each action. Questions require an answer unless prompts are denied.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.42))
                 }
-            }
-            SettingsFieldRow(label: "Web fetch") {
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("", selection: Binding(
-                        get: {
-                            AiSettingsSchema.normalizedCursorWebFetch(
-                                viewModel.credentials[AiSettingsCredentialKeys.coding]?[AiSettingsCredentialKeys.cursorWebFetch]
-                            )
-                        },
-                        set: { mode in
-                            viewModel.updateCredential(
-                                bucket: AiSettingsCredentialKeys.coding,
-                                field: AiSettingsCredentialKeys.cursorWebFetch,
-                                value: mode.rawValue
-                            )
+                SettingsFieldRow(label: "Web fetch") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("", selection: Binding(
+                            get: {
+                                AiSettingsSchema.normalizedCursorWebFetch(
+                                    viewModel.credentials[AiSettingsCredentialKeys.coding]?[AiSettingsCredentialKeys.cursorWebFetch]
+                                )
+                            },
+                            set: { mode in
+                                viewModel.updateCredential(
+                                    bucket: AiSettingsCredentialKeys.coding,
+                                    field: AiSettingsCredentialKeys.cursorWebFetch,
+                                    value: mode.rawValue
+                                )
+                            }
+                        )) {
+                            ForEach(CursorWebFetchPolicy.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
                         }
-                    )) {
-                        ForEach(CursorWebFetchPolicy.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: 320, alignment: .leading)
+                        Text("When allowed, the coding agent may approve fetch requests from Cursor during a run.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.white.opacity(0.42))
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(maxWidth: 320, alignment: .leading)
-                    Text("When allowed, the coding agent may approve fetch requests from Cursor during a run.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.42))
                 }
-            }
-            SettingsFieldRow(label: "Outside project") {
-                VStack(alignment: .leading, spacing: 4) {
-                    SettingsStyledTextField(
-                        text: credentialBinding(
-                            bucket: AiSettingsCredentialKeys.coding,
-                            field: AiSettingsCredentialKeys.cursorOutsideCommands
-                        ),
-                        placeholder: "rm, mkdir",
-                        isSecure: false
-                    )
-                    Text("The agent can work outside the project, but commands in this list are blocked there. Delete tools also respect rm, and file writes cannot create outside folders when mkdir is listed. Separate names with commas, for example rm, mkdir, mv. Leave blank to use rm and mkdir.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.42))
+                SettingsFieldRow(label: "Outside project") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        SettingsStyledTextField(
+                            text: credentialBinding(
+                                bucket: AiSettingsCredentialKeys.coding,
+                                field: AiSettingsCredentialKeys.cursorOutsideCommands
+                            ),
+                            placeholder: "rm, mkdir",
+                            isSecure: false
+                        )
+                        Text("The agent can work outside the project, but commands in this list are blocked there. Delete tools also respect rm, and file writes cannot create outside folders when mkdir is listed. Separate names with commas, for example rm, mkdir, mv. Leave blank to use rm and mkdir.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.white.opacity(0.42))
+                    }
                 }
             }
         }

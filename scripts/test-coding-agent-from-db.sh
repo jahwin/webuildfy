@@ -13,7 +13,9 @@ PROJECT_PATH="${AGENT_TEST_PROJECT:-$ROOT}"
 source "$ROOT/scripts/ensure-rust-toolchain.sh"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 BIN="$CARGO_TARGET_DIR/$PROFILE/webuildfy-agent"
-"$ROOT/scripts/build-sidecars.sh" "$PROFILE"
+if [[ "${AGENT_TEST_SKIP_BUILD:-0}" != "1" ]]; then
+  "$ROOT/scripts/build-sidecars.sh" "$PROFILE"
+fi
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "python3 is required for this test script." >&2
@@ -72,11 +74,15 @@ project = {
 }
 
 credentials = {
+    "runtime": os.environ.get("AGENT_TEST_RUNTIME", coding.get("cursorRuntime") or "rust"),
     "apiKey": api_key,
     "model": model,
     "interactionPolicy": interaction,
     "webFetch": web_fetch,
 }
+
+if credentials["runtime"] == "bridge":
+    credentials.update(interactionPolicy="approve", webFetch="allow", outsideCommands="")
 
 task = os.environ.get("AGENT_TEST_TASK") or (
     "Smoke test only. Reply with exactly the single word PONG and nothing else. "

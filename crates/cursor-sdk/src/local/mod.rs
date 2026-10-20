@@ -29,7 +29,7 @@ mod shell_supervisor;
 pub use shell_supervisor::serve as serve_shell_supervisor;
 mod replay;
 
-pub(crate) use attachments::cloud_message;
+pub(crate) use attachments::{cloud_message, prepare_media};
 
 #[cfg(test)]
 mod benchmarks;

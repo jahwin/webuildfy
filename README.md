@@ -51,6 +51,17 @@ Everything (Rust + release `.app`):
 ./scripts/run-agent-dev.sh debug     # stdin JSON host (debug)
 ```
 
+Choose **Settings → Coding Agent → Coding engine** to use **Rust SDK** or
+**Official Cursor bridge**. Existing settings keep Rust until you switch. The
+bridge downloads the official, checksum-verified **v1.0.39** standalone release
+on first use; no separate Node installation is needed. Stop active tasks before
+switching. Conversations are stored separately for each engine.
+
+The official bridge uses Cursor's native tool behavior. Live steering, custom
+approval prompts, web-fetch blocking, and outside-project command rules remain
+Rust-only; Settings explains this before selecting the bridge. Both engines use
+the existing task UI, project context, image/media preparation and checkpoints.
+
 The Rust Cursor runtime is a partial port of `@cursor/sdk` 1.0.38. See
 [its support matrix and verification instructions](crates/cursor-sdk/README.md)
 for supported features and current limits.

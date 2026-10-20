@@ -3,6 +3,13 @@ use std::fmt;
 #[derive(Debug)]
 pub enum SdkError {
     Configuration(String),
+    /// Connect failure, including the original SDK error details for diagnostics.
+    Bridge {
+        status: u16,
+        code: String,
+        message: String,
+        details: serde_json::Value,
+    },
     Transport(String),
     Json(serde_json::Error),
     Agent(String),
@@ -12,6 +19,9 @@ pub enum SdkError {
 impl fmt::Display for SdkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            SdkError::Bridge { code, message, .. } => {
+                write!(f, "Cursor bridge ({code}): {message}")
+            }
             SdkError::Configuration(message) => write!(f, "{message}"),
             SdkError::Transport(message) => write!(f, "{message}"),
             SdkError::Json(error) => write!(f, "{error}"),

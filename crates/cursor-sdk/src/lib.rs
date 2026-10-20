@@ -1,4 +1,4 @@
-//! Pure Rust Cursor SDK: local agent runtime (api2 RunSSE) and cloud REST helpers.
+//! Cursor SDK: native Rust runtime, official sdk.v1 bridge, and cloud REST helpers.
 
 pub mod agent;
 pub mod cloud;
@@ -17,4 +17,4 @@ pub use cursor::Cursor;
 pub use error::{CursorAgentError, SdkError};
 pub use options::{ImageDimension, SdkImage, SdkMedia, UserMessage};
 pub use run::{RunHandle, RunStream};
-pub use runtime::{Client, SetupProgress};
+pub use runtime::{Client, RuntimeBackend, SetupProgress};

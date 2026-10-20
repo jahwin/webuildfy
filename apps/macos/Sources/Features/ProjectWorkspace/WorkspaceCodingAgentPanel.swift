@@ -53,7 +53,7 @@ struct WorkspaceCodingChatBar: View {
                     )
             }
 
-            if viewModel.selectedCodingRun?.status == "working" {
+            if viewModel.selectedCodingRun?.status == "working" && viewModel.codingRuntime == .rust {
                 Button("Steer") {
                     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
