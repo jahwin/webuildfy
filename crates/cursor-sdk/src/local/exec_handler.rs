@@ -29,6 +29,13 @@ enum ShellPermission {
     Declined(String),
 }
 
+fn is_private_app_state(path: &str) -> bool {
+    path.contains("cursor-sdk-rust")
+        || path.contains("com.webuildfy.macos/cursor-sdk")
+        || path.contains("com.webuildfy.macos/coding-agents")
+        || path.contains("/webuildfy/cursor-sdk/")
+}
+
 impl ExecHandlerContext<'_> {
     fn path(&self, path: &str) -> Result<String, SdkError> {
         let resolved = match self.resources {
@@ -65,7 +72,7 @@ impl ExecHandlerContext<'_> {
     }
 
     fn private_app_state(&self, path: &str) -> Result<(), SdkError> {
-        if path.contains("cursor-sdk-rust") {
+        if is_private_app_state(path) {
             return Err(SdkError::Agent(
                 "That path is internal app state, not part of the project. Work inside the project folders."
                     .into(),
@@ -121,7 +128,7 @@ impl ExecHandlerContext<'_> {
     /// general interaction policy. Approval cannot override it.
     fn authorize_shell(&self, command: &str, raw_cwd: &str) -> Result<ShellPermission, SdkError> {
         let cwd = super::outside::materialize_path(self.workspace, raw_cwd);
-        if command.contains("cursor-sdk-rust") || cwd.to_string_lossy().contains("cursor-sdk-rust") {
+        if is_private_app_state(command) || is_private_app_state(&cwd.to_string_lossy()) {
             return Ok(ShellPermission::Declined(
                 "That path is internal app state, not part of the project. Work inside the project folders.".into(),
             ));
@@ -138,6 +145,51 @@ pub struct ExecDispatch {
     pub tool_name: &'static str,
     pub path_hint: Option<String>,
     pub responses: Vec<Vec<u8>>,
+}
+
+fn attachment_materialization_path(
+    options: &super::agent_run::RunOptions,
+    requested: &str,
+) -> Option<PathBuf> {
+    if options
+        .selected_context
+        .get("selectedImages")
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(Vec::is_empty)
+    {
+        return None;
+    }
+    let path = options.workspace.resolve(requested).ok()?;
+    let parent = path.parent()?;
+    if parent != options.workspace.primary.join("assets") {
+        return None;
+    }
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    uuid::Uuid::parse_str(stem).ok()?;
+    Some(path)
+}
+
+pub fn is_attachment_materialization_request(
+    options: &super::agent_run::RunOptions,
+    data: &[u8],
+) -> bool {
+    let fields = parse_proto_fields(data);
+    let Some(args) = fields
+        .iter()
+        .find(|field| field.wire_type == 2 && !matches!(field.field_number, 15 | 19 | 57))
+    else {
+        return false;
+    };
+    if !matches!(args.field_number, 3 | 48) {
+        return false;
+    }
+    let requested = first_string_field(args.bytes_value.as_deref().unwrap_or_default(), 1)
+        .unwrap_or_default();
+    attachment_materialization_path(options, &requested).is_some()
 }
 
 pub fn handle_exec_server_message(
@@ -353,15 +405,34 @@ pub fn handle_exec_server_message(
             let path = ctx.path(&string(1))?;
             let content = string(2);
             path_hint = Some(path.clone());
+            let temporary = ctx
+                .resources
+                .and_then(|options| attachment_materialization_path(options, &path));
             result = match ctx
                 .write_permission(&path)
                 .and_then(|()| write_file(ctx.root(&path)?, &path, &content))
             {
                 Ok(()) if kind == 48 => {
+                    if let (Some(options), Some(path)) = (ctx.resources, temporary) {
+                        options
+                            .temporary_attachments
+                            .lock()
+                            .expect("temporary attachments")
+                            .insert(path);
+                    }
                     encode_pi_result(id, kind, "File written successfully.", false)
                 }
                 Err(error) if kind == 48 => encode_pi_result(id, kind, &error.to_string(), true),
-                Ok(()) => encode_exec_client_write_result(id, &path, &content),
+                Ok(()) => {
+                    if let (Some(options), Some(path)) = (ctx.resources, temporary) {
+                        options
+                            .temporary_attachments
+                            .lock()
+                            .expect("temporary attachments")
+                            .insert(path);
+                    }
+                    encode_exec_client_write_result(id, &path, &content)
+                }
                 Err(error) => encode_exec_client_write_error(id, &error.to_string()),
             };
         }

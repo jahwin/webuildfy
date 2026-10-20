@@ -386,7 +386,7 @@ struct WorkspaceCodingAgentPanel: View {
             if isWorking {
                 ribbonButton(
                     systemImage: "stop.fill",
-                    help: "Stop coding agent",
+                    help: "Stop this task",
                     foreground: Color(red: 252 / 255, green: 165 / 255, blue: 165 / 255),
                     background: Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255).opacity(0.15),
                     disabled: viewModel.isStoppingCoding
@@ -515,7 +515,12 @@ struct WorkspaceCodingAgentPanel: View {
     }
 
     private var contextBar: some View {
-        let usage = viewModel.contextUsage
+        let usage: CodingAgentContextUsage = {
+            if let selected = viewModel.selectedCodingRun, selected.contextUsage.hasData {
+                return selected.contextUsage
+            }
+            return viewModel.contextUsage
+        }()
         let percent = usage.hasData ? usage.percent : 0
         let fill: [Color] = percent >= 85
             ? [Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255), Color(red: 249 / 255, green: 115 / 255, blue: 22 / 255)]

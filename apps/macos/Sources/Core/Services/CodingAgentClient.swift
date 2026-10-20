@@ -54,6 +54,7 @@ struct CodingAgentRunState: Identifiable, Equatable, Sendable {
     var lastCommand: String?
     var summary: String?
     var summaryStatus: String
+    var contextUsage: CodingAgentContextUsage = .empty
 
     var id: String { runId }
 }
@@ -311,7 +312,7 @@ final class CodingAgentClient {
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor in
+            DispatchQueue.main.async {
                 self?.consume(text)
             }
         }
@@ -320,7 +321,7 @@ final class CodingAgentClient {
         }
 
         process.terminationHandler = { [weak self] _ in
-            Task { @MainActor in
+            DispatchQueue.main.async {
                 self?.handleTermination()
             }
         }

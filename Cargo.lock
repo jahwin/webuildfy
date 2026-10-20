@@ -1160,7 +1160,6 @@ dependencies = [
 name = "webuildfy-agent"
 version = "0.1.0"
 dependencies = [
- "base64",
  "cursor-sdk",
  "hex",
  "serde_json",

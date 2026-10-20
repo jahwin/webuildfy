@@ -55,6 +55,7 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
 
     private let scriptProxy = WorkspaceNetworkScriptProxy()
     private let downloadScriptProxy = WorkspaceNetworkScriptProxy()
+    private let locationScriptProxy = WorkspaceNetworkScriptProxy()
     private var views: [String: WKWebView] = [:]
     private var tabByView: [ObjectIdentifier: String] = [:]
     private var navigationStartedAt: [ObjectIdentifier: Date] = [:]
@@ -62,6 +63,8 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     private var requestedURL: [String: String] = [:]
     private var userReloadTabs: Set<String> = []
     private var titleObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private var urlObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private var pageHrefByTab: [String: String] = [:]
     private var faviconByTab: [String: Data] = [:]
     private var faviconOrigin: [String: String] = [:]
     private var faviconByOrigin: [String: Data] = [:]
@@ -87,6 +90,7 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         websiteDataStore = WorkspacePreviewWebsiteDataStore.dataStore(for: projectId)
         super.init()
         scriptProxy.target = self
+        locationScriptProxy.target = self
     }
 
     func webView(for tabId: String) -> WKWebView {
@@ -109,7 +113,15 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
                 forMainFrameOnly: false
             )
         )
+        controller.addUserScript(
+            WKUserScript(
+                source: WorkspacePreviewLocationScript.source,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
         controller.add(scriptProxy, name: WorkspaceNetworkMonitorScript.handlerName)
+        controller.add(locationScriptProxy, name: WorkspacePreviewLocationScript.handlerName)
         downloadScriptProxy.target = self
         controller.add(downloadScriptProxy, name: WorkspacePreviewDownloadBridgeScript.handlerName)
         configuration.userContentController = controller
@@ -123,6 +135,9 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         let key = ObjectIdentifier(webView)
         tabByView[key] = tabId
         titleObservations[key] = webView.observe(\.title, options: [.new]) { [weak self] webView, _ in
+            self?.publish(webView)
+        }
+        urlObservations[key] = webView.observe(\.url, options: [.new]) { [weak self] webView, _ in
             self?.publish(webView)
         }
         return webView
@@ -145,6 +160,7 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
             return
         }
         requestedURL[tabId] = target
+        pageHrefByTab[tabId] = target
         clearFaviconIfOriginChanged(tabId: tabId, urlString: target)
         webView.load(URLRequest(url: url))
     }
@@ -200,7 +216,14 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     func currentURL(for tabId: String) -> String? {
-        views[tabId]?.url?.absoluteString
+        if let href = pageHrefByTab[tabId], !href.isEmpty, !isBlankPreviewURL(href) {
+            return href
+        }
+        let webURL = views[tabId]?.url?.absoluteString
+        if let webURL, !isBlankPreviewURL(webURL) {
+            return webURL
+        }
+        return webURL
     }
 
     func pageTitle(for tabId: String) -> String? {
@@ -395,6 +418,8 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         let key = ObjectIdentifier(webView)
         tabByView.removeValue(forKey: key)
         titleObservations.removeValue(forKey: key)
+        urlObservations.removeValue(forKey: key)
+        pageHrefByTab.removeValue(forKey: tabId)
         userReloadTabs.remove(tabId)
         requestedURL.removeValue(forKey: tabId)
         faviconTasks[tabId]?.cancel()
@@ -418,6 +443,9 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         }
         if let url = requestedURL.removeValue(forKey: oldId) {
             requestedURL[newId] = url
+        }
+        if let href = pageHrefByTab.removeValue(forKey: oldId) {
+            pageHrefByTab[newId] = href
         }
         if let task = faviconTasks.removeValue(forKey: oldId) {
             faviconTasks[newId] = task
@@ -497,6 +525,10 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     ) {
         if message.name == WorkspacePreviewDownloadBridgeScript.handlerName {
             handlePreviewDownloadScriptMessage(message.body)
+            return
+        }
+        if message.name == WorkspacePreviewLocationScript.handlerName {
+            handlePreviewLocationMessage(message)
             return
         }
         guard message.name == WorkspaceNetworkMonitorScript.handlerName,
@@ -1023,6 +1055,23 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         entries = entries.enumerated().compactMap { remove.contains($0.offset) ? nil : $0.element }
     }
 
+    private func handlePreviewLocationMessage(_ message: WKScriptMessage) {
+        guard let webView = message.webView,
+              let tabId = tabByView[ObjectIdentifier(webView)],
+              let body = Self.objectDictionary(message.body)
+        else { return }
+        let href = (body["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !href.isEmpty, !isBlankPreviewURL(href) else { return }
+        if pageHrefByTab[tabId] == href { return }
+        pageHrefByTab[tabId] = href
+        publish(webView)
+    }
+
+    private func isBlankPreviewURL(_ url: String) -> Bool {
+        let value = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return value.isEmpty || value.hasPrefix("about:")
+    }
+
     private func publish(_ webView: WKWebView) {
         guard let tabId = tabByView[ObjectIdentifier(webView)] else { return }
         onStateChange?(tabId)
@@ -1246,6 +1295,47 @@ private final class WorkspaceNetworkScriptProxy: NSObject, WKScriptMessageHandle
     ) {
         target?.userContentController(userContentController, didReceive: message)
     }
+}
+
+private enum WorkspacePreviewLocationScript {
+    static let handlerName = "webuildfyLocation"
+
+    static let source = #"""
+    (function () {
+      if (window !== window.top) return;
+      if (window.__webuildfyLocationInstalled) return;
+      Object.defineProperty(window, "__webuildfyLocationInstalled", { value: true });
+
+      function post() {
+        try {
+          window.webkit.messageHandlers.webuildfyLocation.postMessage({
+            url: String(location.href || ""),
+            title: String(document.title || "")
+          });
+        } catch (error) {}
+      }
+
+      function wrap(method) {
+        var original = history[method];
+        if (typeof original !== "function") return;
+        history[method] = function () {
+          var result = original.apply(this, arguments);
+          post();
+          return result;
+        };
+      }
+
+      wrap("pushState");
+      wrap("replaceState");
+      window.addEventListener("popstate", post);
+      window.addEventListener("hashchange", post);
+      if (window.navigation && typeof window.navigation.addEventListener === "function") {
+        try { window.navigation.addEventListener("navigate", post); } catch (error) {}
+      }
+      if (document.readyState === "complete" || document.readyState === "interactive") post();
+      else window.addEventListener("DOMContentLoaded", post);
+    })();
+    """#
 }
 
 private enum WorkspaceNetworkMonitorScript {

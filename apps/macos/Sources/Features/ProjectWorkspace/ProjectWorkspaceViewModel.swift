@@ -202,6 +202,7 @@ final class ProjectWorkspaceViewModel {
     private var pendingDownloadDestinations: [(filename: String, delivery: PendingPreviewDownloadDelivery)] = []
     /// Destinations the user asked to attach. WebKit writes these after the dialog closes.
     private var codingAgentDownloadPaths: Set<String> = []
+    private var codingAgentPrepared = false
 
     init(projectId: Int) {
         self.projectId = projectId
@@ -268,6 +269,17 @@ final class ProjectWorkspaceViewModel {
 
     var activeTab: WorkspacePreviewTab? {
         previewTabs.first { $0.id == activeTabId }
+    }
+
+    func currentPreviewPageURL(for tabId: String? = nil) -> String? {
+        let id = tabId ?? activeTabId
+        if let live = webHost.currentURL(for: id), !Self.isBlankPreviewURL(live) {
+            return live
+        }
+        if let stored = previewTabs.first(where: { $0.id == id })?.url, !Self.isBlankPreviewURL(stored) {
+            return stored
+        }
+        return nil
     }
 
     var activePreviewDevice: String {
@@ -486,13 +498,16 @@ final class ProjectWorkspaceViewModel {
         isProgressPanelVisible = true
         defer { isSendingCodingPrompt = false }
 
-        let configured = await CodingAgentClient.shared.configure(
-            project: codingProjectPayload() ?? [:],
-            credentials: codingCredentials()
-        )
-        guard configured.ok else {
-            codingAgentError = configured.error ?? "Could not start the coding agent."
-            return false
+        if !codingAgentPrepared {
+            let configured = await CodingAgentClient.shared.configure(
+                project: codingProjectPayload() ?? [:],
+                credentials: codingCredentials()
+            )
+            guard configured.ok else {
+                codingAgentError = configured.error ?? "Could not start the coding agent."
+                return false
+            }
+            codingAgentPrepared = true
         }
 
         var snapshotURL: URL?
@@ -514,7 +529,7 @@ final class ProjectWorkspaceViewModel {
             projectId: projectId,
             task: taskForAgent,
             contextItems: context,
-            previewUrl: activeTab?.url ?? webHost.currentURL(for: activeTabId)
+            previewUrl: currentPreviewPageURL()
         )
         guard result.ok else {
             codingAgentError = result.error ?? "Could not start the coding task."
@@ -597,7 +612,7 @@ final class ProjectWorkspaceViewModel {
             return "A preview capture is already in progress."
         }
         let tabLabel = activeTab?.displayLabel ?? "Preview"
-        let pageURL = activeTab?.url ?? webHost.currentURL(for: activeTabId)
+        let pageURL = currentPreviewPageURL()
         isProgressPanelVisible = true
         isVisualCaptureActive = true
         defer {
@@ -1065,6 +1080,9 @@ final class ProjectWorkspaceViewModel {
 
     func selectCodingRun(_ runId: String) {
         selectedCodingRunId = runId
+        if let usage = selectedCodingRun?.contextUsage, usage.hasData {
+            contextUsage = usage
+        }
     }
 
     func refreshCheckpoints() async {
@@ -1413,7 +1431,7 @@ final class ProjectWorkspaceViewModel {
             return
         }
         guard activeTab?.hasLoadedOnce == true,
-              activeTab?.url != nil || webHost.currentURL(for: activeTabId) != nil
+              currentPreviewPageURL() != nil
         else {
             codingAgentError = "Open a preview page before capturing it."
             isProgressPanelVisible = true
@@ -1442,14 +1460,19 @@ final class ProjectWorkspaceViewModel {
     func capturePreview(rect: CGRect, viewSize: CGSize) async {
         guard !isCapturingPreview else { return }
         let tabId = activeTabId
-        let pageURL = activeTab?.url ?? webHost.currentURL(for: tabId)
+        let pageURL = currentPreviewPageURL(for: tabId)
         cancelCaptureMode()
         isCapturingPreview = true
         defer { isCapturingPreview = false }
 
         do {
             let image = try await webHost.captureRegion(tabId: tabId, rect: rect, viewSize: viewSize)
-            guard let jpeg = WorkspacePreviewCapture.jpegData(from: image) else {
+            let encoded = await Task.detached(priority: .userInitiated) {
+                let jpeg = WorkspacePreviewCapture.jpegData(from: image)
+                let thumb = WorkspacePreviewCapture.thumbnailJPEG(from: image)
+                return (jpeg, thumb)
+            }.value
+            guard let jpeg = encoded.0 else {
                 throw WorkspacePreviewCaptureError.encodeFailed
             }
             let fileURL = try WorkspacePreviewCapture.writeJPEG(jpeg, projectId: projectId)
@@ -1461,7 +1484,7 @@ final class ProjectWorkspaceViewModel {
                     kind: "image",
                     pageURL: pageURL,
                     ownsFile: true,
-                    thumbnailJPEG: WorkspacePreviewCapture.thumbnailJPEG(from: image),
+                    thumbnailJPEG: encoded.1,
                     sourceJPEG: jpeg
                 )
             )
@@ -1681,21 +1704,33 @@ final class ProjectWorkspaceViewModel {
             return
         }
 
-        let pageURL = activeTab?.url ?? webHost.currentURL(for: activeTabId)
+        let pageURL = currentPreviewPageURL()
         if WorkspacePreviewCapture.isRasterImageFile(url) {
-            let source = imageSourceForAttachment(at: url)
-            agentContextItems.append(
-                WorkspaceAgentContextItem(
-                    path: url.path,
-                    name: url.lastPathComponent,
-                    isDirectory: false,
-                    kind: "image",
-                    pageURL: pageURL,
-                    ownsFile: true,
-                    thumbnailJPEG: WorkspacePreviewCapture.thumbnailJPEG(fromFile: url),
-                    sourceJPEG: source
+            let projectId = self.projectId
+            Task {
+                let compressed = await Task.detached(priority: .userInitiated) {
+                    WorkspacePreviewCapture.compressedAttachment(fromFile: url, projectId: projectId)
+                }.value
+                let jpegURL = compressed ?? url
+                if compressed != nil, compressed?.path != url.path {
+                    WorkspacePreviewCapture.deleteFile(url.path)
+                }
+                agentContextItems.append(
+                    WorkspaceAgentContextItem(
+                        path: jpegURL.path,
+                        name: (compressed == nil ? url : jpegURL).lastPathComponent,
+                        isDirectory: false,
+                        kind: "image",
+                        pageURL: pageURL,
+                        ownsFile: true,
+                        thumbnailJPEG: WorkspacePreviewCapture.thumbnailJPEG(fromFile: jpegURL),
+                        sourceJPEG: imageSourceForAttachment(at: jpegURL)
+                    )
                 )
-            )
+                isCodingChatVisible = true
+                isProgressPanelVisible = true
+            }
+            return
         } else {
             agentContextItems.append(
                 WorkspaceAgentContextItem(
@@ -1738,7 +1773,7 @@ final class ProjectWorkspaceViewModel {
     }
 
     func openActiveTabExternally() {
-        guard let urlString = activeTab?.url ?? webHost.currentURL(for: activeTabId),
+        guard let urlString = currentPreviewPageURL(),
               let url = URL(string: urlString)
         else { return }
         NSWorkspace.shared.open(url)
@@ -1864,15 +1899,45 @@ final class ProjectWorkspaceViewModel {
     }
 
     func addAgentContext(_ entry: WorkspaceFileEntry) {
-        if !agentContextItems.contains(where: { $0.path == entry.path }) {
-            agentContextItems.append(
-                WorkspaceAgentContextItem(
-                    path: entry.path,
-                    name: entry.name,
-                    isDirectory: entry.isDirectory
-                )
-            )
+        if agentContextItems.contains(where: { $0.path == entry.path }) {
+            isCodingChatVisible = true
+            isProgressPanelVisible = true
+            return
         }
+        if !entry.isDirectory, WorkspacePreviewCapture.isRasterImageFile(URL(fileURLWithPath: entry.path)) {
+            let projectId = self.projectId
+            Task {
+                let compressed = await Task.detached(priority: .userInitiated) {
+                    WorkspacePreviewCapture.compressedAttachment(
+                        fromFile: URL(fileURLWithPath: entry.path),
+                        projectId: projectId
+                    )
+                }.value
+                let jpegURL = compressed ?? URL(fileURLWithPath: entry.path)
+                let item = WorkspaceAgentContextItem(
+                    path: jpegURL.path,
+                    name: entry.name,
+                    isDirectory: false,
+                    kind: "image",
+                    ownsFile: compressed != nil,
+                    thumbnailJPEG: WorkspacePreviewCapture.thumbnailJPEG(fromFile: jpegURL),
+                    sourceJPEG: imageSourceForAttachment(at: jpegURL)
+                )
+                if !agentContextItems.contains(where: { $0.path == item.path }) {
+                    agentContextItems.append(item)
+                }
+                isCodingChatVisible = true
+                isProgressPanelVisible = true
+            }
+            return
+        }
+        agentContextItems.append(
+            WorkspaceAgentContextItem(
+                path: entry.path,
+                name: entry.name,
+                isDirectory: entry.isDirectory
+            )
+        )
         isCodingChatVisible = true
         isProgressPanelVisible = true
     }
@@ -1895,6 +1960,7 @@ final class ProjectWorkspaceViewModel {
             _ = await requestCodingStop(runId: nil, all: true, reason: "Session ended")
         }
         await CodingAgentClient.shared.release(projectId: projectId)
+        codingAgentPrepared = false
     }
 
     func endSessionSpaceId() -> Int? {
@@ -2265,7 +2331,8 @@ final class ProjectWorkspaceViewModel {
         let credentials = codingCredentials()
         let apiKey = credentials["apiKey"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !apiKey.isEmpty else { return }
-        _ = await CodingAgentClient.shared.prepare(project: payload, credentials: credentials)
+        let prepared = await CodingAgentClient.shared.prepare(project: payload, credentials: credentials)
+        codingAgentPrepared = prepared.ok
     }
 
     private func codingCredentials() -> [String: String] {
@@ -2490,7 +2557,7 @@ final class ProjectWorkspaceViewModel {
             projectId: projectId,
             task: prompt,
             contextItems: [],
-            previewUrl: activeTab?.url ?? webHost.currentURL(for: activeTabId)
+            previewUrl: currentPreviewPageURL()
         )
         guard result.ok else {
             failPlanImplementation(
@@ -2639,8 +2706,17 @@ final class ProjectWorkspaceViewModel {
     }
 
     private func applyContextUsage(_ raw: [String: Any]?) {
-        guard let raw else { return }
-        contextUsage = CodingAgentContextUsage(
+        guard let parsed = parseContextUsage(raw) else { return }
+        if let selected = selectedCodingRun, selected.contextUsage.hasData {
+            contextUsage = selected.contextUsage
+        } else {
+            contextUsage = parsed
+        }
+    }
+
+    private func parseContextUsage(_ raw: Any?) -> CodingAgentContextUsage? {
+        guard let raw = raw as? [String: Any] else { return nil }
+        return CodingAgentContextUsage(
             inputTokens: intValue(raw["inputTokens"]),
             contextWindow: max(intValue(raw["contextWindow"]), 1),
             percent: intValue(raw["percent"]),
@@ -2678,6 +2754,9 @@ final class ProjectWorkspaceViewModel {
                 if existing.lastCommand == nil || existing.lastCommand?.isEmpty == true {
                     existing.lastCommand = task
                 }
+                if let usage = parseContextUsage(summary["contextUsage"]) {
+                    existing.contextUsage = usage
+                }
                 byId[runId] = existing
             } else {
                 byId[runId] = CodingAgentRunState(
@@ -2688,7 +2767,8 @@ final class ProjectWorkspaceViewModel {
                     items: [],
                     lastCommand: task,
                     summary: nil,
-                    summaryStatus: "idle"
+                    summaryStatus: "idle",
+                    contextUsage: parseContextUsage(summary["contextUsage"]) ?? .empty
                 )
             }
         }
@@ -2698,6 +2778,9 @@ final class ProjectWorkspaceViewModel {
             preferIncoming: newWorkingRunId != nil
         )
         syncCodingTaskCount()
+        if let selected = selectedCodingRun, selected.contextUsage.hasData {
+            contextUsage = selected.contextUsage
+        }
         releaseFinishedCaptureFiles()
     }
 
@@ -2736,12 +2819,16 @@ final class ProjectWorkspaceViewModel {
             items: items,
             lastCommand: command ?? existing?.lastCommand,
             summary: summary,
-            summaryStatus: summaryStatus
+            summaryStatus: summaryStatus,
+            contextUsage: parseContextUsage(event["contextUsage"]) ?? existing?.contextUsage ?? .empty
         )
         var runs = codingRuns.filter { $0.runId != runId }
         runs.append(next)
         codingRuns = pruneRuns(runs)
         selectedCodingRunId = pickSelectedRunId(incoming: runId, preferIncoming: isNewWorking)
+        if let selected = selectedCodingRun, selected.contextUsage.hasData {
+            contextUsage = selected.contextUsage
+        }
         syncCodingTaskCount()
         if let summary, !summary.isEmpty, summaryStatus == "error" {
             codingAgentError = summary

@@ -5,8 +5,9 @@ use std::io::Read;
 use std::time::Duration;
 const MAX_IMAGE: usize = 20 * 1024 * 1024;
 
-/// Convert SDK inline/URL images to SelectedImage messages. Local file access
-/// belongs to the host: the SDK never treats a model-provided URL as a file path.
+/// Convert SDK inline images to SelectedImage messages. Local agents take
+/// base64 bytes or a host file path; URL images are cloud-only. Paths are
+/// read after Send returns so the UI is not blocked on attachment bytes.
 pub fn prepare_images(message: &Value) -> Result<Vec<Value>, SdkError> {
     let Some(images) = message.get("images") else {
         return Ok(Vec::new());
@@ -22,36 +23,12 @@ pub fn prepare_images(message: &Value) -> Result<Vec<Value>, SdkError> {
     let mut result = Vec::new();
     let mut total = 0;
     for image in images {
-        let bytes = if let Some(data) = image.get("data").and_then(Value::as_str) {
-            if data.len() > MAX_IMAGE * 4 / 3 + 8 {
-                return Err(SdkError::Configuration("Image exceeds 20 MiB".into()));
-            }
-            base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .map_err(|_| SdkError::Configuration("Invalid image base64".into()))?
-        } else if let Some(url) = image.get("url").and_then(Value::as_str) {
-            if !url.starts_with("https://") && !url.starts_with("http://") {
-                return Err(SdkError::Configuration(
-                    "Image URLs must use HTTP or HTTPS".into(),
-                ));
-            }
-            let response = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(20))
-                .build()
-                .get(url)
-                .call()
-                .map_err(|e| SdkError::Transport(e.to_string()))?;
-            let mut bytes = Vec::new();
-            response
-                .into_reader()
-                .take(MAX_IMAGE as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            bytes
-        } else {
+        if image.get("url").is_some() {
             return Err(SdkError::Configuration(
-                "Image requires data/mimeType or url".into(),
+                "URL images are only supported for cloud SDK agents".into(),
             ));
-        };
+        }
+        let (encoded, bytes) = image_bytes(image)?;
         total += bytes.len();
         if bytes.len() > MAX_IMAGE || total > 30 * 1024 * 1024 {
             return Err(SdkError::Configuration(
@@ -78,7 +55,7 @@ pub fn prepare_images(message: &Value) -> Result<Vec<Value>, SdkError> {
                 ));
             }
         }
-        let mut selected = json!({"data":base64::engine::general_purpose::STANDARD.encode(bytes),"mimeType":mime,"uuid":uuid::Uuid::new_v4().to_string()});
+        let mut selected = json!({"data":encoded,"mimeType":mime,"uuid":uuid::Uuid::new_v4().to_string()});
         if let Some(dimension) = image.get("dimension") {
             selected["dimension"] = dimension.clone();
         }
@@ -102,8 +79,63 @@ mod tests {
             prepare_images(&json!({"images":[{"data":data,"mimeType":"image/jpeg"}]})).is_err()
         );
         assert!(prepare_images(&json!({"images":[{"url":"file:///etc/passwd"}]})).is_err());
+        assert!(prepare_images(&json!({"images":[{"url":"https://example.com/a.png"}]})).is_err());
         assert!(prepare_images(&json!({"images":[{"data":"!!!"}]})).is_err());
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/red-blue.png");
+        let from_path = prepare_images(&json!({"images":[{"path": fixture.to_string_lossy()}]}))
+            .unwrap();
+        assert_eq!(from_path[0]["mimeType"], "image/png");
+        assert_eq!(from_path[0]["data"], data);
     }
+}
+
+fn image_bytes(image: &Value) -> Result<(String, Vec<u8>), SdkError> {
+    match (
+        image.get("data").and_then(Value::as_str),
+        image.get("path").and_then(Value::as_str),
+    ) {
+        (Some(_), Some(_)) => Err(SdkError::Configuration(
+            "Local images require exactly one of data or path".into(),
+        )),
+        (Some(data), None) => {
+            if data.len() > MAX_IMAGE * 4 / 3 + 8 {
+                return Err(SdkError::Configuration("Image exceeds 20 MiB".into()));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|_| SdkError::Configuration("Invalid image base64".into()))?;
+            Ok((data.to_string(), bytes))
+        }
+        (None, Some(path)) => {
+            let bytes = local_file_bytes(path, MAX_IMAGE)?;
+            Ok((
+                base64::engine::general_purpose::STANDARD.encode(&bytes),
+                bytes,
+            ))
+        }
+        (None, None) => Err(SdkError::Configuration(
+            "Local images require inline base64 data".into(),
+        )),
+    }
+}
+
+fn local_file_bytes(path: &str, limit: usize) -> Result<Vec<u8>, SdkError> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(SdkError::Configuration("Invalid attachment path".into()));
+    }
+    let metadata = std::fs::metadata(path).map_err(|e| {
+        SdkError::Configuration(format!("Cannot open attachment: {e}"))
+    })?;
+    if !metadata.is_file() {
+        return Err(SdkError::Configuration("Attachment path is not a file".into()));
+    }
+    if metadata.len() == 0 || metadata.len() as usize > limit {
+        return Err(SdkError::Configuration(
+            "Attachment is empty or exceeds the size limit".into(),
+        ));
+    }
+    std::fs::read(path).map_err(|e| SdkError::Configuration(format!("Cannot read attachment: {e}")))
 }
 
 #[derive(Default)]
@@ -231,8 +263,12 @@ fn prepare_media_impl(message: &Value, process: bool) -> Result<SelectedMedia, S
 }
 fn media_bytes(item: &Value) -> Result<Vec<u8>, SdkError> {
     const LIMIT: usize = 40 * 1024 * 1024;
-    let bytes = match (item["data"].as_str(), item["url"].as_str()) {
-        (Some(data), None) => {
+    let bytes = match (
+        item["data"].as_str(),
+        item["url"].as_str(),
+        item["path"].as_str(),
+    ) {
+        (Some(data), None, None) => {
             if data.len() > LIMIT * 4 / 3 + 8 {
                 return Err(SdkError::Configuration(
                     "Media attachment exceeds 40 MiB".into(),
@@ -242,7 +278,7 @@ fn media_bytes(item: &Value) -> Result<Vec<u8>, SdkError> {
                 .decode(data)
                 .map_err(|_| SdkError::Configuration("Invalid media base64".into()))?
         }
-        (None, Some(url)) => {
+        (None, Some(url), None) => {
             if !url.starts_with("https://") && !url.starts_with("http://") {
                 return Err(SdkError::Configuration(
                     "Media URLs must use HTTP or HTTPS".into(),
@@ -261,9 +297,10 @@ fn media_bytes(item: &Value) -> Result<Vec<u8>, SdkError> {
                 .read_to_end(&mut bytes)?;
             bytes
         }
+        (None, None, Some(path)) => local_file_bytes(path, LIMIT)?,
         _ => {
             return Err(SdkError::Configuration(
-                "Media requires exactly one of data or url".into(),
+                "Media requires exactly one of data, url, or path".into(),
             ))
         }
     };

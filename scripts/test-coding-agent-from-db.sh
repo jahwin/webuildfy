@@ -113,13 +113,17 @@ def send(msg: dict):
 
 t0 = time.perf_counter()
 
-send({"cmd": "configure", "id": "cfg", "project": project, "credentials": credentials})
+send({"cmd": "prepare", "id": "prepare", "project": project, "credentials": credentials})
 
+prepare_ok = False
 configure_ok = False
 run_sent = False
 run_ok = False
 run_id = None
 first_activity = None
+task_sent_at = None
+task_accepted_at = None
+cursor_received_at = None
 finished = False
 summary = ""
 error_msg = ""
@@ -143,12 +147,22 @@ while time.perf_counter() < deadline:
             continue
         if kind == "reply":
             rid = evt.get("id")
-            if rid == "cfg" and evt.get("ok"):
+            if rid == "prepare" and evt.get("ok"):
+                if not prepare_ok:
+                    prepare_ok = True
+                    print(f"project session ready (+{(time.perf_counter()-t0):.2f}s)")
+                    send({"cmd": "configure", "id": "cfg", "project": project, "credentials": credentials})
+            elif rid == "prepare" and not evt.get("ok"):
+                error_msg = evt.get("error") or "project preparation failed"
+                finished = True
+                break
+            elif rid == "cfg" and evt.get("ok"):
                 if not configure_ok:
                     configure_ok = True
                     print(f"configure OK (+{(time.perf_counter()-t0):.2f}s)")
                 if not run_sent:
                     run_sent = True
+                    task_sent_at = time.perf_counter()
                     send({"cmd": "run", "id": "run", "projectId": project_id, "task": task,
                           "contextItems": context_items, "previewUrl": preview_url})
             elif rid == "run" and evt.get("ok"):
@@ -156,7 +170,8 @@ while time.perf_counter() < deadline:
                     run_ok = True
                     data = evt.get("data") or {}
                     run_id = data.get("runId")
-                    print(f"run started runId={run_id} (+{(time.perf_counter()-t0):.2f}s)")
+                    task_accepted_at = time.perf_counter()
+                    print(f"run accepted runId={run_id} (+{(task_accepted_at-task_sent_at):.3f}s after send)")
             elif rid == "run" and not evt.get("ok"):
                 error_msg = evt.get("error") or "run rejected"
                 finished = True
@@ -165,6 +180,9 @@ while time.perf_counter() < deadline:
             payload = evt.get("payload") or {}
             if payload.get("type") == "webuildfy-ui":
                 for activity in payload.get("activities") or []:
+                    if activity.get("title") == "Cursor is working" and cursor_received_at is None:
+                        cursor_received_at = time.perf_counter()
+                        print(f"Cursor accepted task (+{(cursor_received_at-task_sent_at):.3f}s after send)")
                     if activity.get("kind") == "tool" and activity.get("id") != "connection":
                         unexpected_tools.add(activity.get("title") or activity.get("id") or "Unknown tool")
                 if first_activity is None:
@@ -204,16 +222,21 @@ elapsed = time.perf_counter() - t0
 if proc.stderr:
     err_tail = proc.stderr.read() or ""
     if err_tail.strip():
-        print("stderr (tail):", err_tail.strip()[-800:], file=sys.stderr)
+        print("stderr (tail):", err_tail.strip()[-12000:], file=sys.stderr)
 
 print("")
 print("--- timing ---")
 print(f"total: {elapsed:.2f}s")
 if first_activity is not None:
     print(f"time_to_first_activity: {first_activity:.2f}s")
+if task_sent_at is not None and task_accepted_at is not None:
+    print(f"ui_task_accept: {task_accepted_at-task_sent_at:.3f}s")
+if task_sent_at is not None and cursor_received_at is not None:
+    print(f"cursor_task_accept: {cursor_received_at-task_sent_at:.3f}s")
 
 ok = (
-    configure_ok
+    prepare_ok
+    and configure_ok
     and run_ok
     and finished
     and not error_msg

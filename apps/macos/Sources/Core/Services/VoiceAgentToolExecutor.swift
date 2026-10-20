@@ -186,6 +186,11 @@ extension ProjectWorkspaceViewModel {
         var lines: [String] = []
         let editor = editorTarget ?? captureVoiceEditorTarget()
         lines.append(editor.context?.awareness ?? "No active editor cursor or selection. Do not infer a target from a previous file.")
+        if let url = currentPreviewPageURL() {
+            lines.append("The user is currently viewing this preview page: \(url)")
+        } else {
+            lines.append("No preview page is open.")
+        }
         lines.append(isTerminalOpen
             ? "The terminal modal is open right now. The user can run a command there."
             : "The terminal modal is closed.")

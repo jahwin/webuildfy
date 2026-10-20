@@ -27,20 +27,22 @@ pub struct CheckpointStore {
     by_agent: Mutex<HashMap<String, CheckpointState>>,
 }
 
+fn default_state_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| {
+        let home = PathBuf::from(home);
+        if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/com.webuildfy.macos/cursor-sdk")
+        } else {
+            home.join(".local/state/webuildfy/cursor-sdk")
+        }
+    })
+}
+
 impl CheckpointStore {
     pub fn for_workspace(workspace: &Path) -> Arc<Self> {
         let base = std::env::var_os("CURSOR_SDK_STATE_DIR")
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| {
-                    let home = PathBuf::from(home);
-                    if cfg!(target_os = "macos") {
-                        home.join("Library/Application Support/cursor-sdk-rust")
-                    } else {
-                        home.join(".local/state/cursor-sdk-rust")
-                    }
-                })
-            });
+            .or_else(default_state_dir);
         let canonical = workspace
             .canonicalize()
             .unwrap_or_else(|_| workspace.to_path_buf());
@@ -191,5 +193,17 @@ mod tests {
         store.clear("agent-test");
         assert!(store.get("agent-test").unwrap().is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_state_dir_nests_under_webuildfy_support() {
+        let path = default_state_dir().expect("HOME");
+        let text = path.to_string_lossy();
+        assert!(
+            text.contains("com.webuildfy.macos/cursor-sdk")
+                || text.contains("webuildfy/cursor-sdk"),
+            "{text}"
+        );
+        assert!(!text.contains("cursor-sdk-rust"));
     }
 }

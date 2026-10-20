@@ -30,7 +30,7 @@ enum WorkspacePreviewCapture {
     static let minPoints: CGFloat = 8
 
     static func jpegData(from image: NSImage, quality: CGFloat = jpegQuality) -> Data? {
-        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        guard let cgImage = scaledCGImage(from: image, maxPixelWidth: maxPixelWidth) else {
             return nil
         }
         let data = NSMutableData()
@@ -49,6 +49,44 @@ enum WorkspacePreviewCapture {
         )
         guard CGImageDestinationFinalize(destination) else { return nil }
         return data as Data
+    }
+
+    static func compressedAttachment(fromFile url: URL, projectId: Int) -> URL? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelWidth,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else { return nil }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        guard let jpeg = jpegData(from: image) else { return nil }
+        return try? writeJPEG(jpeg, projectId: projectId)
+    }
+
+    private static func scaledCGImage(from image: NSImage, maxPixelWidth: CGFloat) -> CGImage? {
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        let width = CGFloat(cgImage.width)
+        let height = CGFloat(cgImage.height)
+        guard width > 1, height > 1 else { return cgImage }
+        let scale = min(1, maxPixelWidth / max(width, height))
+        if scale >= 0.99 { return cgImage }
+        let target = CGSize(width: floor(width * scale), height: floor(height * scale))
+        guard let context = CGContext(
+            data: nil,
+            width: Int(target.width),
+            height: Int(target.height),
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return cgImage }
+        context.interpolationQuality = .high
+        context.draw(cgImage, in: CGRect(origin: .zero, size: target))
+        return context.makeImage() ?? cgImage
     }
 
     static func thumbnailJPEG(from image: NSImage, maxPixelWidth: CGFloat = 96) -> Data? {

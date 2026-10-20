@@ -96,8 +96,8 @@ Conversation checkpoints and their referenced blobs are persisted per workspace.
 Agent records, run snapshots, event journals and session logs are stored beneath
 the same workspace's `catalog/` directory. API keys are not persisted in that
 catalog. On macOS the base is
-`~/Library/Application Support/cursor-sdk-rust/<workspace hash>/`; on other Unix
-systems it is `~/.local/state/cursor-sdk-rust/<workspace hash>/`. Override with
+`~/Library/Application Support/com.webuildfy.macos/cursor-sdk/<workspace hash>/`; on other Unix
+systems it is `~/.local/state/webuildfy/cursor-sdk/<workspace hash>/`. Override with
 `CURSOR_SDK_STATE_DIR`. Record/checkpoint files use mode 0600 and atomic replacement
 on Unix. Event journals are append-only.
 

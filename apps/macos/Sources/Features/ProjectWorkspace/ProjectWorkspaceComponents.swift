@@ -248,7 +248,7 @@ struct ProjectWorkspaceBrowserChrome: View {
     }
 
     private var urlField: some View {
-        let pageURL = viewModel.activeTab?.url ?? ""
+        let pageURL = viewModel.currentPreviewPageURL() ?? viewModel.activeTab?.url ?? ""
         let secure = PreviewAddress.isSecure(urlFieldFocused ? urlDraft : pageURL)
         return HStack(spacing: 0) {
             Group {

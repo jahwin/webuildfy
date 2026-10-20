@@ -103,6 +103,11 @@ impl Client {
     pub fn kill_tree(&self) {
         self.platform.kill_all();
     }
+
+    /// Stop one local agent's in-flight send without tearing down the others.
+    pub fn cancel_agent(&self, agent_id: &str) {
+        self.platform.cancel_agent(agent_id);
+    }
 }
 
 impl Drop for Client {

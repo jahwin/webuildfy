@@ -44,7 +44,7 @@ impl LocalPlatform {
         let directory = checkpoints
             .directory
             .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("cursor-sdk-rust"))
+            .unwrap_or_else(|| std::env::temp_dir().join("webuildfy-cursor-sdk"))
             .join("catalog");
         let store = Store::new(directory);
         // Runs cannot remain live after their owning process exits.
@@ -203,7 +203,6 @@ impl LocalPlatform {
         message: &Value,
         options: &Value,
     ) -> Result<Box<dyn Read + Send>, SdkError> {
-        let _gate = self.lifecycle.lock().expect("lifecycle");
         let record = self
             .agents
             .lock()
@@ -225,16 +224,14 @@ impl LocalPlatform {
         let mut effective = record.defaults.clone();
         merge(&mut effective, options);
         let workspace = self.validate_options(&effective)?;
-        let mut media = super::attachments::prepare_media(message)?;
         let model = Self::selection(&effective);
         let model_id = model["id"].as_str().unwrap().to_string();
         // The pinned service accepts native video only on Gemini. Other vision
         // models receive the processor's explicitly labelled timestamped frames.
         let native_video = model_id.to_ascii_lowercase().contains("gemini");
-        if !native_video {
-            media.videos.clear();
-        }
+        let message = message.clone();
 
+        let _gate = self.lifecycle.lock().expect("lifecycle");
         if let Some(old) = self.runs.lock().expect("runs").get(id) {
             if !old.handle.is_finished()
                 && options.pointer("/local/force").and_then(Value::as_bool) != Some(true)
@@ -279,37 +276,67 @@ impl LocalPlatform {
             )?,
         )?;
         let checkpoints = Arc::clone(&self.checkpoints);
+        let conversation_id = id.to_string();
         let agent_id = id.to_string();
         let callback: CheckpointCallback =
             Arc::new(move |state: CheckpointState| checkpoints.save(&agent_id, state));
-        let run_options = Arc::new(RunOptions {
-            workspace: workspace.clone(),
-            model,
-            recovery: Arc::new(super::agent_run::RecoveryState::default()),
-            tool_options: json!({"tools":effective.get("tools"),"disallowedTools":effective.get("disallowedTools")}),
-            selected_context: json!({"selectedImages":media.images,"selectedVideos":media.videos,"selectedDocuments":media.documents,"extraContext":media.extra_context}),
-            mode: effective
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("agent")
-                .into(),
-            run_id: run_id.clone(),
-            generation_id: run_id.strip_prefix("run-").unwrap_or(&run_id).to_string(),
-            accepts_steering: true,
-            conversation_id: id.to_string(),
-            store: Arc::clone(&self.store),
-            approvals: Arc::clone(&self.approvals),
-            sessions: Arc::clone(&record.sessions),
-            outside_commands: outside_commands_from_options(&effective),
-        });
+        let tool_options = json!({"tools":effective.get("tools"),"disallowedTools":effective.get("disallowedTools")});
+        let mode = effective
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("agent")
+            .to_string();
+        let outside_commands = outside_commands_from_options(&effective);
+        let sessions = Arc::clone(&record.sessions);
+        let api_key = record.api_key.clone();
+        let store = Arc::clone(&self.store);
+        let approvals = Arc::clone(&self.approvals);
         let cancel_thread = Arc::clone(&cancel);
         let policy = interaction_policy_from_options(&effective);
         let web_fetch = web_fetch_allowed_from_options(&effective);
+        let run_id_thread = run_id.clone();
         let handle = thread::spawn(move || {
+            // TypeScript decodes images inside executor.run(), after the run is
+            // already marked starting. Keep Send returning as soon as the stream
+            // exists so the UI is not blocked on attachment bytes.
+            let media = match super::attachments::prepare_media(&message) {
+                Ok(mut media) => {
+                    if !native_video {
+                        media.videos.clear();
+                    }
+                    media
+                }
+                Err(error) => {
+                    let bytes = serde_json::to_vec(&json!({"error":{"message":error.to_string()}}))
+                        .unwrap_or_default();
+                    let _ = write_frame(&mut writer, true, &bytes);
+                    return;
+                }
+            };
+            let run_options = Arc::new(RunOptions {
+                workspace: workspace.clone(),
+                model,
+                recovery: Arc::new(super::agent_run::RecoveryState::default()),
+                tool_options,
+                selected_context: json!({"selectedImages":media.images,"selectedVideos":media.videos,"selectedDocuments":media.documents,"extraContext":media.extra_context}),
+                mode,
+                run_id: run_id_thread.clone(),
+                generation_id: run_id_thread
+                    .strip_prefix("run-")
+                    .unwrap_or(&run_id_thread)
+                    .to_string(),
+                accepts_steering: true,
+                conversation_id,
+                store,
+                approvals,
+                sessions,
+                outside_commands,
+                temporary_attachments: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            });
             let config = RunConfig {
                 workspace: &workspace.primary,
                 options: run_options,
-                api_key: &record.api_key,
+                api_key: &api_key,
                 model: &model_id,
                 prompt: &text,
                 cancel: cancel_thread,
@@ -623,6 +650,10 @@ impl LocalPlatform {
             cancel,
         }))
     }
+    pub fn cancel_agent(&self, id: &str) {
+        self.cancel_runs_for_agent(id);
+    }
+
     pub fn kill_all(&self) {
         let ids = self
             .runs
@@ -642,7 +673,11 @@ impl LocalPlatform {
         let run = self.runs.lock().expect("runs").remove(id);
         if let Some(run) = run {
             run.cancel.store(true, Ordering::Relaxed);
-            let _ = run.handle.join();
+            // Join off this thread. A hung poll must not block the next send
+            // while the lifecycle lock is held.
+            thread::spawn(move || {
+                let _ = run.handle.join();
+            });
         }
     }
     fn finish_run(&self, id: &str, expected: &Arc<AtomicBool>) {

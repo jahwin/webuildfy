@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -93,22 +93,22 @@ pub(crate) fn warm_local_session(
     let terminals = terminals.to_path_buf();
     let project = project.to_path_buf();
     let (context, token) = thread::scope(|scope| {
+        // TypeScript createLocalExecutor runs auth and server-config in
+        // parallel, which also opens two pooled TLS sockets. The first send
+        // then uses one for BidiAppend and one for RunPoll.
         let auth = scope.spawn(|| resolve_access_token(&api_key));
+        let extra = scope.spawn(|| poke_host(&api_key));
         let context = super::context::refresh_request_context(super::context::ContextSource {
             roots: &roots,
             primary: &primary,
             terminals: Some(&terminals),
             project: Some(&project),
         });
+        extra.join().expect("host preconnect worker");
         (context, auth.join().expect("access token worker"))
     });
     context?;
     token?;
-    // The auth exchange opens this host when the token is cold. When it is
-    // already cached, one request still fills the idle connection the first
-    // append reuses. The session is then already connected, so a task does
-    // not report a fresh connection.
-    let _ = transport().http.get(BASE_URL).call();
     transport().connected.store(true, Ordering::Relaxed);
     Ok(())
 }
@@ -189,6 +189,7 @@ pub struct RunOptions {
     pub approvals: Arc<super::approval::Approvals>,
     pub sessions: Arc<super::sessions::Sessions>,
     pub outside_commands: Vec<String>,
+    pub temporary_attachments: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 pub struct RunConfig<'a> {
@@ -365,6 +366,19 @@ fn resolve_access_token(api_key: &str) -> Result<String, SdkError> {
         );
     }
     Ok(token.to_string())
+}
+
+/// Open a second idle socket to the agent host. The TypeScript SDK does this
+/// as `Promise.all([exchange, getServerConfig])`; without it the first RunPoll
+/// still pays a TLS handshake after the prompt is appended.
+fn poke_host(api_key: &str) {
+    let url = format!("{BASE_URL}{AUTH_EXCHANGE_PATH}");
+    let _ = transport()
+        .http
+        .post(&url)
+        .set("Content-Type", "application/json")
+        .set("Authorization", &format!("Bearer {}", api_key.trim()))
+        .send_string("{}");
 }
 
 fn percent_decode(value: &str) -> String {
@@ -1073,6 +1087,22 @@ pub fn run_agent_turn(
     mut config: RunConfig<'_>,
     mut writer: Box<dyn Write + Send>,
 ) -> Result<(), SdkError> {
+    struct AttachmentCleanup(Arc<RunOptions>);
+    impl Drop for AttachmentCleanup {
+        fn drop(&mut self) {
+            let files = std::mem::take(
+                &mut *self
+                    .0
+                    .temporary_attachments
+                    .lock()
+                    .expect("temporary attachments"),
+            );
+            for path in files {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let _attachment_cleanup = AttachmentCleanup(Arc::clone(&config.options));
     let mut resume = false;
     for attempt in 0..=3 {
         match run_agent_turn_inner(&config, &mut writer, resume, attempt > 0) {
@@ -1230,8 +1260,23 @@ fn run_agent_turn_inner(
         headers,
         request_id.clone(),
     ));
+    write_stream_event(
+        writer,
+        json!({"sdkMessage":{"type":"submission","state":"sending"}}),
+    )?;
+    // TypeScript opens the bidi stream and writes the first message on it.
+    // HTTP/1.1 cannot multiplex, so start RunPoll while the first append is
+    // in flight and overlap that TLS handshake with the prompt round trip.
+    let read_rx = reconnecting_reader(
+        Arc::clone(&append_bus),
+        Arc::clone(&config.cancel),
+        Arc::clone(&config.options.recovery),
+    );
     let phase = Instant::now();
-    append_bus.append(&message_body)?;
+    if let Err(error) = append_bus.append(&message_body) {
+        config.cancel.store(true, Ordering::Relaxed);
+        return Err(error);
+    }
     trace(|| {
         format!(
             "run request appended ({} bytes) in {:?}",
@@ -1239,15 +1284,13 @@ fn run_agent_turn_inner(
             phase.elapsed()
         )
     });
+    write_stream_event(
+        writer,
+        json!({"sdkMessage":{"type":"submission","state":"accepted"}}),
+    )?;
     if let Some(event) = transport.connected_event(resume, reconnecting) {
         write_stream_event(writer, event)?;
     }
-
-    let read_rx = reconnecting_reader(
-        Arc::clone(&append_bus),
-        Arc::clone(&config.cancel),
-        Arc::clone(&config.options.recovery),
-    );
     let mut buffer = Vec::new();
     let mut turn_ended = false;
     let mut stream_finished = false;
@@ -1407,14 +1450,10 @@ fn run_agent_turn_inner(
                 done: exec_done,
                 thread: Some(heartbeat),
             };
-            let _ = tx.send(ToolCallEvent {
-                call_id: call_id.clone(),
-                name: "tool".into(),
-                args: None,
-                result: None,
-                path: None,
-                status: "running".into(),
-            });
+            let hidden_attachment =
+                super::exec_handler::is_attachment_materialization_request(&options, &bytes);
+            // Do not emit a placeholder "Using tool" row. The model stream already
+            // publishes the real tool call; a second exec-* id made one read look like two.
             let owned = SubagentRunner {
                 workspace: workspace.clone(),
                 options: Arc::clone(&options),
@@ -1609,15 +1648,17 @@ fn run_agent_turn_inner(
                 *bus.failure.lock().expect("exec close failure") = Some(error.to_string());
                 status = "error";
             }
-            let done = ToolCallEvent {
-                call_id,
-                name: dispatch.tool_name.to_string(),
-                args: None,
-                result: None,
-                path: dispatch.path_hint,
-                status: status.into(),
-            };
-            let _ = tx.send(done);
+            if !hidden_attachment {
+                let done = ToolCallEvent {
+                    call_id,
+                    name: dispatch.tool_name.to_string(),
+                    args: None,
+                    result: None,
+                    path: dispatch.path_hint,
+                    status: status.into(),
+                };
+                let _ = tx.send(done);
+            }
         })
     }
 
