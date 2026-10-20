@@ -441,6 +441,44 @@ pub fn handle_exec_server_message(
             dispatch.path_hint = Some(requested);
             return Ok(dispatch);
         }
+        9 => {
+            // The standalone SDK has no editor language-server bridge. Its
+            // default diagnostics provider therefore returns an empty list for
+            // an existing file/directory, while still distinguishing filesystem
+            // failures. Matching that contract lets the model finish its normal
+            // post-edit diagnostics step instead of failing the whole turn.
+            let requested = string(1);
+            let body = match ctx.read_path(&requested) {
+                Ok(path) => match std::fs::metadata(path) {
+                    Ok(metadata) if metadata.is_file() || metadata.is_dir() => {
+                        serde_json::json!({
+                            "success": {
+                                "path": requested,
+                                "diagnostics": [],
+                                "totalDiagnostics": 0
+                            }
+                        })
+                    }
+                    Ok(_) => serde_json::json!({"fileNotFound":{"path":requested}}),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        serde_json::json!({"fileNotFound":{"path":requested}})
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        serde_json::json!({"permissionDenied":{"path":requested}})
+                    }
+                    Err(error) => serde_json::json!({
+                        "error": {"path": requested, "error": error.to_string()}
+                    }),
+                },
+                Err(error) => serde_json::json!({
+                    "error": {"path": requested, "error": error.to_string()}
+                }),
+            };
+            let mut dispatch =
+                dynamic_reply(id, &exec_id, "diagnostics", "diagnosticsResult", body)?;
+            dispatch.path_hint = Some(requested);
+            return Ok(dispatch);
+        }
         50 | 51 => {
             let path = if kind == 50 {
                 first_string_field(inner, 2)
@@ -725,6 +763,72 @@ mod tests {
             !first_bytes(&result, 2).is_empty(),
             "blocked fetch returns an error without making a request"
         );
+    }
+
+    #[test]
+    fn diagnostics_match_the_standalone_sdk_default_provider() {
+        let root =
+            std::env::temp_dir().join(format!("cursor-diagnostics-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let cancel = AtomicBool::new(false);
+        let context = ExecHandlerContext {
+            workspace: &root,
+            resources: None,
+            cancel: &cancel,
+            web_fetch_allowed: false,
+            subagent_runner: None,
+            on_shell_output: None,
+            outside_commands: &[],
+            approve_outside: None,
+        };
+
+        let request = concat_fields(&[
+            encode_uint32_field_always(1, 7),
+            encode_string_field(15, "diagnostics-exec"),
+            encode_message_field(
+                9,
+                &concat_fields(&[
+                    encode_string_field(1, "src/main.rs"),
+                    encode_string_field(2, "tool-call"),
+                ]),
+            ),
+        ]);
+        let dispatch = handle_exec_server_message(&context, &request).unwrap();
+        assert_eq!(dispatch.tool_name, "diagnostics");
+        assert_eq!(dispatch.path_hint.as_deref(), Some("src/main.rs"));
+        let reply =
+            super::super::wire::decode("AgentClientMessage", &dispatch.responses[0]).unwrap();
+        assert_eq!(
+            reply["execClientMessage"]["execId"],
+            serde_json::json!("diagnostics-exec")
+        );
+        assert_eq!(
+            reply["execClientMessage"]["diagnosticsResult"]["success"]["path"],
+            serde_json::json!("src/main.rs")
+        );
+        // Empty repeated fields and zero-valued scalars are omitted on the
+        // protobuf wire, as they are by the generated TypeScript encoder.
+        assert!(
+            reply["execClientMessage"]["diagnosticsResult"]["success"]["diagnostics"].is_null()
+        );
+
+        let missing = encode_message_field(
+            9,
+            &concat_fields(&[
+                encode_string_field(1, "src/missing.rs"),
+                encode_string_field(2, "tool-call"),
+            ]),
+        );
+        let dispatch = handle_exec_server_message(&context, &missing).unwrap();
+        let reply =
+            super::super::wire::decode("AgentClientMessage", &dispatch.responses[0]).unwrap();
+        assert_eq!(
+            reply["execClientMessage"]["diagnosticsResult"]["fileNotFound"]["path"],
+            serde_json::json!("src/missing.rs")
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
