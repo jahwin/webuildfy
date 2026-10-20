@@ -282,6 +282,15 @@ final class CodingAgentClient {
         let process = Process()
         process.executableURL = agent
         process.currentDirectoryURL = agent.deletingLastPathComponent()
+        // GUI launches do not inherit the user's terminal PATH. Reuse the
+        // terminal's tool discovery (Homebrew, Cargo and Node managers).
+        let entries = await Task.detached {
+            ProjectTerminalEnvironment.environment(for: agent.deletingLastPathComponent().path)
+        }.value
+        process.environment = Dictionary(entries.compactMap { entry in
+            guard let separator = entry.firstIndex(of: "=") else { return nil }
+            return (String(entry[..<separator]), String(entry[entry.index(after: separator)...]))
+        }, uniquingKeysWith: { _, latest in latest })
 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()

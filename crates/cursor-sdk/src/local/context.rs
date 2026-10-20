@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -40,51 +40,104 @@ pub struct ContextSource<'a> {
     pub project: Option<&'a Path>,
 }
 
-/// Encoded `agent.v1.RequestContext`. Results are cached briefly: the server
-/// may request the context several times within one turn.
-type ContextCache = Mutex<HashMap<String, (Instant, Vec<u8>)>>;
+/// Concurrent requests for the same workspace share one build, without holding
+/// the process-wide cache lock during filesystem or Git work.
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ContextKey {
+    roots: Vec<PathBuf>,
+    primary: PathBuf,
+    terminals: Option<PathBuf>,
+    project: Option<PathBuf>,
+}
 
-pub fn encode_request_context(source: ContextSource<'_>) -> Result<Vec<u8>, SdkError> {
-    static CACHE: OnceLock<ContextCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = format!(
-        "{:?}|{:?}|{:?}",
-        source.roots, source.terminals, source.project
-    );
-    if let Ok(cache) = cache.lock() {
-        if let Some((at, bytes)) = cache.get(&key) {
+#[derive(Default)]
+struct CachedContext(Mutex<Option<(Instant, Vec<u8>)>>);
+
+impl CachedContext {
+    fn get_or_build(
+        &self,
+        build: impl FnOnce() -> Result<Vec<u8>, SdkError>,
+    ) -> Result<Vec<u8>, SdkError> {
+        let mut cached = self.0.lock().expect("workspace context cache");
+        if let Some((at, bytes)) = &*cached {
             if at.elapsed() < CACHE_TTL {
                 return Ok(bytes.clone());
             }
         }
+        let bytes = build()?;
+        *cached = Some((Instant::now(), bytes.clone()));
+        Ok(bytes)
     }
-    let bytes = super::wire::encode("RequestContext", &request_context_json(source))?;
-    if let Ok(mut cache) = cache.lock() {
-        cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL * 30);
-        cache.insert(key, (Instant::now(), bytes.clone()));
-    }
-    Ok(bytes)
 }
 
-pub fn request_context_json(source: ContextSource<'_>) -> Value {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+type ContextCache = Mutex<HashMap<ContextKey, (Instant, Arc<CachedContext>)>>;
+
+pub fn encode_request_context(source: ContextSource<'_>) -> Result<Vec<u8>, SdkError> {
+    static CACHE: OnceLock<ContextCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = ContextKey {
+        roots: source.roots.to_vec(),
+        primary: source.primary.to_path_buf(),
+        terminals: source.terminals.map(Path::to_path_buf),
+        project: source.project.map(Path::to_path_buf),
+    };
+    let entry = {
+        let mut cache = cache.lock().expect("workspace context cache registry");
+        cache
+            .retain(|_, (at, entry)| at.elapsed() < CACHE_TTL * 30 || Arc::strong_count(entry) > 1);
+        // Idle workspaces are evictable; never evict an in-flight build.
+        if cache.len() >= 64 && !cache.contains_key(&key) {
+            let oldest = cache
+                .iter()
+                .filter(|(_, (_, entry))| Arc::strong_count(entry) == 1)
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                cache.remove(&oldest);
+            }
+        }
+        let (at, entry) = cache
+            .entry(key)
+            .or_insert_with(|| (Instant::now(), Arc::new(CachedContext::default())));
+        *at = Instant::now();
+        Arc::clone(entry)
+    };
+    entry.get_or_build(|| super::wire::encode("RequestContext", &request_context_json(source)))
+}
+
+fn collect_rules(roots: &[PathBuf], home: Option<&Path>) -> (Vec<Rule>, Vec<Value>) {
     let mut rules = Vec::new();
     let mut skills = Vec::new();
     let mut seen = HashSet::new();
-    for root in source.roots {
+    for root in roots {
         collect_root_rules(root, &mut rules, &mut seen);
         collect_skills(root, &mut rules, &mut skills, &mut seen);
         collect_nested(root, &mut rules, &mut skills, &mut seen);
     }
-    if let Some(home) = &home {
+    if let Some(home) = home {
         collect_skills(home, &mut rules, &mut skills, &mut seen);
     }
-    let rules = dedupe_markdown_rules(rules);
-    let (git_repos, status_complete) = git_repos(source.roots);
+    (dedupe_markdown_rules(rules), skills)
+}
+
+pub fn request_context_json(source: ContextSource<'_>) -> Value {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // These independent reads overlap, with a fixed number of workers even
+    // for workspaces containing many roots.
+    let ((rules, skills), (git_repos, status_complete), layouts) = std::thread::scope(|scope| {
+        let rules = scope.spawn(|| collect_rules(source.roots, home.as_deref()));
+        let git = scope.spawn(|| git_repos(source.roots));
+        let layouts = super::project_layout::project_layouts(source.roots);
+        (
+            rules.join().expect("project rules"),
+            git.join().expect("project git state"),
+            layouts,
+        )
+    });
     let mut env = json!({
         "osVersion": os_version(),
         "workspacePaths": source.roots.iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>(),
-        "shell": std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into()),
+        "shell": super::shell_env::SHELL,
         "timeZone": local_time_zone(),
         "processWorkingDirectory": source.primary.to_string_lossy(),
         "isWorkingDirHomeDir": home.as_deref().is_some_and(|h| h == source.primary),
@@ -100,6 +153,7 @@ pub fn request_context_json(source: ContextSource<'_>) -> Value {
         "agentSkills": skills,
         "env": env,
         "gitRepos": git_repos,
+        "projectLayouts": layouts,
         "gitRepoInfoComplete": true,
         "gitStatusInfoComplete": status_complete,
         "commitAttributionMessage": "enabled",
@@ -153,7 +207,7 @@ fn os_version() -> String {
                 .to_string_lossy()
                 .into_owned();
             if !release.is_empty() {
-                return format!("{platform} {release}");
+                return format!("{platform} {release} ({})", std::env::consts::ARCH);
             }
         }
     }
@@ -721,25 +775,30 @@ fn git_repos(roots: &[PathBuf]) -> (Vec<Value>, bool) {
         if !seen.insert(top.clone()) {
             continue;
         }
-        let status = git(
-            &top,
-            &["--no-optional-locks", "status", "--short", "--branch"],
-        );
-        if status.is_none() {
-            complete = false;
-        }
-        let branch = git(&top, &["rev-parse", "--abbrev-ref", "HEAD"])
-            .map(|b| b.trim().to_string())
-            .filter(|b| !b.is_empty() && b != "HEAD")
-            // Unborn branches (no commits yet) have no HEAD to abbreviate.
-            .or_else(|| {
-                git(&top, &["symbolic-ref", "--short", "HEAD"])
+        let (status, branch, remote) = std::thread::scope(|scope| {
+            let status = scope.spawn(|| {
+                git(
+                    &top,
+                    &["--no-optional-locks", "status", "--short", "--branch"],
+                )
+            });
+            let branch = scope.spawn(|| {
+                git(&top, &["symbolic-ref", "--quiet", "--short", "HEAD"])
                     .map(|b| b.trim().to_string())
                     .filter(|b| !b.is_empty())
             });
-        let remote = git(&top, &["remote", "get-url", "origin"])
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty());
+            let remote = git(&top, &["remote", "get-url", "origin"])
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty());
+            (
+                status.join().expect("git status"),
+                branch.join().expect("git branch"),
+                remote,
+            )
+        });
+        if status.is_none() {
+            complete = false;
+        }
         let mut repo = json!({ "path": top.to_string_lossy() });
         if let Some(status) = status {
             repo["status"] = json!(status);
@@ -770,6 +829,60 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_context_requests_share_a_build_and_expired_entries_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let entry = CachedContext::default();
+        let builds = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(
+                        entry
+                            .get_or_build(|| {
+                                builds.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(20));
+                                Ok(vec![1])
+                            })
+                            .unwrap(),
+                        vec![1]
+                    );
+                });
+            }
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        entry.0.lock().unwrap().as_mut().unwrap().0 = Instant::now() - CACHE_TTL;
+        assert!(entry
+            .get_or_build(|| Err(SdkError::Agent("retryable build failure".into())))
+            .is_err());
+        assert_eq!(entry.get_or_build(|| Ok(vec![2])).unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn primary_directory_is_part_of_the_context_cache_identity() {
+        let root = workspace();
+        std::fs::create_dir(root.join("child")).unwrap();
+        let roots = vec![root.clone()];
+        let child = root.join("child");
+        for primary in [&root, &child] {
+            let bytes = encode_request_context(ContextSource {
+                roots: &roots,
+                primary,
+                terminals: None,
+                project: None,
+            })
+            .unwrap();
+            let context = super::super::wire::decode("RequestContext", &bytes).unwrap();
+            assert_eq!(
+                context["env"]["processWorkingDirectory"],
+                json!(primary.to_string_lossy())
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn workspace() -> PathBuf {
         let path = std::env::temp_dir().join(format!("cursor-context-{}", uuid::Uuid::new_v4()));
@@ -894,6 +1007,10 @@ mod tests {
         let decoded = super::super::wire::decode("RequestContext", &encoded).unwrap();
         assert_eq!(decoded["rules"].as_array().unwrap().len(), rules.len());
         assert_eq!(decoded["env"]["timeZone"], context["env"]["timeZone"]);
+        assert_eq!(
+            decoded["projectLayouts"][0]["absPath"],
+            json!(root.to_string_lossy())
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

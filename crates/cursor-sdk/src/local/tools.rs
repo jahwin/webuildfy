@@ -28,7 +28,7 @@ pub fn ripgrep_path() -> Option<&'static Path> {
     RG.get_or_init(|| {
         if let Some(explicit) = std::env::var_os("CURSOR_RIPGREP_PATH") {
             let path = PathBuf::from(explicit);
-            if path.is_file() {
+            if super::shell_env::executable(&path) {
                 return Some(path);
             }
         }
@@ -62,7 +62,7 @@ pub fn ripgrep_path() -> Option<&'static Path> {
         ] {
             candidates.push(PathBuf::from(bundled));
         }
-        candidates.into_iter().find(|path| path.is_file())
+        candidates.into_iter().find(|path| super::shell_env::executable(path))
     })
     .as_deref()
 }
@@ -184,13 +184,8 @@ pub fn run_shell_with_options(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> (String, String, i32) {
-    let mut process = Command::new("/bin/sh");
-    process
-        .arg("-lc")
-        .arg(command)
-        .current_dir(workspace)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut process = super::shell_env::command(command, workspace);
+    process.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

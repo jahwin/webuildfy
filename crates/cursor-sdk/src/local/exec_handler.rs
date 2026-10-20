@@ -6,16 +6,13 @@ use std::time::Duration;
 use super::proto::*;
 use super::tools::{
     apply_edits, delete_path, glob_files, grep_workspace, list_directory, parse_edit_replacements,
-    read_file, resolve_in_workspace, run_shell_with_options, web_fetch, write_file,
+    read_file, run_shell_with_options, web_fetch, write_file,
 };
 use crate::error::SdkError;
 
 pub type ShellOutput<'a> = &'a dyn Fn(bool, &[u8]) -> Result<(), SdkError>;
 
 pub type SubagentRunner<'a> = &'a dyn Fn(&str) -> Result<String, String>;
-
-/// command, working directory, outside paths. `true` means the user approved the command.
-pub type OutsideApproval<'a> = &'a dyn Fn(&str, &str, &[String]) -> Result<bool, SdkError>;
 
 pub struct ExecHandlerContext<'a> {
     pub workspace: &'a Path,
@@ -25,7 +22,6 @@ pub struct ExecHandlerContext<'a> {
     pub subagent_runner: Option<SubagentRunner<'a>>,
     pub on_shell_output: Option<ShellOutput<'a>>,
     pub outside_commands: &'a [String],
-    pub approve_outside: Option<OutsideApproval<'a>>,
 }
 
 enum ShellPermission {
@@ -35,42 +31,51 @@ enum ShellPermission {
 
 impl ExecHandlerContext<'_> {
     fn path(&self, path: &str) -> Result<String, SdkError> {
-        if let Some(resources) = self.resources {
-            Ok(resources
-                .workspace
-                .resolve(path)?
-                .to_string_lossy()
-                .into_owned())
-        } else {
-            Ok(resolve_in_workspace(self.workspace, path)?
-                .to_string_lossy()
-                .into_owned())
-        }
+        let resolved = match self.resources {
+            Some(resources) => resources.workspace.resolve(path)?,
+            None => super::outside::materialize_path(self.workspace, path),
+        };
+        Ok(resolved.to_string_lossy().into_owned())
     }
     fn read_path(&self, path: &str) -> Result<String, SdkError> {
-        if let Some(r) = self.resources {
-            if let Ok(canonical) = Path::new(path).canonicalize() {
-                if canonical.starts_with(&r.sessions.directory) {
-                    return Ok(canonical.to_string_lossy().into_owned());
-                }
-            }
-        }
         self.path(path)
     }
     fn read_root<'a>(&'a self, path: &str) -> Result<&'a Path, SdkError> {
-        if let Some(r) = self.resources {
-            if Path::new(path).starts_with(&r.sessions.directory) {
-                return Ok(&r.sessions.directory);
-            }
-        }
         self.root(path)
     }
     fn root<'a>(&'a self, path: &str) -> Result<&'a Path, SdkError> {
-        if let Some(resources) = self.resources {
-            resources.workspace.root_for(Path::new(path))
-        } else {
-            Ok(self.workspace)
+        // Tool helpers still validate traversal against their root. This host
+        // allows filesystem-wide access; project roots remain context/policy.
+        match self.resources {
+            Some(resources) => resources.workspace.root_for(Path::new(path)),
+            None => Ok(Path::new("/")),
         }
+    }
+
+    fn file_action(&self, path: &str, names: &[&str]) -> Result<(), SdkError> {
+        if !super::outside::is_inside(&self.roots(), Path::new(path)) {
+            if let Some(name) = names
+                .iter()
+                .find(|name| self.outside_commands.iter().any(|listed| listed == **name))
+            {
+                return Err(SdkError::Agent(format!("Blocked by Outside project settings: {name} cannot operate outside the registered project roots. Do not retry through another tool.")));
+            }
+        }
+        Ok(())
+    }
+
+    fn write_permission(&self, path: &str) -> Result<(), SdkError> {
+        self.file_action(path, &["write"])?;
+        if !Path::new(path).exists() {
+            self.file_action(path, &["touch"])?;
+        }
+        if Path::new(path)
+            .parent()
+            .is_some_and(|parent| !parent.is_dir())
+        {
+            self.file_action(path, &["mkdir"])?;
+        }
+        Ok(())
     }
 
     fn roots(&self) -> Vec<PathBuf> {
@@ -101,29 +106,13 @@ impl ExecHandlerContext<'_> {
         super::context::encode_request_context(source)
     }
 
-    /// Listed commands may leave the project only after the coding agent window approves them.
-    /// Other shell commands keep their requested directory, including one outside the project.
+    /// The outside-command setting is a block list, independent of the
+    /// general interaction policy. Approval cannot override it.
     fn authorize_shell(&self, command: &str, raw_cwd: &str) -> Result<ShellPermission, SdkError> {
         let cwd = super::outside::materialize_path(self.workspace, raw_cwd);
-        let Some(hit) = super::outside::restricted_outside_use(
-            self.outside_commands,
-            command,
-            &cwd,
-            &self.roots(),
-        ) else {
-            return Ok(ShellPermission::Run(cwd));
-        };
-        let allowed = match self.approve_outside {
-            Some(approve) => approve(command, &cwd.to_string_lossy(), &hit.paths)?,
-            None => false,
-        };
-        if allowed {
-            Ok(ShellPermission::Run(cwd))
-        } else {
-            let names = hit.commands.join(", ");
-            Ok(ShellPermission::Declined(format!(
-                "Declined running {names} outside the project. Approve it in the coding agent window to let this command run."
-            )))
+        match super::outside::check_shell(self.outside_commands, command, &cwd, &self.roots()) {
+            Ok(()) => Ok(ShellPermission::Run(cwd)),
+            Err(error) => Ok(ShellPermission::Declined(error.to_string())),
         }
     }
 }
@@ -348,7 +337,10 @@ pub fn handle_exec_server_message(
             let path = ctx.path(&string(1))?;
             let content = string(2);
             path_hint = Some(path.clone());
-            result = match write_file(ctx.root(&path)?, &path, &content) {
+            result = match ctx
+                .write_permission(&path)
+                .and_then(|()| write_file(ctx.root(&path)?, &path, &content))
+            {
                 Ok(()) if kind == 48 => {
                     encode_pi_result(id, kind, "File written successfully.", false)
                 }
@@ -362,7 +354,10 @@ pub fn handle_exec_server_message(
             let path = ctx.path(&string(1))?;
             path_hint = Some(path.clone());
             let edits = parse_edit_replacements(inner);
-            result = match apply_edits(ctx.root(&path)?, &path, &edits) {
+            result = match ctx
+                .file_action(&path, &["edit", "write"])
+                .and_then(|()| apply_edits(ctx.root(&path)?, &path, &edits))
+            {
                 Ok(_) => encode_exec_client_pi_edit_result(id, "File edited successfully."),
                 Err(error) => encode_exec_client_pi_edit_error(id, &error.to_string()),
             };
@@ -371,7 +366,10 @@ pub fn handle_exec_server_message(
             name = "delete";
             let path = ctx.path(&string(1))?;
             path_hint = Some(path.clone());
-            result = match delete_path(ctx.root(&path)?, &path) {
+            result = match ctx
+                .file_action(&path, &["rm", "unlink", "delete"])
+                .and_then(|()| delete_path(ctx.root(&path)?, &path))
+            {
                 Ok((prev, size)) => encode_exec_client_delete_result(id, &path, &prev, size),
                 Err(error) => encode_exec_client_delete_error(id, &error.to_string()),
             };
@@ -553,7 +551,14 @@ pub fn handle_exec_server_message(
                 .resources
                 .ok_or_else(|| SdkError::Agent("Background sessions unavailable".into()))?;
             let shell = integer(1).unwrap_or(0) as u32;
-            let result = match r.sessions.write(shell, &string(2)) {
+            let chars = string(2);
+            let result = match super::outside::check_stdin(
+                ctx.outside_commands,
+                &chars,
+                &ctx.roots(),
+            )
+            .and_then(|()| r.sessions.write(shell, &chars))
+            {
                 Ok(before) => {
                     serde_json::json!({"success":{"shellId":shell,"terminalFileLengthBeforeInputWritten":before}})
                 }
@@ -684,7 +689,6 @@ mod tests {
             subagent_runner: None,
             on_shell_output: None,
             outside_commands: &[],
-            approve_outside: None,
         };
         let cases = [
             (
@@ -747,7 +751,6 @@ mod tests {
             subagent_runner: None,
             on_shell_output: None,
             outside_commands: &[],
-            approve_outside: None,
         };
         let request = encode_message_field(999, &[]);
         assert!(handle_exec_server_message(&context, &request)
@@ -780,7 +783,6 @@ mod tests {
             subagent_runner: None,
             on_shell_output: None,
             outside_commands: &[],
-            approve_outside: None,
         };
 
         let request = concat_fields(&[
@@ -832,23 +834,15 @@ mod tests {
     }
 
     #[test]
-    fn listed_outside_commands_do_not_run_until_approved() {
+    fn outside_access_is_allowed_but_listed_commands_and_equivalent_tools_are_blocked() {
         let root = std::env::temp_dir().join(format!("cursor-outside-{}", uuid::Uuid::new_v4()));
-        let outside =
-            std::env::temp_dir().join(format!("cursor-outside-target-{}", uuid::Uuid::new_v4()));
+        let outside = root.with_extension("outside");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let marker = outside.join("keep.txt");
         std::fs::write(&marker, "keep").unwrap();
         let cancel = AtomicBool::new(false);
         let restricted = vec!["rm".to_string(), "mkdir".to_string()];
-        let asked = AtomicBool::new(false);
-        let approve = |command: &str, _cwd: &str, paths: &[String]| {
-            assert!(command.contains("rm"));
-            assert!(!paths.is_empty());
-            asked.store(true, std::sync::atomic::Ordering::Relaxed);
-            Ok(false)
-        };
         let context = ExecHandlerContext {
             workspace: &root,
             resources: None,
@@ -857,36 +851,70 @@ mod tests {
             subagent_runner: None,
             on_shell_output: None,
             outside_commands: &restricted,
-            approve_outside: Some(&approve),
         };
-        let command = format!("rm {}", marker.display());
-        let request = concat_fields(&[
-            encode_uint32_field_always(1, 7),
-            encode_message_field(
+        let request = |kind, args: Vec<u8>| {
+            concat_fields(&[
+                encode_uint32_field_always(1, 7),
+                encode_message_field(kind, &args),
+            ])
+        };
+        let command = format!(
+            "rm {}",
+            super::super::shell_env::quote(&marker.to_string_lossy())
+        );
+        let dispatch =
+            handle_exec_server_message(&context, &request(2, encode_string_field(1, &command)))
+                .unwrap();
+        let reply =
+            super::super::wire::decode("AgentClientMessage", &dispatch.responses[0]).unwrap();
+        assert!(reply
+            .to_string()
+            .contains("Blocked by Outside project settings"));
+        handle_exec_server_message(
+            &context,
+            &request(4, encode_string_field(1, &marker.to_string_lossy())),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+        let dispatch = handle_exec_server_message(
+            &context,
+            &request(45, encode_string_field(1, &marker.to_string_lossy())),
+        )
+        .unwrap();
+        let reply =
+            super::super::wire::decode("AgentClientMessage", &dispatch.responses[0]).unwrap();
+        assert!(reply.to_string().contains("keep"));
+        let write = |path: &Path| {
+            request(
+                48,
+                concat_fields(&[
+                    encode_string_field(1, &path.to_string_lossy()),
+                    encode_string_field(2, "updated"),
+                ]),
+            )
+        };
+        handle_exec_server_message(&context, &write(&marker)).unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "updated");
+        let nested = outside.join("new-dir/file.txt");
+        handle_exec_server_message(&context, &write(&nested)).unwrap();
+        assert!(!nested.parent().unwrap().exists());
+        let allowed = outside.join("allowed.txt");
+        let command = format!(
+            "printf allowed > {}",
+            super::super::shell_env::quote(&allowed.to_string_lossy())
+        );
+        handle_exec_server_message(
+            &context,
+            &request(
                 2,
-                &concat_fields(&[
+                concat_fields(&[
                     encode_string_field(1, &command),
-                    encode_string_field(2, &root.to_string_lossy()),
+                    encode_string_field(2, &outside.to_string_lossy()),
                 ]),
             ),
-        ]);
-        handle_exec_server_message(&context, &request).unwrap();
-        assert!(asked.load(std::sync::atomic::Ordering::Relaxed));
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
-
-        let allow = |_: &str, _: &str, _: &[String]| Ok(true);
-        let context = ExecHandlerContext {
-            approve_outside: Some(&allow),
-            ..context
-        };
-        let created = outside.join("made");
-        let command = format!("mkdir {}", created.display());
-        let request = concat_fields(&[
-            encode_uint32_field_always(1, 8),
-            encode_message_field(2, &encode_string_field(1, &command)),
-        ]);
-        handle_exec_server_message(&context, &request).unwrap();
-        assert!(created.is_dir());
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(allowed).unwrap(), "allowed");
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
     }

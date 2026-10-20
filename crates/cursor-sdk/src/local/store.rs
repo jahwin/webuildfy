@@ -36,7 +36,9 @@ pub fn private_write(path: &Path, value: &Value) -> Result<(), SdkError> {
     }
     let result = (|| {
         let mut f = options.open(&temp)?;
-        serde_json::to_writer(&mut f, value)?;
+        // Serialize before touching the file instead of issuing a write for
+        // every JSON token. Keep the same atomic replacement and durability.
+        f.write_all(&serde_json::to_vec(value)?)?;
         f.sync_all()?;
         std::fs::rename(&temp, path)?;
         Ok::<_, SdkError>(())
@@ -161,6 +163,15 @@ impl Store {
         row.push(b'\n');
         file.write_all(&row)?;
         file.flush()?;
+        // Text deltas, tool progress and heartbeats only affect the journal.
+        // Rewriting and syncing an identical snapshot for every frame stalls
+        // live delivery and all other runs sharing this store's lock.
+        if event.pointer("/sdkMessage/usage").is_none()
+            && event.get("result").is_none()
+            && event.get("error").is_none()
+        {
+            return Ok(());
+        }
         let mut snapshot = self.get("runs", id)?;
         if let Some(usage) = event.pointer("/sdkMessage/usage") {
             snapshot["usage"] = usage.clone();
@@ -340,6 +351,57 @@ pub fn message_text(message: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_is_journaled_without_replacing_the_snapshot() {
+        let root = std::env::temp_dir().join(format!("cursor-progress-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(root.clone());
+        store
+            .put(
+                "runs",
+                "run-progress",
+                &json!({"id":"run-progress", "status":"running", "createdAt":1}),
+            )
+            .unwrap();
+        let path = store.path("runs", "run-progress").unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        for offset in 0..100 {
+            store.append("run-progress", &json!({"offset":offset, "sdkMessage":{"type":"assistant", "message":{"text":"incremental text"}}})).unwrap();
+        }
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(before.ino(), after.ino());
+            assert_eq!(after.mode() & 0o777, 0o600);
+        }
+        store
+            .append(
+                "run-progress",
+                &json!({"sdkMessage":{"usage":{"inputTokens":123}}}),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get("runs", "run-progress").unwrap()["usage"]["inputTokens"],
+            123
+        );
+        store
+            .append("run-progress", &json!({"error":{"message":"interrupted"}}))
+            .unwrap();
+        assert_eq!(
+            store.get("runs", "run-progress").unwrap()["status"],
+            "error"
+        );
+        drop(store);
+        let reloaded = Store::new(root.clone());
+        assert_eq!(reloaded.events("run-progress").unwrap().len(), 102);
+        assert_eq!(
+            reloaded.get("runs", "run-progress").unwrap()["error"]["message"],
+            "interrupted"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn journal_and_conversation_search_survive_a_store_reload() {
         let root = std::env::temp_dir().join(format!("cursor-store-{}", uuid::Uuid::new_v4()));

@@ -40,7 +40,7 @@ pub struct LocalAgentOptions {
     pub interaction_policy: Option<String>,
     #[serde(default, rename = "webFetch", skip_serializing_if = "Option::is_none")]
     pub web_fetch: Option<String>,
-    /// Comma-separated commands that must be approved before they run outside the project.
+    /// Comma-separated commands blocked outside the project, regardless of approval policy.
     #[serde(
         default,
         rename = "outsideCommands",

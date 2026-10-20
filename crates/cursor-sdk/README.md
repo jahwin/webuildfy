@@ -9,7 +9,7 @@ partial port of the overall SDK; the supported surface is listed below.
 
 | Area | Implementation |
 | --- | --- |
-| Workspaces | One primary `local.cwd`, plus `local.dirs`; canonical roots are deduplicated, included in request context, and enforced for file tools and shell working directories. Legacy single-element cwd arrays remain accepted. |
+| Workspaces | One primary `local.cwd`, plus `local.dirs`; canonical roots are deduplicated and included in request context. File tools and shell working directories may access outside paths; `outsideCommands` blocks configured commands there (default `rm, mkdir`). Legacy single-element cwd arrays remain accepted. |
 | Models | `{id, params: [{id, value}]}` at creation, resume, and send; sent as `RequestedModel` alongside model details. The model catalog determines valid parameter names/values. |
 | Tool selection | SDK `tools` and `disallowedTools`, including public/protobuf names and shell/MCP capability groups, are translated into the upstream headers. These filters do not implement an otherwise unavailable tool. |
 | Images | `UserMessage.images` supports base64 data with MIME type or HTTP(S) URLs; input is validated and bounded. PNG, JPEG, GIF and WebP bytes become inline `SelectedImage` protobuf messages. Preview captures in the macOS app are sent as image bytes. |
@@ -17,7 +17,7 @@ partial port of the overall SDK; the supported surface is listed below.
 | Transport recovery | Local tasks share a process-wide HTTP connection pool and TLS state, reusing healthy connections between turns and replacing closed connections as needed. Each task still has its own bidi channel and sequence numbers. Connection activity is emitted initially and during recovery. Sequenced RunPoll provides replay deduplication and bounded reconnection. Sequence gaps resume the latest checkpoint with a fresh channel and the same logical run id; completed exec replies are reused by stable exec id. Cloud SSE resumes from the last complete event ID. |
 | File tools | Read/write/edit/delete, directory listing, grep and find, classic and Pi reply formats, correlation ids, explicit exec stream close, and run/tool heartbeats. |
 | Shell sessions | Foreground execution, background spawn, stdin writes, output snapshots/log files, force-background, process-group termination, and cleanup on agent close. A detached Rust supervisor retains real Unix PTYs across host process exit/relaunch. Stdin, stdout and stderr are terminals; stderr has a separate PTY and capture. Snapshots expose separate streams plus combined output, byte cursors, log paths, PID and exit status. Foreground output events arrive while commands run. Resize is supported. |
-| Approvals | `approve`, `deny`, or `ask`; Ask gates local tools before execution. All known interaction query/response schemas are available, with structured questions, option selection, free text, approval/rejection, cancellation and single-use responses. The native panel displays action approvals and questions. |
+| Approvals | `approve`, `deny`, or `ask`; Ask gates local tools before execution. Outside-project command restrictions apply independently and cannot be approved away. All known interaction query/response schemas are available, with structured questions, option selection, free text, approval/rejection, cancellation and single-use responses. The native panel displays action approvals and questions. |
 | Agent APIs | Create, resume with updated options, close, reload, get, list/paginate, archive, unarchive, delete and list messages. Closing releases resources and preserves history; delete removes history, events, shell logs and checkpoints. |
 | Run APIs | Stable run handles, snapshots, wait, cancel, list/paginate, conversation history, durable events, replay from an exclusive event offset, and `steer(text)`. Steering follows server queued/delivered/rejected acknowledgements; the app has a Steer button for the selected running task. |
 | Conversation search | Searches recorded user/assistant conversation text in this workspace's durable store; returns conversation ids, titles, timestamps and snippets. It never substitutes a filesystem search. |
@@ -146,3 +146,85 @@ node scripts/generate-cursor-wire-fixtures.cjs
 
 `CURSOR_SDK_TRACE=1` logs phase timings and protocol field numbers without credentials or raw request
 bodies. Upstream internal protobuf endpoints should be rechecked when upgrading.
+
+## Local latency and project context
+
+Each turn starts with rules, skills, Git state, and a compact `projectLayouts`
+map. Package manifests, documentation, and common entry files are prioritized.
+The map uses ripgrep's ignore rules, excludes dependency/build directories, and
+does not follow directory symlinks. It sends names rather than source contents;
+the agent still reads relevant code before editing. Without ripgrep, the map
+falls back to top-level regular files. Layouts are explicitly partial: up to
+256 nodes, 16 KiB of path/name bytes across roots, and depth 12. Each root's
+scan has a one-second timeout and a 1 MiB output limit.
+
+Rule discovery, Git state, and layout discovery overlap. Independent Git
+queries overlap too, as does authentication with context construction.
+Concurrent requests for the same context share one build. The existing
+two-second cache lifetime bounds staleness; primary directory and all workspace
+roots are included in its key. Source contents are not cached by this map.
+
+Streaming events remain in the replay journal. Only usage, result, or error
+events rewrite the durable run snapshot, avoiding an unchanged JSON rewrite and
+filesystem sync per text/progress frame. Snapshot replacements remain atomic
+and synchronized. Sleeping heartbeat workers wake immediately at completion.
+The existing 16-request append pipeline, sequence ordering, retry behavior,
+approval checks, and tool cancellation remain in place.
+
+Run the reproducible local benchmark (1,000 source files across 20 packages and
+1,000 recorded stream events) without credentials or inference calls:
+
+```sh
+cargo test -p cursor-sdk --lib benchmark_context_and_event_recording -- --ignored --nocapture
+```
+
+It reports uncached context construction, cached lookup, encoded context size,
+and event recording time. These measure local overhead; model inference and
+network latency still determine much of the time taken by a real coding task.
+
+On the development Mac, medians of three debug-build runs against `4070984`
+using the same benchmark fixture were:
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Uncached context construction | 91.2 ms | 29.5 ms |
+| Record 1,000 progress events | 6,887 ms | 49.1 ms |
+| Cached context lookup | 1.49 µs | 3.57 µs |
+| Encoded context | 12,340 bytes | 19,152 bytes |
+
+The larger context includes the project map; cached lookup now also coordinates
+concurrent builds. Timings vary with disk, project size, and host load.
+
+## Outside-project access and shell tools
+
+The coding agent can read, search, edit files, and run commands outside the
+registered project roots when needed for the user's request. Roots still scope
+project context, Git discovery, and checkpoints; external edits are not covered
+by the project's restore checkpoints.
+
+Settings → Coding Agent → Outside project lists commands **blocked** outside
+those roots, regardless of the general approval policy. A blank list keeps
+`rm, mkdir`. The executor checks explicit paths (including symlinks), working
+directories, common wrappers, shell `-c` scripts, and command substitutions.
+Unresolved targets for listed commands are refused; use explicit paths instead.
+Direct file deletion also respects `rm`/`unlink`/`delete`. File tools cannot
+create outside directories when `mkdir` is listed. Persistent stdin is checked
+conservatively because a program may have changed its own working directory.
+These are application-level checks, not an OS sandbox: arbitrary scripts and
+interpreters are not fully analyzed. The agent is explicitly instructed not to
+circumvent restrictions using equivalent operations or other tools.
+
+The desktop agent inherits the terminal's discovered tool paths (including
+Homebrew, Cargo, and Node managers). Both foreground and persistent shell
+commands use non-interactive `/bin/sh -c` with an augmented PATH; login profiles
+cannot replace that PATH on each command. The SDK's discovered ripgrep directory
+is included, including a bundled ripgrep or `CURSOR_RIPGREP_PATH`. Persistent
+commands also apply PATH after startup for compatibility with an already-running
+older supervisor. Missing ripgrep is reported in model context with grep/find
+fallback guidance; the runtime does not install software automatically.
+
+Context reports the actual execution shell, OS, and architecture, and explains
+macOS/BSD command differences rather than advertising the user's login shell
+while running a different one. `tests/outside_shell.rs` exercises a minimal GUI
+PATH, external cwd, blocked external deletion, and permitted project commands
+through real PTY sessions without inference calls.

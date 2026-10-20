@@ -82,7 +82,7 @@ impl Sessions {
         background: bool,
     ) -> Result<u32, SdkError> {
         let v = self.request(
-            json!({"op":"spawn","command":command,"cwd":cwd,"tool":tool,"background":background}),
+            json!({"op":"spawn","command":super::shell_env::session_command(command),"displayCommand":command,"cwd":cwd,"tool":tool,"background":background}),
             true,
         )?;
         v.as_u64()

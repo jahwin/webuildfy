@@ -378,7 +378,7 @@ struct SettingsPageView: View {
                         placeholder: "rm, mkdir",
                         isSecure: false
                     )
-                    Text("Commands in this list cannot run outside the project until you approve them in the coding agent window. Separate names with commas, for example rm, mkdir, mv. Leave blank to use rm and mkdir.")
+                    Text("The agent can work outside the project, but commands in this list are blocked there. Delete tools also respect rm, and file writes cannot create outside folders when mkdir is listed. Separate names with commas, for example rm, mkdir, mv. Leave blank to use rm and mkdir.")
                         .font(.system(size: 11))
                         .foregroundStyle(Color.white.opacity(0.42))
                 }

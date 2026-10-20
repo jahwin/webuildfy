@@ -439,19 +439,20 @@ impl LocalPlatform {
             "SpawnShellSession" => {
                 let record = self.agent_record(id)?;
                 let workspace = self.validate_options(&record.defaults)?;
-                let cwd = body["cwd"]
+                let cwd = super::outside::materialize_path(
+                    &workspace.primary,
+                    body["cwd"].as_str().unwrap_or("."),
+                );
+                let command = body["command"]
                     .as_str()
-                    .map(|p| workspace.resolve(p))
-                    .transpose()?
-                    .unwrap_or(workspace.primary);
-                let shell = record.sessions.spawn(
-                    body["command"]
-                        .as_str()
-                        .ok_or_else(|| SdkError::Configuration("command is required".into()))?,
+                    .ok_or_else(|| SdkError::Configuration("command is required".into()))?;
+                super::outside::check_shell(
+                    &outside_commands_from_options(&record.defaults),
+                    command,
                     &cwd,
-                    "host",
-                    true,
+                    &workspace.roots,
                 )?;
+                let shell = record.sessions.spawn(command, &cwd, "host", true)?;
                 record.sessions.snapshot(shell)
             }
             "ListShellSessions" => Ok(json!({"items":self.agent_record(id)?.sessions.list()?})),
@@ -460,7 +461,14 @@ impl LocalPlatform {
                 .sessions
                 .snapshot(body["shellId"].as_u64().unwrap_or(0) as u32),
             "WriteShellStdin" => {
-                let n = self.agent_record(id)?.sessions.write(
+                let record = self.agent_record(id)?;
+                let workspace = self.validate_options(&record.defaults)?;
+                super::outside::check_stdin(
+                    &outside_commands_from_options(&record.defaults),
+                    body["chars"].as_str().unwrap_or(""),
+                    &workspace.roots,
+                )?;
+                let n = record.sessions.write(
                     body["shellId"].as_u64().unwrap_or(0) as u32,
                     body["chars"].as_str().unwrap_or(""),
                 )?;

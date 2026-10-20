@@ -94,6 +94,30 @@ pub(crate) fn trace(message: impl FnOnce() -> String) {
     }
 }
 
+/// Wake sleeping background workers immediately when their owner finishes.
+/// A latched flag also handles completion before the worker starts waiting.
+#[derive(Default)]
+struct StopSignal {
+    stopped: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl StopSignal {
+    fn stop(&self) {
+        *self.stopped.lock().expect("worker stop") = true;
+        self.wake.notify_all();
+    }
+
+    fn wait(&self, duration: Duration) -> bool {
+        let stopped = self.stopped.lock().expect("worker stop");
+        *self
+            .wake
+            .wait_timeout_while(stopped, duration, |stopped| !*stopped)
+            .expect("worker wait")
+            .0
+    }
+}
+
 pub type CheckpointCallback = Arc<dyn Fn(CheckpointState) -> Result<(), SdkError> + Send + Sync>;
 
 #[derive(Default)]
@@ -1093,21 +1117,38 @@ fn run_agent_turn_inner(
     // so the model knows the project before its first step. The server may
     // also ask again through the request-context exec (see exec_handler).
     let phase = Instant::now();
-    let request_context = super::context::encode_request_context(super::context::ContextSource {
-        roots: &config.options.workspace.roots,
-        primary: &config.options.workspace.primary,
-        terminals: Some(&config.options.sessions.directory),
-        project: Some(&config.options.store.directory),
-    })?;
+    let (request_context, access_token) = thread::scope(|scope| {
+        let auth = scope.spawn(|| resolve_access_token(config.api_key));
+        let context = super::context::encode_request_context(super::context::ContextSource {
+            roots: &config.options.workspace.roots,
+            primary: &config.options.workspace.primary,
+            terminals: Some(&config.options.sessions.directory),
+            project: Some(&config.options.store.directory),
+        });
+        (context, auth.join().expect("access token worker"))
+    });
+    let request_context = request_context?;
+    let access_token = access_token?;
     trace(|| {
         format!(
-            "turn start: request context built in {:?} ({} bytes, resume={resume})",
+            "turn start: request context and authentication ready in {:?} ({} bytes, resume={resume})",
             phase.elapsed(),
             request_context.len()
         )
     });
     let mut message = json!({"text": config.prompt, "messageId": message_id, "mode": if config.options.mode == "plan" {3} else {AGENT_MODE_AGENT}});
     message["selectedContext"] = config.options.selected_context.clone();
+    let selected = message["selectedContext"]
+        .as_object_mut()
+        .ok_or_else(|| SdkError::Configuration("Selected context must be an object".into()))?;
+    let extra = selected
+        .entry("extraContext")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| SdkError::Configuration("extraContext must be an array".into()))?;
+    extra.push(json!(super::shell_env::guidance(
+        &config.options.outside_commands
+    )));
     let user_message = super::wire::encode("UserMessage", &message)?;
     let user_message_action = encode_user_message_action(&user_message, &request_context);
     let conversation_action = if resume {
@@ -1141,9 +1182,6 @@ fn run_agent_turn_inner(
     run_request.extend(super::proto::encode_string_field(25, server_run_id));
     let message_body = encode_agent_client_message(&run_request);
 
-    let phase = Instant::now();
-    let access_token = resolve_access_token(config.api_key)?;
-    trace(|| format!("access token ready in {:?}", phase.elapsed()));
     let mut headers = build_headers(&access_token, &request_id);
     headers.extend(super::wire::tool_headers(&config.options.tool_options)?);
     let transport = transport();
@@ -1184,22 +1222,12 @@ fn run_agent_turn_inner(
         .map(|c| c.blob_store.clone())
         .unwrap_or_default();
     let mut final_text = String::new();
-    let heartbeat_stop = Arc::new(AtomicBool::new(false));
+    let heartbeat_stop = Arc::new(StopSignal::default());
     let heartbeat_bus = Arc::clone(&append_bus);
     let heartbeat_flag = Arc::clone(&heartbeat_stop);
     let heartbeat_thread = thread::spawn(move || {
         let mut id = 1u32;
-        while !heartbeat_flag.load(Ordering::Relaxed) {
-            let slices = (HEARTBEAT_INTERVAL.as_millis() / 200).max(1) as u32;
-            for _ in 0..slices {
-                if heartbeat_flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(200));
-            }
-            if heartbeat_flag.load(Ordering::Relaxed) {
-                break;
-            }
+        while !heartbeat_flag.wait(HEARTBEAT_INTERVAL) {
             let heartbeat = encode_agent_client_heartbeat(id);
             id = id.wrapping_add(1);
             if let Err(error) = heartbeat_bus.append(&heartbeat) {
@@ -1209,12 +1237,12 @@ fn run_agent_turn_inner(
         }
     });
     struct HeartbeatGuard {
-        stop: Arc<AtomicBool>,
+        stop: Arc<StopSignal>,
         handle: Option<thread::JoinHandle<()>>,
     }
     impl Drop for HeartbeatGuard {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
+            self.stop.stop();
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
@@ -1304,39 +1332,36 @@ fn run_agent_turn_inner(
                 .find(|field| field.field_number == 1)
                 .and_then(|field| field.varint_value)
                 .unwrap_or(0) as u32;
-            let exec_done = Arc::new(AtomicBool::new(false));
+            let exec_done = Arc::new(StopSignal::default());
             let heartbeat_done = Arc::clone(&exec_done);
             let heartbeat_bus = Arc::clone(&bus);
             let child_cancel = Arc::clone(&cancel);
-            let heartbeat = thread::spawn(move || {
-                while !heartbeat_done.load(Ordering::Relaxed) {
-                    for _ in 0..15 {
-                        if parent_cancel.load(Ordering::Relaxed) {
-                            child_cancel.store(true, Ordering::Relaxed);
-                        }
-                        if heartbeat_done.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(200));
+            let heartbeat = thread::spawn(move || loop {
+                for _ in 0..15 {
+                    if parent_cancel.load(Ordering::Relaxed) {
+                        child_cancel.store(true, Ordering::Relaxed);
                     }
-                    if let Err(error) =
-                        heartbeat_bus.append(&super::proto::encode_exec_control(id, 3, None))
-                    {
-                        *heartbeat_bus
-                            .failure
-                            .lock()
-                            .expect("exec heartbeat failure") = Some(error.to_string());
+                    if heartbeat_done.wait(Duration::from_millis(200)) {
                         return;
                     }
                 }
+                if let Err(error) =
+                    heartbeat_bus.append(&super::proto::encode_exec_control(id, 3, None))
+                {
+                    *heartbeat_bus
+                        .failure
+                        .lock()
+                        .expect("exec heartbeat failure") = Some(error.to_string());
+                    return;
+                }
             });
             struct ExecHeartbeat {
-                done: Arc<AtomicBool>,
+                done: Arc<StopSignal>,
                 thread: Option<thread::JoinHandle<()>>,
             }
             impl Drop for ExecHeartbeat {
                 fn drop(&mut self) {
-                    self.done.store(true, Ordering::Relaxed);
+                    self.done.stop();
                     if let Some(handle) = self.thread.take() {
                         let _ = handle.join();
                     }
@@ -1391,31 +1416,6 @@ fn run_agent_turn_inner(
                 }
                 interaction_tx.send(json!({"sdkMessage":{"type":"shell_output","call_id":call_id,"stream":if stderr {"stderr"}else{"stdout"},"text":text}})).map_err(|_|SdkError::Agent("Shell output stream closed".into()))
             };
-            let approval_tx = interaction_tx.clone();
-            let approval_options = Arc::clone(&options);
-            let approval_cancel = Arc::clone(&owned.cancel);
-            let approve_outside = move |command: &str, cwd: &str, paths: &[String]| {
-                let listed = paths.join("\n");
-                let payload = json!({
-                    "title": "Run this command outside the project?",
-                    "command": command,
-                    "workingDirectory": cwd,
-                    "outsidePaths": paths,
-                    "detail": format!("This command is on your list of commands that cannot run outside the project until you approve it.\n{listed}"),
-                });
-                let decision = approval_options.approvals.request(
-                    &approval_options.run_id,
-                    "tool",
-                    payload,
-                    &approval_cancel,
-                    &mut |event| {
-                        approval_tx
-                            .send(event)
-                            .map_err(|_| SdkError::Agent("Approval stream closed".into()))
-                    },
-                )?;
-                Ok(decision["approved"].as_bool().unwrap_or(false))
-            };
             let exec_ctx = ExecHandlerContext {
                 workspace: &workspace,
                 resources: Some(&options),
@@ -1424,7 +1424,6 @@ fn run_agent_turn_inner(
                 subagent_runner: Some(&runner),
                 on_shell_output: Some(&shell_output),
                 outside_commands: &options.outside_commands,
-                approve_outside: Some(&approve_outside),
             };
             let exec_id = super::proto::first_string_field(&bytes, 15).unwrap_or_default();
             let replayed = !exec_id.is_empty()
@@ -1946,6 +1945,21 @@ fn save_checkpoint(
 mod tests {
     use super::super::proto::*;
     use super::*;
+
+    #[test]
+    fn heartbeat_shutdown_wakes_waiters_and_latches_early_completion() {
+        let stop = Arc::new(StopSignal::default());
+        let (tx, rx) = mpsc::channel();
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            tx.send(worker_stop.wait(Duration::from_secs(30))).unwrap();
+        });
+        stop.stop();
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        worker.join().unwrap();
+        assert!(stop.wait(Duration::from_secs(30)));
+        assert!(!StopSignal::default().wait(Duration::from_millis(1)));
+    }
 
     fn http_request(socket: &mut std::net::TcpStream) -> Vec<u8> {
         use std::io::{BufRead, BufReader};

@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{fs::PermissionsExt, net::UnixListener, process::CommandExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
@@ -134,10 +134,8 @@ impl Service {
             .ok_or_else(|| SdkError::Agent("Shell IDs exhausted".into()))?;
         let (master, slave) = pty()?;
         let (error_master, error_slave) = pty()?;
-        let mut process = Command::new("/bin/sh");
+        let mut process = super::shell_env::command(command, &cwd);
         process
-            .args(["-lc", command])
-            .current_dir(&cwd)
             .env("TERM", "xterm-256color")
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave))
@@ -194,7 +192,7 @@ impl Service {
                 error_terminal: error_master,
                 output,
                 drained,
-                command: command.into(),
+                command: b["displayCommand"].as_str().unwrap_or(command).into(),
                 cwd,
                 tool: b["tool"].as_str().unwrap_or("").into(),
                 background: AtomicBool::new(b["background"] == true),

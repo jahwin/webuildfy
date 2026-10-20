@@ -1,4 +1,3 @@
-use super::tools::resolve_in_workspace;
 use crate::error::SdkError;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -58,27 +57,18 @@ impl Workspace {
             roots,
         })
     }
+    /// Roots describe the project; outside-command policy is enforced by the
+    /// executor rather than by rejecting every external path here.
     pub fn resolve(&self, path: &str) -> Result<PathBuf, SdkError> {
-        let candidate = if Path::new(path).is_absolute() {
-            PathBuf::from(path)
-        } else {
-            self.primary.join(path)
-        };
-        for root in &self.roots {
-            if let Ok(path) = resolve_in_workspace(root, &candidate.to_string_lossy()) {
-                return Ok(path);
-            }
-        }
-        Err(SdkError::Agent(format!(
-            "Path is outside the registered workspace roots: {path}"
-        )))
+        Ok(super::outside::materialize_path(&self.primary, path))
     }
     pub fn root_for(&self, path: &Path) -> Result<&Path, SdkError> {
-        self.roots
+        Ok(self
+            .roots
             .iter()
             .find(|root| path.starts_with(root))
             .map(PathBuf::as_path)
-            .ok_or_else(|| SdkError::Agent("Path is outside workspace roots".into()))
+            .unwrap_or(Path::new("/")))
     }
 }
 #[cfg(test)]
@@ -86,7 +76,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn multiple_roots_are_canonicalized_deduplicated_and_enforced() {
+    fn multiple_roots_are_canonicalized_and_outside_paths_are_resolved() {
         let temp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let a = temp.join("a");
         let b = temp.join("b");
@@ -98,7 +88,11 @@ mod tests {
         assert!(workspace
             .resolve(&b.join("new.txt").to_string_lossy())
             .is_ok());
-        assert!(workspace.resolve("../../escape.txt").is_err());
+        assert!(workspace.resolve("../../escape.txt").unwrap().is_absolute());
+        assert_eq!(
+            workspace.root_for(Path::new("/outside/file")).unwrap(),
+            Path::new("/")
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 }

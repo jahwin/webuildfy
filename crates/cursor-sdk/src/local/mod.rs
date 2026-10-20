@@ -7,6 +7,7 @@ mod outside;
 mod platform;
 mod policy;
 mod proto;
+mod project_layout;
 mod tools;
 
 pub use checkpoint::{CheckpointState, CheckpointStore};
@@ -19,6 +20,7 @@ mod attachments;
 mod workspace;
 
 mod sessions;
+mod shell_env;
 mod store;
 
 #[cfg(unix)]
@@ -28,3 +30,6 @@ pub use shell_supervisor::serve as serve_shell_supervisor;
 mod replay;
 
 pub(crate) use attachments::cloud_message;
+
+#[cfg(test)]
+mod benchmarks;
