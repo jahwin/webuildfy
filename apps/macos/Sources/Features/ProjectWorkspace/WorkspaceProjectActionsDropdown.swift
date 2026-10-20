@@ -18,6 +18,17 @@ struct WorkspaceProjectActionsDropdown: View {
         viewModel.projectActions.filter(\.isRunning).count
     }
 
+    private var workspaceFolders: [ProjectWorkspaceMember] {
+        viewModel.project?.workspace?.projects ?? []
+    }
+
+    private var defaultWorkingDirectory: String {
+        guard let project = viewModel.project else { return "" }
+        return workspaceFolders.first(where: { $0.path == project.path })?.path
+            ?? workspaceFolders.first?.path
+            ?? project.path
+    }
+
     private let runningBadgeText = Color(red: 134 / 255, green: 239 / 255, blue: 172 / 255)
     private let runningBadgeBackground = Color(red: 34 / 255, green: 197 / 255, blue: 94 / 255).opacity(0.25)
 
@@ -39,7 +50,7 @@ struct WorkspaceProjectActionsDropdown: View {
             panel
                 .padding(6)
                 .onAppear {
-                    formWorkingDirectory = viewModel.project?.path ?? ""
+                    formWorkingDirectory = defaultWorkingDirectory
                     Task { await viewModel.reloadProjectActions() }
                 }
                 .onDisappear {
@@ -183,7 +194,14 @@ struct WorkspaceProjectActionsDropdown: View {
             TextField("Command (e.g. pnpm dev)", text: $formCommand)
             TextField("Preview URL (optional)", text: $formPreviewURL)
             if viewModel.project?.isWorkspace == true {
-                TextField("Working directory", text: $formWorkingDirectory)
+                Picker("Workspace folder", selection: $formWorkingDirectory) {
+                    ForEach(workspaceFolders) { folder in
+                        Text(folder.name)
+                            .tag(folder.path)
+                            .help(folder.path)
+                    }
+                }
+                .pickerStyle(.menu)
             }
             Toggle("Run on project open", isOn: $formRunOnStartup)
                 .toggleStyle(.switch)
@@ -223,7 +241,9 @@ struct WorkspaceProjectActionsDropdown: View {
         formName = action.name
         formCommand = action.command
         formPreviewURL = action.previewUrl ?? ""
-        formWorkingDirectory = action.workingDirectory ?? viewModel.project?.path ?? ""
+        formWorkingDirectory = workspaceFolders.contains(where: { $0.path == action.workingDirectory })
+            ? action.workingDirectory ?? defaultWorkingDirectory
+            : defaultWorkingDirectory
         formRunOnStartup = action.runOnStartup
         formRunOnClose = action.runOnClose
         formIsLongRunning = action.isLongRunning
@@ -233,7 +253,7 @@ struct WorkspaceProjectActionsDropdown: View {
         formName = ""
         formCommand = ""
         formPreviewURL = ""
-        formWorkingDirectory = viewModel.project?.path ?? ""
+        formWorkingDirectory = defaultWorkingDirectory
         formRunOnStartup = false
         formRunOnClose = false
         formIsLongRunning = true

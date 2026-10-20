@@ -42,6 +42,11 @@ struct ProjectWorkspacePageView: View {
         } message: {
             Text(viewModel.voiceError ?? "")
         }
+        .overlay {
+            if viewModel.isEndingSession {
+                endingSessionOverlay
+            }
+        }
     }
 
     private var workspaceContent: some View {
@@ -274,6 +279,21 @@ struct ProjectWorkspacePageView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var endingSessionOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+            VStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.regular)
+                    .tint(.white)
+                Text("Ending session...")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.82))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private var errorState: some View {
         VStack(spacing: 12) {
             Text(viewModel.error ?? "Project not found.")
@@ -306,6 +326,8 @@ struct ProjectWorkspacePageView: View {
 
     @MainActor
     private func endSession() {
+        guard !viewModel.isEndingSession else { return }
+        viewModel.isEndingSession = true
         Task {
             await viewModel.prepareEndSession()
             if let spaceId = viewModel.endSessionSpaceId() {

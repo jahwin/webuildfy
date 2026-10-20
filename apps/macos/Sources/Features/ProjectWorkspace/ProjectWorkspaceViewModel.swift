@@ -170,6 +170,8 @@ final class ProjectWorkspaceViewModel {
     var projectActionLogsActionId: Int?
     var projectActionsError: String?
     var isSavingProjectAction = false
+    /// True while close actions, voice, and the coding agent are shutting down.
+    var isEndingSession = false
 
     private var actionPreviewLoadedURL: [Int: String] = [:]
     /// Tabs whose current document loaded. Cleared when that server is started again.
@@ -1946,6 +1948,7 @@ final class ProjectWorkspaceViewModel {
 
     /// Close actions run first, then anything still running, then voice, then the coding agent.
     func prepareEndSession() async {
+        isEndingSession = true
         stopPreviewWatches()
         persistPreviewSession()
         webHost.releaseRunningContent()

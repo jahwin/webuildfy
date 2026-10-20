@@ -1031,16 +1031,26 @@ struct ProjectWorkspaceBottomBar: View {
             voiceControlsSlot
 
             Button(action: onEndSession) {
-                Label("End session", systemImage: "rectangle.portrait.and.arrow.right")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.65))
-                    .padding(.horizontal, 11)
-                    .frame(height: 34)
-                    .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.035)))
-                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(StarterTheme.cardBorder, lineWidth: 1))
+                HStack(spacing: 6) {
+                    if viewModel.isEndingSession {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(Color.white.opacity(0.72))
+                    } else {
+                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                    }
+                    Text(viewModel.isEndingSession ? "Ending..." : "End session")
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.65))
+                .padding(.horizontal, 11)
+                .frame(height: 34)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.035)))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(StarterTheme.cardBorder, lineWidth: 1))
             }
             .buttonStyle(.plain)
-            .help("End session and return to projects")
+            .disabled(viewModel.isEndingSession)
+            .help(viewModel.isEndingSession ? "Closing project actions" : "End session and return to projects")
         }
         .animation(nil, value: viewModel.voiceAgentStarted)
     }
