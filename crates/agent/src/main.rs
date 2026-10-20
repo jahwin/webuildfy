@@ -53,9 +53,9 @@ struct State {
     bridge: Option<Arc<Client>>,
     bridge_workspace: Option<String>,
     input_tokens: i64,
-    checkpoint_sessions: HashMap<String, checkpoints::CheckpointSession>,
     stop_requested: HashSet<String>,
     force_send: HashSet<i64>,
+    warm_generation: u64,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -76,9 +76,9 @@ fn main() {
         bridge: None,
         bridge_workspace: None,
         input_tokens: 0,
-        checkpoint_sessions: HashMap::new(),
         stop_requested: HashSet::new(),
         force_send: HashSet::new(),
+        warm_generation: 0,
     }));
 
     let stdin = std::io::stdin();
@@ -105,13 +105,25 @@ fn main() {
 fn handle_message(state: &Shared, message: Value) {
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     let cmd = message.get("cmd").and_then(Value::as_str).unwrap_or("");
-    if cmd == "steer" {
+    if cmd == "steer" || cmd == "run" {
         let state = Arc::clone(state);
-        std::thread::spawn(move || { let result=steer_task(&state,&message);match result {Ok(data)=>reply(&id,true,data,None),Err(error)=>reply(&id,false,Value::Null,Some(error))} });
+        let is_steer = cmd == "steer";
+        std::thread::spawn(move || {
+            let result = if is_steer {
+                steer_task(&state, &message)
+            } else {
+                run_task(&state, &message)
+            };
+            match result {
+                Ok(data) => reply(&id, true, data, None),
+                Err(error) => reply(&id, false, Value::Null, Some(error)),
+            }
+        });
         return;
     }
     let result = match cmd {
         "configure" => configure(state, &message),
+        "prepare" => prepare_session(state, &message),
         "interactionRespond" => interaction_respond(state,&message),
         "run" => run_task(state, &message),
         "stop" => stop_task(state, &message),
@@ -169,6 +181,41 @@ fn configure(state: &Shared, message: &Value) -> Result<Value, String> {
     Ok(json!({ "configured": true, "hasAgent": has_agent, "runs": runs }))
 }
 
+/// Connect the Cursor session in the background: bridge, agent, access token,
+/// project context and the host connection. A later task only sends its prompt.
+fn prepare_session(state: &Shared, message: &Value) -> Result<Value, String> {
+    configure(state, message)?;
+    let project_id = project_id_of(message.get("project"))?;
+    let api_key = state.lock().expect("coding agent state").api_key.clone();
+    if api_key.trim().is_empty() {
+        return Ok(json!({ "ready": false, "configured": true }));
+    }
+    let project = state
+        .lock()
+        .expect("coding agent state")
+        .projects
+        .get(&project_id)
+        .ok_or("Coding agent is not configured for this project.")?
+        .clone_project();
+    let (model, bridge) = {
+        let guard = state.lock().expect("coding agent state");
+        (
+            guard.model.clone(),
+            guard.bridge.clone().ok_or("Coding agent is unavailable".to_string())?,
+        )
+    };
+    let agent_id = ensure_ready(state, &bridge, project_id, &project, &api_key, &model)?;
+    start_keepalive(state, project_id);
+    let bridge_for_warm = Arc::clone(&bridge);
+    let agent_for_warm = agent_id.clone();
+    std::thread::spawn(move || {
+        let _ = bridge_for_warm.warm(&agent_for_warm);
+    });
+    Ok(json!({ "ready": true, "hasAgent": true, "agentId": agent_id }))
+}
+
+const START_HANDOFF: Duration = Duration::from_millis(300);
+
 fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
     let project_id = number_id(message.get("projectId"));
     let task = message.get("task").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -186,27 +233,72 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
         }
         (guard.api_key.clone(), guard.model.clone())
     };
-    if working_count(state, project_id) >= MAX_CONCURRENT_RUNS {
-        return Err(format!(
-            "Already running {MAX_CONCURRENT_RUNS} coding tasks. Stop one before starting another."
-        ));
+    let run_id = new_id();
+    let started_at = now_ms();
+    let handoff_started = Instant::now();
+    {
+        let mut guard = state.lock().expect("coding agent state");
+        if working_count_locked(&guard, project_id) >= MAX_CONCURRENT_RUNS {
+            return Err(format!(
+                "Already running {MAX_CONCURRENT_RUNS} coding tasks. Stop one before starting another."
+            ));
+        }
+        guard.runs.entry(project_id).or_default().push(RunRecord {
+            run_id: run_id.clone(),
+            sdk_run_id: None,
+            agent_id: String::new(),
+            ephemeral: false,
+            task: task.clone(),
+            status: "working".into(),
+            started_at,
+        });
+        prune_runs(&mut guard, project_id);
     }
+    broadcast_runs(state, project_id);
+    publish_ui(state, project_id, &run_id, "working", &task, vec![step("start", "Starting coding task", "in_progress")], None, "idle");
 
-    let bridge = ensure_bridge(state, project_id, &project, &api_key)?;
-    let (mut agent_id, ephemeral) = acquire_agent(state, &bridge, project_id, &project, &api_key, &model)?;
+    let bridge = match ensure_bridge(state, project_id, &project, &api_key) {
+        Ok(bridge) => bridge,
+        Err(error) => {
+            fail_start(state, project_id, &run_id, &task, &error);
+            return Err(error);
+        }
+    };
+    let (mut agent_id, ephemeral) = match acquire_agent(state, &bridge, project_id, &project, &api_key, &model) {
+        Ok(agent) => agent,
+        Err(error) => {
+            fail_start(state, project_id, &run_id, &task, &error);
+            return Err(error);
+        }
+    };
+    {
+        let mut guard = state.lock().expect("coding agent state");
+        if let Some(run) = guard.runs.get_mut(&project_id).and_then(|runs| runs.iter_mut().find(|run| run.run_id == run_id)) {
+            run.agent_id = agent_id.clone();
+            run.ephemeral = ephemeral;
+        }
+    }
     let prompt = prepare_task(
         &project,
         &task,
         message.get("contextItems").and_then(Value::as_array),
         message.get("previewUrl").and_then(Value::as_str),
     );
-    let images=task_images(message.get("contextItems").and_then(Value::as_array))?;
-    let checkpoint_session = match checkpoints::begin(&project.primary, &project.folders, &task) {
-        Ok(session) => Some(session),
+    let images = match task_images(message.get("contextItems").and_then(Value::as_array)) {
+        Ok(images) => images,
         Err(error) => {
-            eprintln!("checkpoint snapshot skipped: {error}");
-            None
+            release_busy(state, project_id, &agent_id, ephemeral, &bridge);
+            fail_start(state, project_id, &run_id, &task, &error);
+            return Err(error);
         }
+    };
+    // The before-snapshot runs beside the send. The model does not write on
+    // the accept path, and the snapshot is joined when the run finishes.
+    let checkpoint = {
+        let primary = project.primary.clone();
+        let folders = project.folders.clone();
+        let task_for_checkpoint = task.clone();
+        std::thread::spawn(move || checkpoints::begin(&primary, &folders, &task_for_checkpoint))
     };
     // A run ended by a stop is still "active" in the bridge store, so the
     // first send after a stop has to take over the agent.
@@ -214,41 +306,51 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
     let reader = match open_task_stream(state, &bridge, &agent_id, &prompt, &images, force) {
         Ok(reader) => reader,
         Err(error) if !ephemeral && session_expired(&error) => {
-            agent_id = renew_primary(state, &bridge, project_id, &project, &api_key, &model, Some(&agent_id))?;
-            match open_task_stream(state, &bridge, &agent_id, &prompt, &images, false) {
-                Ok(reader) => reader,
+            match renew_primary(state, &bridge, project_id, &project, &api_key, &model, Some(&agent_id)) {
+                Ok(new_id) => {
+                    agent_id = new_id;
+                    remember_run_agent(state, project_id, &run_id, &agent_id);
+                    match open_task_stream(state, &bridge, &agent_id, &prompt, &images, false) {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            release_busy(state, project_id, &agent_id, false, &bridge);
+                            fail_start(state, project_id, &run_id, &task, &error);
+                            return Err(error);
+                        }
+                    }
+                }
                 Err(error) => {
                     release_busy(state, project_id, &agent_id, false, &bridge);
+                    fail_start(state, project_id, &run_id, &task, &error);
                     return Err(error);
                 }
             }
         }
         Err(error) => {
             release_busy(state, project_id, &agent_id, ephemeral, &bridge);
+            fail_start(state, project_id, &run_id, &task, &error);
             return Err(error);
         }
     };
 
-    let run_id = new_id();
-    let started_at = now_ms();
-    {
-        let mut guard = state.lock().expect("coding agent state");
-        guard.runs.entry(project_id).or_default().push(RunRecord {
-            run_id: run_id.clone(),
-            sdk_run_id: None,
-            agent_id: agent_id.clone(),
-            ephemeral,
-            task: task.clone(),
-            status: "working".into(),
-            started_at,
-        });
-        prune_runs(&mut guard, project_id);
-        if let Some(session) = checkpoint_session {
-            guard.checkpoint_sessions.insert(run_id.clone(), session);
-        }
+    // Accepting the task is the whole start step. A project-open session makes
+    // this the first ~300ms; the model stream continues after it.
+    if handoff_started.elapsed() > START_HANDOFF {
+        eprintln!(
+            "coding task handoff took {:?} (budget {START_HANDOFF:?})",
+            handoff_started.elapsed()
+        );
     }
-    broadcast_runs(state, project_id);
-    publish_ui(state, project_id, &run_id, "working", &task, vec![step("start", "Starting coding task", "in_progress")], None, "idle");
+    publish_ui(
+        state,
+        project_id,
+        &run_id,
+        "working",
+        &task,
+        vec![step("start", "Starting coding task", "completed")],
+        None,
+        "idle",
+    );
 
     let state_for_run = Arc::clone(state);
     let bridge_for_run = Arc::clone(&bridge);
@@ -273,6 +375,7 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
             api_key_for_thread,
             model_for_thread,
             reader,
+            checkpoint,
         );
     });
 
@@ -282,6 +385,24 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
         "runId": run_id,
         "message": "Coding task started."
     }))
+}
+
+fn fail_start(state: &Shared, project_id: i64, run_id: &str, task: &str, message: &str) {
+    publish_ui(
+        state,
+        project_id,
+        run_id,
+        "idle",
+        task,
+        vec![
+            step("start", "Starting coding task", "completed"),
+            step("done", &trim_text(message, 180), "error"),
+        ],
+        Some(message),
+        "error",
+    );
+    finish_record(state, project_id, run_id);
+    broadcast_runs(state, project_id);
 }
 
 fn drive_run(
@@ -298,8 +419,10 @@ fn drive_run(
     api_key: String,
     model: String,
     mut reader: Box<dyn std::io::Read + Send>,
+    checkpoint: std::thread::JoinHandle<Result<checkpoints::CheckpointSession, String>>,
 ) {
     let mut items = vec![step("start", "Starting coding task", "completed")];
+    publish_ui(&state, project_id, &run_id, "working", &task, items.clone(), None, "idle");
     let mut renewed = false;
     let (summary, failed, cancelled) = loop {
         let outcome = consume_stream(&state, project_id, &run_id, &task, &mut items, &mut reader);
@@ -348,7 +471,14 @@ fn drive_run(
     finish_record(&state, project_id, &run_id);
     broadcast_runs(&state, project_id);
     publish_info(&state, project_id);
-    let checkpoint_session = state.lock().expect("coding agent state").checkpoint_sessions.remove(&run_id);
+    let checkpoint_session = match checkpoint.join() {
+        Ok(Ok(session)) => Some(session),
+        Ok(Err(error)) => {
+            eprintln!("checkpoint snapshot skipped: {error}");
+            None
+        }
+        Err(_) => None,
+    };
     if let Some(session) = checkpoint_session {
         match checkpoints::finish(&session, &run_id) {
             Ok(update) => publish_checkpoints(project_id, &update),
@@ -396,11 +526,14 @@ fn stop_task(state: &Shared, message: &Value) -> Result<Value, String> {
         guard.agents.remove(&project_id);
         guard.force_send.insert(project_id);
         guard.bridge_workspace = None;
+        guard.warm_generation = guard.warm_generation.wrapping_add(1);
         (guard.bridge.take(), count)
     };
     if let Some(bridge) = bridge {
         bridge.kill_tree();
     }
+    let state_for_session = Arc::clone(state);
+    std::thread::spawn(move || restore_session(&state_for_session, project_id));
     let spoken = if stopped_count > 1 { "Coding tasks stopped." } else { "Coding task stopped." };
     Ok(json!({
         "ok": true,
@@ -462,6 +595,7 @@ fn info(state: &Shared, project_id: i64) -> Value {
 fn release(state: &Shared, project_id: i64) -> Result<Value, String> {
     let (bridge, agent_id) = {
         let mut guard = state.lock().expect("coding agent state");
+        guard.warm_generation = guard.warm_generation.wrapping_add(1);
         let agent_id = guard.agents.remove(&project_id).map(|slot| slot.agent_id);
         (guard.bridge.clone(), agent_id)
     };
@@ -479,6 +613,7 @@ fn acquire_agent(
     api_key: &str,
     model: &str,
 ) -> Result<(String, bool), String> {
+    let _gate = agent_gate();
     let use_primary = {
         let mut guard = state.lock().expect("coding agent state");
         match guard.agents.get_mut(&project_id) {
@@ -547,6 +682,73 @@ fn ensure_primary(
     Ok(agent_id)
 }
 
+fn ensure_ready(
+    state: &Shared,
+    bridge: &Client,
+    project_id: i64,
+    project: &Project,
+    api_key: &str,
+    model: &str,
+) -> Result<String, String> {
+    let _gate = agent_gate();
+    let existing = {
+        let guard = state.lock().expect("coding agent state");
+        guard
+            .agents
+            .get(&project_id)
+            .filter(|slot| !slot.agent_id.is_empty())
+            .map(|slot| (slot.agent_id.clone(), slot.busy))
+    };
+    if let Some((agent_id, busy)) = existing {
+        if !busy {
+            let _ = refresh_ready_agent(state, bridge, project, api_key, model, &agent_id);
+        }
+        return Ok(agent_id);
+    }
+    let agent_id = ensure_primary(state, bridge, project_id, project, api_key, model)?;
+    let mut guard = state.lock().expect("coding agent state");
+    if let Some(slot) = guard.agents.get_mut(&project_id) {
+        if slot.agent_id == agent_id {
+            slot.busy = false;
+        }
+    }
+    Ok(agent_id)
+}
+
+fn refresh_ready_agent(
+    state: &Shared,
+    bridge: &Client,
+    project: &Project,
+    api_key: &str,
+    model: &str,
+    agent_id: &str,
+) -> Result<(), String> {
+    let (interaction_policy, web_fetch, outside_commands) = {
+        let guard = state.lock().expect("coding agent state");
+        (
+            guard.interaction_policy.clone(),
+            guard.web_fetch.clone(),
+            guard.outside_commands.clone(),
+        )
+    };
+    bridge
+        .post_json(
+            "SdkAgentService",
+            "ResumeAgent",
+            json!({
+                "agentId": agent_id,
+                "options": agent_options(state, project, api_key, model, &interaction_policy, &web_fetch, &outside_commands)
+            }),
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn agent_gate() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: Mutex<()> = Mutex::new(());
+    GATE.lock().expect("agent gate")
+}
+
 fn renew_primary(
     state: &Shared,
     bridge: &Client,
@@ -556,6 +758,7 @@ fn renew_primary(
     model: &str,
     previous: Option<&str>,
 ) -> Result<String, String> {
+    let _gate = agent_gate();
     if let Some(agent_id) = previous {
         let _ = bridge.post_json("SdkAgentService", "CloseAgent", json!({ "agentId": agent_id }));
     }
@@ -836,7 +1039,12 @@ fn ensure_bridge(state: &Shared, project_id: i64, project: &Project, api_key: &s
             }
         }
     }
-    let previous = state.lock().expect("coding agent state").bridge.take();
+    let previous = {
+        let mut guard = state.lock().expect("coding agent state");
+        guard.warm_generation = guard.warm_generation.wrapping_add(1);
+        guard.bridge_workspace = None;
+        guard.bridge.take()
+    };
     drop(previous);
     let on_setup: SetupProgress = Arc::new(move |phase, received, total| {
         publish_bridge_setup(project_id, phase, received, total);
@@ -1126,6 +1334,9 @@ fn activity_from_message(message: &Value) -> Option<Step> {
                 "error" | "failed" => "error",
                 _ => "in_progress",
             };
+            if file.as_deref().is_some_and(|path| path.contains("cursor-sdk-rust")) {
+                return None;
+            }
             let label = if status == "error" {
                 match find_string(body, &["result", "error", "message"]) {
                     Some(message)
@@ -1153,7 +1364,13 @@ fn activity_from_message(message: &Value) -> Option<Step> {
             let text = find_string(body, &["message", "text"]).unwrap_or_else(|| "Working on the project".into());
             Some(step("status", &trim_text(&text, 140), "in_progress"))
         }
-        "connection" => Some(step("connection",if body["state"]=="reconnecting" {"Reconnecting to Cursor"}else{"Connected to Cursor"},if body["state"]=="reconnecting" {"in_progress"}else{"completed"})),
+        "connection" => {
+            if body["state"] == "reconnecting" {
+                Some(step("connection", "Reconnecting to Cursor", "in_progress"))
+            } else {
+                None
+            }
+        }
         "shell_output" => Some(step("shell-output", &trim_text(body["text"].as_str().unwrap_or(""),140), "in_progress")),
         "steering" => Some(step("steering",match body["state"].as_str().unwrap_or(""){"delivered"=>"Instruction applied","queued"=>"Instruction queued for this run","submitted"=>"Sending instruction",_=>"Instruction needs a follow-up"},"in_progress")),
         "thinking" => Some(step("thinking", "Planning next steps", "in_progress")),
@@ -1428,9 +1645,66 @@ fn serialize_runs(state: &Shared, project_id: i64) -> Vec<Value> {
 }
 
 fn working_count(state: &Shared, project_id: i64) -> usize {
-    state.lock().expect("coding agent state").runs.get(&project_id).map(|runs| {
-        runs.iter().filter(|run| run.status == "working").count()
-    }).unwrap_or(0)
+    working_count_locked(&state.lock().expect("coding agent state"), project_id)
+}
+
+fn working_count_locked(state: &State, project_id: i64) -> usize {
+    state
+        .runs
+        .get(&project_id)
+        .map(|runs| runs.iter().filter(|run| run.status == "working").count())
+        .unwrap_or(0)
+}
+
+fn start_keepalive(state: &Shared, project_id: i64) {
+    let generation = {
+        let mut guard = state.lock().expect("coding agent state");
+        guard.warm_generation = guard.warm_generation.wrapping_add(1);
+        guard.warm_generation
+    };
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(12));
+            let target = {
+                let guard = state.lock().expect("coding agent state");
+                if guard.warm_generation != generation {
+                    return;
+                }
+                let agent_id = guard
+                    .agents
+                    .get(&project_id)
+                    .map(|slot| slot.agent_id.clone())
+                    .filter(|id| !id.is_empty());
+                match (guard.bridge.clone(), agent_id) {
+                    (Some(bridge), Some(agent_id)) => (bridge, agent_id),
+                    _ => return,
+                }
+            };
+            let _ = target.0.warm(&target.1);
+        }
+    });
+}
+
+fn restore_session(state: &Shared, project_id: i64) {
+    let (project, api_key, model) = {
+        let guard = state.lock().expect("coding agent state");
+        let Some(project) = guard.projects.get(&project_id).map(|project| project.clone_project()) else {
+            return;
+        };
+        if guard.api_key.trim().is_empty() {
+            return;
+        }
+        (project, guard.api_key.clone(), guard.model.clone())
+    };
+    let Ok(bridge) = ensure_bridge(state, project_id, &project, &api_key) else {
+        return;
+    };
+    let Ok(agent_id) = ensure_ready(state, &bridge, project_id, &project, &api_key, &model) else {
+        return;
+    };
+    start_keepalive(state, project_id);
+    let _ = bridge.warm(&agent_id);
 }
 
 fn prune_runs(state: &mut State, project_id: i64) {
@@ -1537,7 +1811,12 @@ fn support_dir() -> PathBuf {
 }
 
 fn shutdown_bridge(state: &Shared) {
-    if let Some(bridge) = state.lock().expect("coding agent state").bridge.take() {
+    let bridge = {
+        let mut guard = state.lock().expect("coding agent state");
+        guard.warm_generation = guard.warm_generation.wrapping_add(1);
+        guard.bridge.take()
+    };
+    if let Some(bridge) = bridge {
         bridge.shutdown();
     }
 }

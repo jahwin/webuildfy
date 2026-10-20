@@ -403,6 +403,7 @@ final class ProjectWorkspaceViewModel {
         if project != nil {
             beginGitBadgeUpdates()
             Task { await bootstrapProjectActions() }
+            Task { await prepareCodingAgent() }
         }
     }
 
@@ -984,6 +985,11 @@ final class ProjectWorkspaceViewModel {
         knownWorkingRunIds.insert(runId)
         dismissedCodingRunIds.remove(runId)
         isProgressPanelVisible = true
+        if codingRuns.contains(where: { $0.runId == runId && !$0.items.isEmpty }) {
+            selectedCodingRunId = runId
+            syncCodingTaskCount()
+            return
+        }
 
         let startedAt = Date().timeIntervalSince1970 * 1000
         let placeholder = CodingAgentRunState(
@@ -2251,6 +2257,15 @@ final class ProjectWorkspaceViewModel {
             guard let paths = captureFilesByRun.removeValue(forKey: runId) else { continue }
             paths.forEach { WorkspacePreviewCapture.deleteFile($0) }
         }
+    }
+
+    /// Connect Cursor as soon as the project is open, so a task only has to be sent.
+    private func prepareCodingAgent() async {
+        guard let payload = codingProjectPayload() else { return }
+        let credentials = codingCredentials()
+        let apiKey = credentials["apiKey"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !apiKey.isEmpty else { return }
+        _ = await CodingAgentClient.shared.prepare(project: payload, credentials: credentials)
     }
 
     private func codingCredentials() -> [String: String] {

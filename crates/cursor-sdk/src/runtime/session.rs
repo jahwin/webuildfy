@@ -90,6 +90,12 @@ impl Client {
         self.platform.send_stream(agent_id, &message, &options)
     }
 
+    /// Open the Cursor session for an existing agent: access token, project
+    /// context and the host connection. A following send only delivers the task.
+    pub fn warm(&self, agent_id: &str) -> Result<(), SdkError> {
+        self.platform.warm(agent_id)
+    }
+
     pub fn shutdown(&self) {
         self.platform.kill_all();
     }

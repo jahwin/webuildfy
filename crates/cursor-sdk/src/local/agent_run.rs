@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::OnceLock;
@@ -75,6 +75,42 @@ impl Transport {
 fn transport() -> &'static Transport {
     static TRANSPORT: OnceLock<Transport> = OnceLock::new();
     TRANSPORT.get_or_init(Transport::default)
+}
+
+/// Exchange the API key, build project context, and open the agent host so a
+/// later task only has to send its prompt. Safe to call again while the
+/// project stays open.
+pub(crate) fn warm_local_session(
+    api_key: &str,
+    roots: &[PathBuf],
+    primary: &Path,
+    terminals: &Path,
+    project: &Path,
+) -> Result<(), SdkError> {
+    let api_key = api_key.to_string();
+    let roots = roots.to_vec();
+    let primary = primary.to_path_buf();
+    let terminals = terminals.to_path_buf();
+    let project = project.to_path_buf();
+    let (context, token) = thread::scope(|scope| {
+        let auth = scope.spawn(|| resolve_access_token(&api_key));
+        let context = super::context::refresh_request_context(super::context::ContextSource {
+            roots: &roots,
+            primary: &primary,
+            terminals: Some(&terminals),
+            project: Some(&project),
+        });
+        (context, auth.join().expect("access token worker"))
+    });
+    context?;
+    token?;
+    // The auth exchange opens this host when the token is cold. When it is
+    // already cached, one request still fills the idle connection the first
+    // append reuses. The session is then already connected, so a task does
+    // not report a fresh connection.
+    let _ = transport().http.get(BASE_URL).call();
+    transport().connected.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Phase timing on stderr when `CURSOR_SDK_TRACE` is set. Lets a slow turn be
@@ -1119,11 +1155,11 @@ fn run_agent_turn_inner(
     let phase = Instant::now();
     let (request_context, access_token) = thread::scope(|scope| {
         let auth = scope.spawn(|| resolve_access_token(config.api_key));
-        let context = super::context::encode_request_context(super::context::ContextSource {
+        let context = super::context::encode_request_context_fast(super::context::ContextSource {
             roots: &config.options.workspace.roots,
             primary: &config.options.workspace.primary,
             terminals: Some(&config.options.sessions.directory),
-            project: Some(&config.options.store.directory),
+            project: Some(&config.options.workspace.primary),
         });
         (context, auth.join().expect("access token worker"))
     });

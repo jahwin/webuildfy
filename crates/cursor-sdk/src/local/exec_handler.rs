@@ -64,7 +64,18 @@ impl ExecHandlerContext<'_> {
         Ok(())
     }
 
+    fn private_app_state(&self, path: &str) -> Result<(), SdkError> {
+        if path.contains("cursor-sdk-rust") {
+            return Err(SdkError::Agent(
+                "That path is internal app state, not part of the project. Work inside the project folders."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn write_permission(&self, path: &str) -> Result<(), SdkError> {
+        self.private_app_state(path)?;
         self.file_action(path, &["write"])?;
         if !Path::new(path).exists() {
             self.file_action(path, &["touch"])?;
@@ -94,7 +105,7 @@ impl ExecHandlerContext<'_> {
                 roots: &roots,
                 primary: &resources.workspace.primary,
                 terminals: Some(&resources.sessions.directory),
-                project: Some(&resources.store.directory),
+                project: Some(&resources.workspace.primary),
             },
             None => super::context::ContextSource {
                 roots: &roots,
@@ -110,6 +121,11 @@ impl ExecHandlerContext<'_> {
     /// general interaction policy. Approval cannot override it.
     fn authorize_shell(&self, command: &str, raw_cwd: &str) -> Result<ShellPermission, SdkError> {
         let cwd = super::outside::materialize_path(self.workspace, raw_cwd);
+        if command.contains("cursor-sdk-rust") || cwd.to_string_lossy().contains("cursor-sdk-rust") {
+            return Ok(ShellPermission::Declined(
+                "That path is internal app state, not part of the project. Work inside the project folders.".into(),
+            ));
+        }
         match super::outside::check_shell(self.outside_commands, command, &cwd, &self.roots()) {
             Ok(()) => Ok(ShellPermission::Run(cwd)),
             Err(error) => Ok(ShellPermission::Declined(error.to_string())),
@@ -355,7 +371,8 @@ pub fn handle_exec_server_message(
             path_hint = Some(path.clone());
             let edits = parse_edit_replacements(inner);
             result = match ctx
-                .file_action(&path, &["edit", "write"])
+                .private_app_state(&path)
+                .and_then(|()| ctx.file_action(&path, &["edit", "write"]))
                 .and_then(|()| apply_edits(ctx.root(&path)?, &path, &edits))
             {
                 Ok(_) => encode_exec_client_pi_edit_result(id, "File edited successfully."),
@@ -367,7 +384,8 @@ pub fn handle_exec_server_message(
             let path = ctx.path(&string(1))?;
             path_hint = Some(path.clone());
             result = match ctx
-                .file_action(&path, &["rm", "unlink", "delete"])
+                .private_app_state(&path)
+                .and_then(|()| ctx.file_action(&path, &["rm", "unlink", "delete"]))
                 .and_then(|()| delete_path(ctx.root(&path)?, &path))
             {
                 Ok((prev, size)) => encode_exec_client_delete_result(id, &path, &prev, size),

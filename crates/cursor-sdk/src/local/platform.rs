@@ -71,6 +71,26 @@ impl LocalPlatform {
     pub fn ping(&self) -> Value {
         json!({"message":"pong"})
     }
+
+    /// Auth, project context and the Cursor connection for an agent that is
+    /// waiting for a task.
+    pub fn warm(&self, id: &str) -> Result<(), SdkError> {
+        let record = self
+            .agents
+            .lock()
+            .expect("agents")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| SdkError::Agent(format!("Unknown agent {id}")))?;
+        let workspace = self.validate_options(&record.defaults)?;
+        super::agent_run::warm_local_session(
+            &record.api_key,
+            &workspace.roots,
+            &workspace.primary,
+            &record.sessions.directory,
+            &workspace.primary,
+        )
+    }
     fn validate_options(&self, options: &Value) -> Result<Workspace, SdkError> {
         if options.get("cloud").is_some_and(|v| !v.is_null()) {
             return Err(SdkError::Configuration(

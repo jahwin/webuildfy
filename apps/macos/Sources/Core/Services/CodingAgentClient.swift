@@ -142,6 +142,15 @@ final class CodingAgentClient {
         ])
     }
 
+    /// Launch the agent process and open the Cursor session before a task exists.
+    func prepare(project: [String: Any], credentials: [String: String]) async -> CodingAgentCommandResult {
+        await send([
+            "cmd": "prepare",
+            "project": project,
+            "credentials": credentials,
+        ])
+    }
+
     func run(
         projectId: Int,
         task: String,

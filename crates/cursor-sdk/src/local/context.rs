@@ -21,6 +21,8 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(3);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_NESTED_FILES: usize = 200;
 const CACHE_TTL: Duration = Duration::from_secs(2);
+/// A project-open warmup refreshes this window, so a task can send immediately.
+const WARM_TTL: Duration = Duration::from_secs(45);
 const MARKDOWN_RULES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"];
 const SKILL_DIRS: [(&str, &str); 5] = [
     (".cursor", "skills"),
@@ -68,11 +70,21 @@ impl CachedContext {
         *cached = Some((Instant::now(), bytes.clone()));
         Ok(bytes)
     }
+
+    fn get_if_younger(&self, max_age: Duration) -> Option<Vec<u8>> {
+        let cached = self.0.lock().expect("workspace context cache");
+        let (at, bytes) = cached.as_ref()?;
+        (at.elapsed() < max_age).then(|| bytes.clone())
+    }
+
+    fn store(&self, bytes: Vec<u8>) {
+        *self.0.lock().expect("workspace context cache") = Some((Instant::now(), bytes));
+    }
 }
 
 type ContextCache = Mutex<HashMap<ContextKey, (Instant, Arc<CachedContext>)>>;
 
-pub fn encode_request_context(source: ContextSource<'_>) -> Result<Vec<u8>, SdkError> {
+fn cache_entry(source: ContextSource<'_>) -> Arc<CachedContext> {
     static CACHE: OnceLock<ContextCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = ContextKey {
@@ -81,28 +93,46 @@ pub fn encode_request_context(source: ContextSource<'_>) -> Result<Vec<u8>, SdkE
         terminals: source.terminals.map(Path::to_path_buf),
         project: source.project.map(Path::to_path_buf),
     };
-    let entry = {
-        let mut cache = cache.lock().expect("workspace context cache registry");
-        cache
-            .retain(|_, (at, entry)| at.elapsed() < CACHE_TTL * 30 || Arc::strong_count(entry) > 1);
-        // Idle workspaces are evictable; never evict an in-flight build.
-        if cache.len() >= 64 && !cache.contains_key(&key) {
-            let oldest = cache
-                .iter()
-                .filter(|(_, (_, entry))| Arc::strong_count(entry) == 1)
-                .min_by_key(|(_, (at, _))| *at)
-                .map(|(key, _)| key.clone());
-            if let Some(oldest) = oldest {
-                cache.remove(&oldest);
-            }
+    let mut cache = cache.lock().expect("workspace context cache registry");
+    cache.retain(|_, (at, entry)| at.elapsed() < CACHE_TTL * 30 || Arc::strong_count(entry) > 1);
+    // Idle workspaces are evictable; never evict an in-flight build.
+    if cache.len() >= 64 && !cache.contains_key(&key) {
+        let oldest = cache
+            .iter()
+            .filter(|(_, (_, entry))| Arc::strong_count(entry) == 1)
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            cache.remove(&oldest);
         }
-        let (at, entry) = cache
-            .entry(key)
-            .or_insert_with(|| (Instant::now(), Arc::new(CachedContext::default())));
-        *at = Instant::now();
-        Arc::clone(entry)
-    };
+    }
+    let (at, entry) = cache
+        .entry(key)
+        .or_insert_with(|| (Instant::now(), Arc::new(CachedContext::default())));
+    *at = Instant::now();
+    Arc::clone(entry)
+}
+
+pub fn encode_request_context(source: ContextSource<'_>) -> Result<Vec<u8>, SdkError> {
+    cache_entry(source).get_or_build(|| super::wire::encode("RequestContext", &request_context_json(source)))
+}
+
+/// Context prepared while the project is open. A task uses it immediately
+/// instead of scanning rules, skills and git again.
+pub fn encode_request_context_fast(source: ContextSource<'_>) -> Result<Vec<u8>, SdkError> {
+    let entry = cache_entry(source);
+    if let Some(bytes) = entry.get_if_younger(WARM_TTL) {
+        return Ok(bytes);
+    }
     entry.get_or_build(|| super::wire::encode("RequestContext", &request_context_json(source)))
+}
+
+/// Rebuild project context and keep it warm for the next task.
+pub fn refresh_request_context(source: ContextSource<'_>) -> Result<(), SdkError> {
+    let entry = cache_entry(source);
+    let bytes = super::wire::encode("RequestContext", &request_context_json(source))?;
+    entry.store(bytes);
+    Ok(())
 }
 
 fn collect_rules(roots: &[PathBuf], home: Option<&Path>) -> (Vec<Rule>, Vec<Value>) {
@@ -859,6 +889,16 @@ mod tests {
             .get_or_build(|| Err(SdkError::Agent("retryable build failure".into())))
             .is_err());
         assert_eq!(entry.get_or_build(|| Ok(vec![2])).unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn warm_context_is_reused_after_the_short_cache_expires() {
+        let entry = CachedContext::default();
+        assert_eq!(entry.get_or_build(|| Ok(vec![7])).unwrap(), vec![7]);
+        entry.0.lock().unwrap().as_mut().unwrap().0 = Instant::now() - CACHE_TTL;
+        assert_eq!(entry.get_if_younger(WARM_TTL).unwrap(), vec![7]);
+        entry.0.lock().unwrap().as_mut().unwrap().0 = Instant::now() - WARM_TTL;
+        assert!(entry.get_if_younger(WARM_TTL).is_none());
     }
 
     #[test]
