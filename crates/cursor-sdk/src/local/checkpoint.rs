@@ -128,9 +128,17 @@ impl CheckpointStore {
                 options.mode(0o600);
             }
             let write_result = (|| -> Result<(), SdkError> {
-                let mut file = options.open(&temporary)?;
-                serde_json::to_writer(&mut file, &stored)?;
-                file.sync_all()?;
+                let file = options.open(&temporary)?;
+                // Blobs serialize as JSON byte arrays: without buffering every
+                // number is its own write syscall and a checkpoint takes ~1s.
+                let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+                serde_json::to_writer(&mut writer, &stored)?;
+                use std::io::Write;
+                writer.flush()?;
+                writer
+                    .into_inner()
+                    .map_err(|error| std::io::Error::other(error.to_string()))?
+                    .sync_all()?;
                 std::fs::rename(&temporary, &path)?;
                 Ok(())
             })();

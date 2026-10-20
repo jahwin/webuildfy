@@ -2267,12 +2267,15 @@ final class ProjectWorkspaceViewModel {
         let webFetch = AiSettingsSchema.normalizedCursorWebFetch(
             coding[AiSettingsCredentialKeys.cursorWebFetch]
         )
+        let outsideCommands = coding[AiSettingsCredentialKeys.cursorOutsideCommands]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return [
             "apiKey": coding["cursorApiKey"] ?? "",
             "model": coding["cursorAgentModel"] ?? "",
             "modelParameters": coding["cursorAgentModelParameters"] ?? "",
             "interactionPolicy": interaction.rawValue,
             "webFetch": webFetch.rawValue,
+            "outsideCommands": outsideCommands.isEmpty ? "rm, mkdir" : outsideCommands,
             "textApiKey": text["openaiTextApiKey"] ?? "",
             "textBaseUrl": text["openaiTextBaseUrl"] ?? "",
             "textModel": text["openaiTextModel"] ?? "",

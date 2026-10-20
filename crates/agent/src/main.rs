@@ -46,6 +46,7 @@ struct State {
     pending_interactions: HashMap<String,i64>,
     interaction_policy: String,
     web_fetch: String,
+    outside_commands: String,
     projects: HashMap<i64, Project>,
     agents: HashMap<i64, AgentSlot>,
     runs: HashMap<i64, Vec<RunRecord>>,
@@ -68,6 +69,7 @@ fn main() {
         pending_interactions: HashMap::new(),
         interaction_policy: "approve".into(),
         web_fetch: "allow".into(),
+        outside_commands: String::new(),
         projects: HashMap::new(),
         agents: HashMap::new(),
         runs: HashMap::new(),
@@ -145,6 +147,7 @@ fn configure(state: &Shared, message: &Value) -> Result<Value, String> {
     let _:Vec<cursor_sdk::options::ModelParameterValue>=serde_json::from_value(model_params.clone()).map_err(|e|format!("Invalid model parameters: {e}"))?;
     let interaction_policy = normalize_interaction_policy(&text_field(&credentials, "interactionPolicy"));
     let web_fetch = normalize_web_fetch(&text_field(&credentials, "webFetch"));
+    let outside_commands = text_field(&credentials, "outsideCommands");
     let project_id = project_id_of(message.get("project"))?;
     {
         let mut guard = state.lock().expect("coding agent state");
@@ -153,6 +156,7 @@ fn configure(state: &Shared, message: &Value) -> Result<Value, String> {
         guard.model_params = model_params;
         guard.interaction_policy = interaction_policy;
         guard.web_fetch = web_fetch;
+        guard.outside_commands = outside_commands;
         guard.projects.insert(project_id, project);
     }
     let project = state.lock().expect("coding agent state").projects.get(&project_id).unwrap().clone_project();
@@ -514,13 +518,13 @@ fn ensure_primary(
     model: &str,
 ) -> Result<String, String> {
     if let Some(saved) = load_agent(&project.primary) {
-        let (interaction_policy, web_fetch) = {
+        let (interaction_policy, web_fetch, outside_commands) = {
             let guard = state.lock().expect("coding agent state");
-            (guard.interaction_policy.clone(), guard.web_fetch.clone())
+            (guard.interaction_policy.clone(), guard.web_fetch.clone(), guard.outside_commands.clone())
         };
         let body = json!({
             "agentId": saved,
-            "options": agent_options(state, project, api_key, model, &interaction_policy, &web_fetch)
+            "options": agent_options(state, project, api_key, model, &interaction_policy, &web_fetch, &outside_commands)
         });
         if let Ok(response) = bridge.post_json("SdkAgentService", "ResumeAgent", body) {
             if let Some(agent_id) = response.get("agentId").and_then(Value::as_str) {
@@ -802,15 +806,15 @@ fn create_agent(
     api_key: &str,
     model: &str,
 ) -> Result<String, String> {
-    let (interaction_policy, web_fetch) = {
+    let (interaction_policy, web_fetch, outside_commands) = {
         let guard = state.lock().expect("coding agent state");
-        (guard.interaction_policy.clone(), guard.web_fetch.clone())
+        (guard.interaction_policy.clone(), guard.web_fetch.clone(), guard.outside_commands.clone())
     };
     let response = bridge
         .post_json(
             "SdkAgentService",
             "CreateAgent",
-            json!({ "options": agent_options(state, project, api_key, model, &interaction_policy, &web_fetch) }),
+            json!({ "options": agent_options(state, project, api_key, model, &interaction_policy, &web_fetch, &outside_commands) }),
         )
         .map_err(|error| error.to_string())?;
     response
@@ -876,12 +880,14 @@ fn agent_options(
     model: &str,
     interaction_policy: &str,
     web_fetch: &str,
+    outside_commands: &str,
 ) -> Value {
     let mut local = json!({
         "cwd": [project.primary],
         "sandboxOptions": { "enabled": false },
         "interactionPolicy": interaction_policy,
         "webFetch": web_fetch,
+        "outsideCommands": outside_commands,
     });
     let extras: Vec<&str> = project
         .folders
@@ -901,9 +907,9 @@ fn agent_options(
 }
 
 fn send_body(state: &Shared, agent_id: &str, text: &str, images: &Value, force: bool) -> Value {
-    let (interaction_policy, web_fetch) = {
+    let (interaction_policy, web_fetch, outside_commands) = {
         let guard = state.lock().expect("coding agent state");
-        (guard.interaction_policy.clone(), guard.web_fetch.clone())
+        (guard.interaction_policy.clone(), guard.web_fetch.clone(), guard.outside_commands.clone())
     };
     let mut message=images.clone();
     message["text"]=json!(text);
@@ -916,6 +922,7 @@ fn send_body(state: &Shared, agent_id: &str, text: &str, images: &Value, force: 
                 "force": force,
                 "interactionPolicy": interaction_policy,
                 "webFetch": web_fetch,
+                "outsideCommands": outside_commands,
             }
         }
     })
@@ -1117,9 +1124,26 @@ fn activity_from_message(message: &Value) -> Option<Step> {
                 "error" | "failed" => "error",
                 _ => "in_progress",
             };
-            let label = match file {
-                Some(file) => format!("{name} {}", trim_text(&file, 80)),
-                None => format!("Using {name}"),
+            let label = if status == "error" {
+                match find_string(body, &["result", "error", "message"]) {
+                    Some(message)
+                        if message.contains("outside the registered workspace")
+                            || message.contains("Path escapes workspace")
+                            || message.contains("outside workspace") =>
+                    {
+                        "Blocked a path outside the project".into()
+                    }
+                    Some(message) if !message.is_empty() => trim_text(&message, 180),
+                    _ => match file {
+                        Some(file) => format!("{name} {}", trim_text(&file, 80)),
+                        None => format!("{name} failed"),
+                    },
+                }
+            } else {
+                match file {
+                    Some(file) => format!("{name} {}", trim_text(&file, 80)),
+                    None => format!("Using {name}"),
+                }
             };
             Some(step(&id, &label, status))
         }

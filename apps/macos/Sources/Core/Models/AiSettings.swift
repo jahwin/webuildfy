@@ -131,6 +131,7 @@ enum AiSettingsCredentialKeys {
     static let backendApiKey = "openaiLiveBackendApiKey"
     static let cursorInteractionPolicy = "cursorInteractionPolicy"
     static let cursorWebFetch = "cursorWebFetch"
+    static let cursorOutsideCommands = "cursorOutsideCommands"
 }
 
 struct AiCredentialField: Identifiable {

@@ -14,6 +14,9 @@ pub type ShellOutput<'a> = &'a dyn Fn(bool, &[u8]) -> Result<(), SdkError>;
 
 pub type SubagentRunner<'a> = &'a dyn Fn(&str) -> Result<String, String>;
 
+/// command, working directory, outside paths. `true` means the user approved the command.
+pub type OutsideApproval<'a> = &'a dyn Fn(&str, &str, &[String]) -> Result<bool, SdkError>;
+
 pub struct ExecHandlerContext<'a> {
     pub workspace: &'a Path,
     pub resources: Option<&'a super::agent_run::RunOptions>,
@@ -21,6 +24,13 @@ pub struct ExecHandlerContext<'a> {
     pub web_fetch_allowed: bool,
     pub subagent_runner: Option<SubagentRunner<'a>>,
     pub on_shell_output: Option<ShellOutput<'a>>,
+    pub outside_commands: &'a [String],
+    pub approve_outside: Option<OutsideApproval<'a>>,
+}
+
+enum ShellPermission {
+    Run(PathBuf),
+    Declined(String),
 }
 
 impl ExecHandlerContext<'_> {
@@ -60,6 +70,60 @@ impl ExecHandlerContext<'_> {
             resources.workspace.root_for(Path::new(path))
         } else {
             Ok(self.workspace)
+        }
+    }
+
+    fn roots(&self) -> Vec<PathBuf> {
+        if let Some(resources) = self.resources {
+            resources.workspace.roots.clone()
+        } else {
+            vec![self.workspace.to_path_buf()]
+        }
+    }
+
+    /// The project context the server asks for before the model's first step.
+    pub fn request_context(&self) -> Result<Vec<u8>, SdkError> {
+        let roots = self.roots();
+        let source = match self.resources {
+            Some(resources) => super::context::ContextSource {
+                roots: &roots,
+                primary: &resources.workspace.primary,
+                terminals: Some(&resources.sessions.directory),
+                project: Some(&resources.store.directory),
+            },
+            None => super::context::ContextSource {
+                roots: &roots,
+                primary: self.workspace,
+                terminals: None,
+                project: None,
+            },
+        };
+        super::context::encode_request_context(source)
+    }
+
+    /// Listed commands may leave the project only after the coding agent window approves them.
+    /// Other shell commands keep their requested directory, including one outside the project.
+    fn authorize_shell(&self, command: &str, raw_cwd: &str) -> Result<ShellPermission, SdkError> {
+        let cwd = super::outside::materialize_path(self.workspace, raw_cwd);
+        let Some(hit) = super::outside::restricted_outside_use(
+            self.outside_commands,
+            command,
+            &cwd,
+            &self.roots(),
+        ) else {
+            return Ok(ShellPermission::Run(cwd));
+        };
+        let allowed = match self.approve_outside {
+            Some(approve) => approve(command, &cwd.to_string_lossy(), &hit.paths)?,
+            None => false,
+        };
+        if allowed {
+            Ok(ShellPermission::Run(cwd))
+        } else {
+            let names = hit.commands.join(", ");
+            Ok(ShellPermission::Declined(format!(
+                "Declined running {names} outside the project. Approve it in the coding agent window to let this command run."
+            )))
         }
     }
 }
@@ -103,10 +167,14 @@ pub fn handle_exec_server_message(
         2 | 14 | 46 | 52 => {
             name = "shell";
             let command = string(1);
-            let cwd = if matches!(kind, 2 | 14 | 52) && !string(2).is_empty() {
-                Path::new(&ctx.path(&string(2))?).to_path_buf()
+            let raw_cwd = if matches!(kind, 2 | 14 | 52) {
+                string(2)
             } else {
-                ctx.workspace.to_path_buf()
+                String::new()
+            };
+            let (cwd, declined) = match ctx.authorize_shell(&command, &raw_cwd)? {
+                ShellPermission::Declined(message) => (ctx.workspace.to_path_buf(), Some(message)),
+                ShellPermission::Run(cwd) => (cwd, None),
             };
             let timeout = if kind == 46 {
                 parse_proto_fields(inner)
@@ -122,7 +190,9 @@ pub fn handle_exec_server_message(
                     .filter(|v| *v > 0)
                     .map(|v| Duration::from_millis(v.min(90_000)))
             };
-            let (stdout, stderr, code) = if let Some(resources) = ctx.resources {
+            let (stdout, stderr, code) = if let Some(message) = declined {
+                (String::new(), message, 1)
+            } else if let Some(resources) = ctx.resources {
                 let background = integer(11) == Some(1);
                 let tool = first_string_field(inner, 4).unwrap_or_else(|| exec_id.clone());
                 let shell_id = resources
@@ -339,7 +409,39 @@ pub fn handle_exec_server_message(
                 Err(error) => encode_exec_client_grep_error(id, &error.to_string()),
             };
         }
-        8 | 50 | 51 => {
+        8 => {
+            // The upstream ls tool answers with the whole subtree (gitignore
+            // aware, name-budgeted). A flat, single-level list that labelled
+            // directories as files sent the model exploring with shell commands.
+            let requested = first_string_field(inner, 1).unwrap_or_default();
+            let resolved = if requested.trim().is_empty() {
+                Ok(ctx.workspace.to_string_lossy().into_owned())
+            } else {
+                ctx.read_path(&requested)
+            };
+            let ignore: Vec<String> = parse_proto_fields(inner)
+                .into_iter()
+                .filter(|f| f.field_number == 2 && f.wire_type == 2)
+                .filter_map(|f| f.bytes_value.and_then(|b| String::from_utf8(b).ok()))
+                .collect();
+            let timeout = integer(5)
+                .filter(|v| *v > 0)
+                .map(|v| Duration::from_millis(v.min(30_000)))
+                .unwrap_or(Duration::from_secs(5));
+            let body = match resolved
+                .and_then(|path| super::tools::directory_tree(Path::new(&path), &ignore, timeout))
+            {
+                Ok((tree, false)) => serde_json::json!({"success":{"directoryTreeRoot":tree}}),
+                Ok((tree, true)) => serde_json::json!({"timeout":{"directoryTreeRoot":tree}}),
+                Err(error) => {
+                    serde_json::json!({"error":{"path":requested,"error":error.to_string()}})
+                }
+            };
+            let mut dispatch = dynamic_reply(id, &exec_id, "ls", "lsResult", body)?;
+            dispatch.path_hint = Some(requested);
+            return Ok(dispatch);
+        }
+        50 | 51 => {
             let path = if kind == 50 {
                 first_string_field(inner, 2)
             } else {
@@ -368,27 +470,13 @@ pub fn handle_exec_server_message(
                 .map(|files| files.join("\n"))
             };
             result = match output {
-                Ok(output) if kind != 8 => encode_pi_result(id, kind, &output, false),
-                Err(error) if kind != 8 => encode_pi_result(id, kind, &error.to_string(), true),
-                Ok(output) => encode_exec_client_ls_result(
-                    id,
-                    path.as_deref().unwrap_or("."),
-                    &output.lines().map(str::to_string).collect::<Vec<_>>(),
-                ),
-                Err(error) => encode_exec_client(
-                    id,
-                    8,
-                    &encode_message_field(2, &encode_string_field(1, &error.to_string())),
-                ),
+                Ok(output) => encode_pi_result(id, kind, &output, false),
+                Err(error) => encode_pi_result(id, kind, &error.to_string(), true),
             };
         }
         10 => {
             name = "context";
-            let context = if let Some(r) = ctx.resources {
-                encode_workspace_context(&r.workspace, &r.sessions.directory)
-            } else {
-                encode_request_context(&ctx.workspace.to_string_lossy())
-            };
+            let context = ctx.request_context()?;
             result = encode_exec_client(
                 id,
                 10,
@@ -399,12 +487,20 @@ pub fn handle_exec_server_message(
             let r = ctx
                 .resources
                 .ok_or_else(|| SdkError::Agent("Background sessions unavailable".into()))?;
-            let cwd = if string(2).is_empty() {
-                ctx.workspace.to_path_buf()
-            } else {
-                PathBuf::from(ctx.path(&string(2))?)
+            let command = string(1);
+            let cwd = match ctx.authorize_shell(&command, &string(2))? {
+                ShellPermission::Declined(message) => {
+                    return dynamic_reply(
+                        id,
+                        &exec_id,
+                        "shell",
+                        "backgroundShellSpawnResult",
+                        serde_json::json!({"error":{"error":message}}),
+                    );
+                }
+                ShellPermission::Run(cwd) => cwd,
             };
-            let shell = r.sessions.spawn(&string(1), &cwd, &string(3), true)?;
+            let shell = r.sessions.spawn(&command, &cwd, &string(3), true)?;
             let snapshot = r.sessions.snapshot(shell)?;
             return dynamic_reply(
                 id,
@@ -549,6 +645,8 @@ mod tests {
             web_fetch_allowed: false,
             subagent_runner: None,
             on_shell_output: None,
+            outside_commands: &[],
+            approve_outside: None,
         };
         let cases = [
             (
@@ -610,6 +708,8 @@ mod tests {
             web_fetch_allowed: false,
             subagent_runner: None,
             on_shell_output: None,
+            outside_commands: &[],
+            approve_outside: None,
         };
         let request = encode_message_field(999, &[]);
         assert!(handle_exec_server_message(&context, &request)
@@ -625,5 +725,65 @@ mod tests {
             !first_bytes(&result, 2).is_empty(),
             "blocked fetch returns an error without making a request"
         );
+    }
+
+    #[test]
+    fn listed_outside_commands_do_not_run_until_approved() {
+        let root = std::env::temp_dir().join(format!("cursor-outside-{}", uuid::Uuid::new_v4()));
+        let outside =
+            std::env::temp_dir().join(format!("cursor-outside-target-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let marker = outside.join("keep.txt");
+        std::fs::write(&marker, "keep").unwrap();
+        let cancel = AtomicBool::new(false);
+        let restricted = vec!["rm".to_string(), "mkdir".to_string()];
+        let asked = AtomicBool::new(false);
+        let approve = |command: &str, _cwd: &str, paths: &[String]| {
+            assert!(command.contains("rm"));
+            assert!(!paths.is_empty());
+            asked.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(false)
+        };
+        let context = ExecHandlerContext {
+            workspace: &root,
+            resources: None,
+            cancel: &cancel,
+            web_fetch_allowed: false,
+            subagent_runner: None,
+            on_shell_output: None,
+            outside_commands: &restricted,
+            approve_outside: Some(&approve),
+        };
+        let command = format!("rm {}", marker.display());
+        let request = concat_fields(&[
+            encode_uint32_field_always(1, 7),
+            encode_message_field(
+                2,
+                &concat_fields(&[
+                    encode_string_field(1, &command),
+                    encode_string_field(2, &root.to_string_lossy()),
+                ]),
+            ),
+        ]);
+        handle_exec_server_message(&context, &request).unwrap();
+        assert!(asked.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+
+        let allow = |_: &str, _: &str, _: &[String]| Ok(true);
+        let context = ExecHandlerContext {
+            approve_outside: Some(&allow),
+            ..context
+        };
+        let created = outside.join("made");
+        let command = format!("mkdir {}", created.display());
+        let request = concat_fields(&[
+            encode_uint32_field_always(1, 8),
+            encode_message_field(2, &encode_string_field(1, &command)),
+        ]);
+        handle_exec_server_message(&context, &request).unwrap();
+        assert!(created.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
     }
 }

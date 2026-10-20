@@ -40,6 +40,13 @@ pub struct LocalAgentOptions {
     pub interaction_policy: Option<String>,
     #[serde(default, rename = "webFetch", skip_serializing_if = "Option::is_none")]
     pub web_fetch: Option<String>,
+    /// Comma-separated commands that must be approved before they run outside the project.
+    #[serde(
+        default,
+        rename = "outsideCommands",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub outside_commands: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -213,24 +213,6 @@ pub fn hex_encode(data: &[u8]) -> String {
     hex::encode(data)
 }
 
-pub fn encode_request_context_env(workspace_path: &str) -> Vec<u8> {
-    let tz = std::env::var("TZ").unwrap_or_else(|_| "UTC".to_string());
-    let os_info = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-    concat_fields(&[
-        encode_string_field(1, &os_info),
-        encode_string_field(2, workspace_path),
-        encode_string_field(3, &shell),
-        encode_string_field(10, &tz),
-        encode_string_field(11, workspace_path),
-    ])
-}
-
-pub fn encode_request_context(workspace_path: &str) -> Vec<u8> {
-    let env = encode_request_context_env(workspace_path);
-    encode_message_field(4, &env)
-}
-
 pub fn encode_user_message_action(user_message: &[u8], request_context: &[u8]) -> Vec<u8> {
     concat_fields(&[
         encode_message_field(1, user_message),
@@ -396,17 +378,6 @@ pub fn encode_exec_client_grep_error(id: u32, message: &str) -> Vec<u8> {
     encode_exec_client(id, 5, &grep_result)
 }
 
-pub fn encode_exec_client_ls_result(id: u32, abs_path: &str, files: &[String]) -> Vec<u8> {
-    let mut tree = encode_string_field(1, abs_path);
-    for file in files {
-        tree.extend(encode_message_field(3, &encode_string_field(1, file)));
-    }
-    tree.extend(encode_uint32_field(4, 1));
-    let success = encode_message_field(1, &tree);
-    let ls_result = encode_message_field(1, &success);
-    encode_exec_client(id, 8, &ls_result)
-}
-
 pub fn encode_exec_client_fetch_result(
     id: u32,
     url: &str,
@@ -539,20 +510,6 @@ pub fn encode_exec_control(id: u32, control: u32, error: Option<&str>) -> Vec<u8
         body.extend(encode_string_field(2, error));
     }
     encode_message_field(5, &encode_message_field(control, &body))
-}
-
-pub fn encode_workspace_context(
-    workspace: &super::workspace::Workspace,
-    terminals: &std::path::Path,
-) -> Vec<u8> {
-    let mut env = encode_request_context_env(&workspace.primary.to_string_lossy());
-    for root in workspace.roots.iter().skip(1) {
-        env.extend(encode_string_field(2, &root.to_string_lossy()));
-    }
-    env.extend(encode_string_field(7, &terminals.to_string_lossy()));
-    let mut context = encode_message_field(4, &env);
-    context.extend(encode_uint32_field(50, 1));
-    context
 }
 
 #[cfg(test)]

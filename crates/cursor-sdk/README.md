@@ -144,5 +144,5 @@ node scripts/generate-cursor-schema.cjs
 node scripts/generate-cursor-wire-fixtures.cjs
 ```
 
-`CURSOR_SDK_DEBUG=1` logs protocol field numbers without credentials or raw request
+`CURSOR_SDK_TRACE=1` logs phase timings and protocol field numbers without credentials or raw request
 bodies. Upstream internal protobuf endpoints should be rechecked when upgrading.

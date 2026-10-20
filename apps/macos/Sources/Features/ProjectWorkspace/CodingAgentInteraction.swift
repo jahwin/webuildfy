@@ -29,13 +29,20 @@ struct CodingAgentInteraction: Identifiable {
             guard depth < 5 else { return [] }
             if let text = value as? String { return text.isEmpty ? [] : [String(text.prefix(1600))] }
             if let object = value as? [String: Any] {
-                let hidden: Set<String> = ["id", "toolCallId", "execId", "data", "blobId", "spanContext", "mimeType"]
+                let hidden: Set<String> = ["id", "toolCallId", "execId", "data", "blobId", "spanContext", "mimeType", "title", "detail"]
                 return object.keys.sorted().filter { !hidden.contains($0) }.flatMap { describe(object[$0]!, depth: depth + 1) }.prefix(12).map { $0 }
             }
             if let list = value as? [Any] { return list.prefix(8).flatMap { describe($0, depth: depth + 1) } }
             return []
         }
-        return CodingAgentInteraction(id: id, runId: runId, title: questionArgs?["title"] as? String ?? (request["kind"] as? String == "tool" ? "Allow this action?" : "Agent needs your input"), details: questions.isEmpty ? describe(payload).joined(separator: "\n") : "", questions: questions)
+        let payloadTitle = (payload["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = questionArgs?["title"] as? String
+            ?? payloadTitle.flatMap { $0.isEmpty ? nil : $0 }
+            ?? (request["kind"] as? String == "tool" ? "Allow this action?" : "Agent needs your input")
+        let described = describe(payload).joined(separator: "\n")
+        let detail = (payload["detail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let details = questions.isEmpty ? [detail, described].filter { !$0.isEmpty }.joined(separator: "\n") : ""
+        return CodingAgentInteraction(id: id, runId: runId, title: title, details: details, questions: questions)
     }
 }
 

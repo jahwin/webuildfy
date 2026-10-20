@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::OnceLock;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +52,10 @@ impl Default for Transport {
                 .timeout_connect(Duration::from_secs(15))
                 .timeout_read(Duration::from_secs(25))
                 .timeout_write(Duration::from_secs(20))
+                // ureq keeps a single idle connection per host by default. The
+                // long poll holds one, and pipelined appends run side by side,
+                // so anything less than this pays a TLS handshake per append.
+                .max_idle_connections_per_host(MAX_APPENDS_IN_FLIGHT + 4)
                 .build(),
             connected: AtomicBool::new(false),
         }
@@ -71,6 +75,23 @@ impl Transport {
 fn transport() -> &'static Transport {
     static TRANSPORT: OnceLock<Transport> = OnceLock::new();
     TRANSPORT.get_or_init(Transport::default)
+}
+
+/// Phase timing on stderr when `CURSOR_SDK_TRACE` is set. Lets a slow turn be
+/// attributed to local work, the transport, or the model without a debugger.
+pub(crate) fn trace(message: impl FnOnce() -> String) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static START: OnceLock<Instant> = OnceLock::new();
+    let enabled = *ENABLED
+        .get_or_init(|| std::env::var("CURSOR_SDK_TRACE").is_ok_and(|v| !v.is_empty() && v != "0"));
+    if enabled {
+        let elapsed = START.get_or_init(Instant::now).elapsed();
+        eprintln!(
+            "[cursor-sdk +{:>8.3}s] {}",
+            elapsed.as_secs_f64(),
+            message()
+        );
+    }
 }
 
 pub type CheckpointCallback = Arc<dyn Fn(CheckpointState) -> Result<(), SdkError> + Send + Sync>;
@@ -107,6 +128,7 @@ pub struct RunOptions {
     pub store: Arc<super::store::Store>,
     pub approvals: Arc<super::approval::Approvals>,
     pub sessions: Arc<super::sessions::Sessions>,
+    pub outside_commands: Vec<String>,
 }
 
 pub struct RunConfig<'a> {
@@ -240,12 +262,11 @@ fn resolve_access_token(api_key: &str) -> Result<String, SdkError> {
         }
     }
 
-    let http = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(20))
-        .build();
+    // Same host as the agent channel: the connection opened here is the one
+    // the first append reuses, instead of paying a second TLS handshake.
     let url = format!("{BASE_URL}{AUTH_EXCHANGE_PATH}");
-    let response = http
+    let response = transport()
+        .http
         .post(&url)
         .set("Content-Type", "application/json")
         .set("Authorization", &format!("Bearer {api_key}"))
@@ -384,7 +405,7 @@ fn decode_error_details(encoded: &str) -> Option<String> {
 }
 
 fn build_headers(api_key: &str, request_id: &str) -> Vec<(&'static str, String)> {
-    let tz = std::env::var("TZ").unwrap_or_else(|_| "UTC".to_string());
+    let tz = super::context::local_time_zone();
     let client_version = std::env::var("CURSOR_CLIENT_VERSION")
         .unwrap_or_else(|_| DEFAULT_CLIENT_VERSION.to_string());
     vec![
@@ -400,6 +421,14 @@ fn build_headers(api_key: &str, request_id: &str) -> Vec<(&'static str, String)>
     ]
 }
 
+/// Upstream's BidiAppend writer keeps up to this many appends in flight.
+const MAX_APPENDS_IN_FLIGHT: usize = 16;
+
+/// Outbound side of one bidi channel. Every message gets its sequence number
+/// when it is handed over, and the HTTP round trip happens outside that lock,
+/// so blob acknowledgements, tool replies and heartbeats overlap instead of
+/// queueing behind each other one network round trip at a time. The server
+/// reassembles by sequence number.
 struct AppendBus {
     base_url: String,
     http: Agent,
@@ -407,24 +436,88 @@ struct AppendBus {
     request_id: String,
     seqno: Mutex<u64>,
     failure: Mutex<Option<String>>,
+    in_flight: Mutex<usize>,
+    settled: Condvar,
+}
+
+/// One of the bounded in-flight slots; released on drop.
+struct AppendSlot<B: std::ops::Deref<Target = AppendBus>> {
+    bus: B,
+}
+
+impl<B: std::ops::Deref<Target = AppendBus>> Drop for AppendSlot<B> {
+    fn drop(&mut self) {
+        self.bus.release_slot();
+    }
 }
 
 impl AppendBus {
-    fn append(&self, data: &[u8]) -> Result<(), SdkError> {
+    fn new(
+        base_url: String,
+        http: Agent,
+        headers: Vec<(&'static str, String)>,
+        request_id: String,
+    ) -> Self {
+        Self {
+            base_url,
+            http,
+            headers,
+            request_id,
+            seqno: Mutex::new(0),
+            failure: Mutex::new(None),
+            in_flight: Mutex::new(0),
+            settled: Condvar::new(),
+        }
+    }
+
+    /// Take an in-flight slot first and only then a sequence number, so every
+    /// reserved number is being transmitted and the server never waits on a
+    /// gap that is parked behind the slot limit.
+    fn acquire_slot(&self) {
+        let mut in_flight = self.in_flight.lock().expect("append slots");
+        while *in_flight >= MAX_APPENDS_IN_FLIGHT {
+            in_flight = self.settled.wait(in_flight).expect("append slots");
+        }
+        *in_flight += 1;
+    }
+
+    fn release_slot(&self) {
+        let mut in_flight = self.in_flight.lock().expect("append slots");
+        *in_flight = in_flight.saturating_sub(1);
+        self.settled.notify_all();
+    }
+
+    fn reserve(&self) -> u64 {
         let mut seqno = self.seqno.lock().expect("append seqno");
+        let current = *seqno;
+        *seqno += 1;
+        current
+    }
+
+    fn transmit(&self, seqno: u64, data: &[u8]) -> Result<(), SdkError> {
         // A retry keeps both sequence number and bytes identical. The server
         // deduplicates append sequence numbers, including an ACK lost in transit.
         let mut attempt = 0;
+        let started = Instant::now();
         loop {
             match bidi_append(
                 &self.http,
                 &self.base_url,
                 &self.headers,
                 &self.request_id,
-                *seqno,
+                seqno,
                 data,
             ) {
-                Ok(()) => break,
+                Ok(()) => {
+                    trace(|| {
+                        format!(
+                            "append {seqno} acked in {:?} ({} bytes, attempt {attempt})",
+                            started.elapsed(),
+                            data.len()
+                        )
+                    });
+                    return Ok(());
+                }
                 Err(error) if attempt < 3 && retryable_transport(&error.to_string()) => {
                     attempt += 1;
                     thread::sleep(Duration::from_millis(100 * (1 << attempt)));
@@ -432,8 +525,53 @@ impl AppendBus {
                 Err(error) => return Err(error),
             }
         }
-        *seqno += 1;
-        Ok(())
+    }
+
+    /// Send and wait for the acknowledgement. Other appends keep flowing.
+    fn append(&self, data: &[u8]) -> Result<(), SdkError> {
+        self.acquire_slot();
+        let _slot = AppendSlot { bus: self };
+        let seqno = self.reserve();
+        self.transmit(seqno, data)
+    }
+
+    /// Queue an append without waiting for its acknowledgement. The order is
+    /// fixed here; delivery continues on a worker. Failures are reported
+    /// through `failure`, which the turn loop checks every iteration.
+    fn send(self: &Arc<Self>, data: Vec<u8>) {
+        self.acquire_slot();
+        let slot = AppendSlot {
+            bus: Arc::clone(self),
+        };
+        let seqno = self.reserve();
+        thread::spawn(move || {
+            let bus = &slot.bus;
+            if let Err(error) = bus.transmit(seqno, &data) {
+                bus.failure
+                    .lock()
+                    .expect("append failure")
+                    .get_or_insert(error.to_string());
+            }
+        });
+    }
+
+    /// Wait for queued appends to be acknowledged, bounded by `timeout`.
+    #[cfg(test)]
+    fn drain(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut in_flight = self.in_flight.lock().expect("append slots");
+        while *in_flight > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .settled
+                .wait_timeout(in_flight, deadline - now)
+                .expect("append slots");
+            in_flight = guard;
+        }
+        true
     }
 }
 
@@ -618,12 +756,12 @@ fn reconnecting_reader(
                     let eof = fields
                         .iter()
                         .any(|f| f.field_number == 3 && f.varint_value == Some(1));
-                    if std::env::var_os("CURSOR_SDK_DEBUG").is_some() {
-                        eprintln!(
-                            "cursor-sdk: poll sequence {sequence}, bytes {}, eof {eof}",
+                    trace(|| {
+                        format!(
+                            "poll frame: sequence {sequence}, {} bytes, eof {eof}",
                             payload.len()
-                        );
-                    }
+                        )
+                    });
                     if !payload.is_empty() && replay.accept(sequence, &payload)? {
                         let frame = grpc_web_envelope(&payload, 0);
                         if tx.send(Ok(frame)).is_err() {
@@ -678,6 +816,12 @@ fn sdk_assistant(text: &str) -> Value {
             "content": [{ "type": "text", "text": text }]
         }
     })
+}
+
+fn workspace_boundary_error(message: &str) -> bool {
+    message.contains("outside the registered workspace roots")
+        || message.contains("outside workspace")
+        || message.contains("Path escapes workspace")
 }
 
 fn sdk_tool_call(event: &ToolCallEvent) -> Value {
@@ -945,10 +1089,23 @@ fn run_agent_turn_inner(
         .map(|c| c.conversation_id.clone())
         .unwrap_or_else(|| config.options.conversation_id.clone());
 
-    let request_context = super::proto::encode_workspace_context(
-        &config.options.workspace,
-        &config.options.sessions.directory,
-    );
+    // Rules, skills, git state and environment travel with the first message,
+    // so the model knows the project before its first step. The server may
+    // also ask again through the request-context exec (see exec_handler).
+    let phase = Instant::now();
+    let request_context = super::context::encode_request_context(super::context::ContextSource {
+        roots: &config.options.workspace.roots,
+        primary: &config.options.workspace.primary,
+        terminals: Some(&config.options.sessions.directory),
+        project: Some(&config.options.store.directory),
+    })?;
+    trace(|| {
+        format!(
+            "turn start: request context built in {:?} ({} bytes, resume={resume})",
+            phase.elapsed(),
+            request_context.len()
+        )
+    });
     let mut message = json!({"text": config.prompt, "messageId": message_id, "mode": if config.options.mode == "plan" {3} else {AGENT_MODE_AGENT}});
     message["selectedContext"] = config.options.selected_context.clone();
     let user_message = super::wire::encode("UserMessage", &message)?;
@@ -984,22 +1141,30 @@ fn run_agent_turn_inner(
     run_request.extend(super::proto::encode_string_field(25, server_run_id));
     let message_body = encode_agent_client_message(&run_request);
 
+    let phase = Instant::now();
     let access_token = resolve_access_token(config.api_key)?;
+    trace(|| format!("access token ready in {:?}", phase.elapsed()));
     let mut headers = build_headers(&access_token, &request_id);
     headers.extend(super::wire::tool_headers(&config.options.tool_options)?);
     let transport = transport();
     let policy = config.interaction_policy;
     let allow_web = config.web_fetch_allowed;
 
-    let append_bus = Arc::new(AppendBus {
-        base_url: BASE_URL.into(),
-        http: transport.http.clone(),
+    let append_bus = Arc::new(AppendBus::new(
+        BASE_URL.into(),
+        transport.http.clone(),
         headers,
-        request_id: request_id.clone(),
-        seqno: Mutex::new(0),
-        failure: Mutex::new(None),
-    });
+        request_id.clone(),
+    ));
+    let phase = Instant::now();
     append_bus.append(&message_body)?;
+    trace(|| {
+        format!(
+            "run request appended ({} bytes) in {:?}",
+            message_body.len(),
+            phase.elapsed()
+        )
+    });
     if let Some(event) = transport.connected_event(resume, reconnecting) {
         write_stream_event(writer, event)?;
     }
@@ -1220,11 +1385,36 @@ fn run_agent_turn_inner(
                     {
                         replies.push(response.clone());
                     }
-                    if let Err(error) = bus.append(&response) {
-                        *bus.failure.lock().expect("stream append") = Some(error.to_string());
-                    }
+                    // Streamed chunks are pipelined so a chatty command never
+                    // waits a round trip per line.
+                    bus.send(response);
                 }
                 interaction_tx.send(json!({"sdkMessage":{"type":"shell_output","call_id":call_id,"stream":if stderr {"stderr"}else{"stdout"},"text":text}})).map_err(|_|SdkError::Agent("Shell output stream closed".into()))
+            };
+            let approval_tx = interaction_tx.clone();
+            let approval_options = Arc::clone(&options);
+            let approval_cancel = Arc::clone(&owned.cancel);
+            let approve_outside = move |command: &str, cwd: &str, paths: &[String]| {
+                let listed = paths.join("\n");
+                let payload = json!({
+                    "title": "Run this command outside the project?",
+                    "command": command,
+                    "workingDirectory": cwd,
+                    "outsidePaths": paths,
+                    "detail": format!("This command is on your list of commands that cannot run outside the project until you approve it.\n{listed}"),
+                });
+                let decision = approval_options.approvals.request(
+                    &approval_options.run_id,
+                    "tool",
+                    payload,
+                    &approval_cancel,
+                    &mut |event| {
+                        approval_tx
+                            .send(event)
+                            .map_err(|_| SdkError::Agent("Approval stream closed".into()))
+                    },
+                )?;
+                Ok(decision["approved"].as_bool().unwrap_or(false))
             };
             let exec_ctx = ExecHandlerContext {
                 workspace: &workspace,
@@ -1233,6 +1423,8 @@ fn run_agent_turn_inner(
                 web_fetch_allowed,
                 subagent_runner: Some(&runner),
                 on_shell_output: Some(&shell_output),
+                outside_commands: &options.outside_commands,
+                approve_outside: Some(&approve_outside),
             };
             let exec_id = super::proto::first_string_field(&bytes, 15).unwrap_or_default();
             let replayed = !exec_id.is_empty()
@@ -1262,7 +1454,7 @@ fn run_agent_turn_inner(
                     .and_then(|v| v["approved"].as_bool())
                     .unwrap_or(false)
                 {
-                    let _ = bus.append(&super::proto::encode_exec_control(
+                    bus.send(super::proto::encode_exec_control(
                         id,
                         2,
                         Some("Tool execution declined by the user"),
@@ -1327,16 +1519,35 @@ fn run_agent_turn_inner(
                 }
                 dispatch
             } else {
-                match handle_exec_server_message(&exec_ctx, &bytes) {
+                let started = Instant::now();
+                let handled = handle_exec_server_message(&exec_ctx, &bytes);
+                trace(|| {
+                    format!(
+                        "exec {id} {} handled in {:?} ({} replies)",
+                        handled.as_ref().map_or("?", |d| d.tool_name),
+                        started.elapsed(),
+                        handled.as_ref().map_or(0, |d| d.responses.len())
+                    )
+                });
+                match handled {
                     Ok(dispatch) => dispatch,
                     Err(error) => {
-                        let _ = bus.append(&super::proto::encode_exec_control(
-                            id,
-                            2,
-                            Some(&error.to_string()),
-                        ));
+                        let message = error.to_string();
+                        bus.send(super::proto::encode_exec_control(id, 2, Some(&message)));
                         let _ = bus.append(&super::proto::encode_exec_control(id, 1, None));
-                        *bus.failure.lock().expect("exec failure") = Some(error.to_string());
+                        // A path outside the project is a tool failure the agent can recover
+                        // from. Failing the whole run is what surfaced it as a stuck error.
+                        if !workspace_boundary_error(&message) {
+                            *bus.failure.lock().expect("exec failure") = Some(message.clone());
+                        }
+                        let _ = tx.send(ToolCallEvent {
+                            call_id,
+                            name: "tool".into(),
+                            args: None,
+                            result: Some(json!(message)),
+                            path: None,
+                            status: "error".into(),
+                        });
                         return;
                     }
                 }
@@ -1354,12 +1565,10 @@ fn run_agent_turn_inner(
                     .insert(exec_id, (fingerprint, saved));
             }
             let mut status = "completed";
+            // Replies go out back to back; only the close waits for its ack, so
+            // a tool call costs one round trip instead of one per message.
             for response in dispatch.responses {
-                if let Err(error) = bus.append(&response) {
-                    *bus.failure.lock().expect("exec failure") = Some(error.to_string());
-                    status = "error";
-                    break;
-                }
+                bus.send(response);
             }
             if let Err(error) = bus.append(&super::proto::encode_exec_control(id, 1, None)) {
                 *bus.failure.lock().expect("exec close failure") = Some(error.to_string());
@@ -1459,18 +1668,17 @@ fn run_agent_turn_inner(
                 let Some(bytes) = field.bytes_value.as_deref() else {
                     continue;
                 };
-                if std::env::var_os("CURSOR_SDK_DEBUG").is_some()
-                    && matches!(field.field_number, 2 | 5 | 7)
-                {
-                    eprintln!(
-                        "cursor-sdk: server field {} with nested fields {:?}",
+                trace(|| {
+                    format!(
+                        "server message field {} ({} bytes) nested {:?}",
                         field.field_number,
+                        bytes.len(),
                         parse_proto_fields(bytes)
                             .iter()
                             .map(|field| (field.field_number, field.wire_type))
                             .collect::<Vec<_>>()
-                    );
-                }
+                    )
+                });
                 match field.field_number {
                     1 => {
                         for part in parse_proto_fields(bytes) {
@@ -1574,8 +1782,12 @@ fn run_agent_turn_inner(
                                     .and_then(|id| blob_store.get(id))
                                     .map(|data| super::proto::encode_message_field(1, data))
                                     .unwrap_or_default();
-                                let msg = encode_agent_kv_client_message(kv.id, true, &result);
-                                append_bus.append(&msg)?;
+                                // Acknowledgements are pipelined: the server
+                                // sends the next blob only after this one is
+                                // acked, and waiting here would also hold up
+                                // every other inbound message.
+                                append_bus
+                                    .send(encode_agent_kv_client_message(kv.id, true, &result));
                             }
                             KvMsgType::SetBlob => {
                                 if let (Some(blob_id), Some(blob_data)) =
@@ -1600,8 +1812,7 @@ fn run_agent_turn_inner(
                                         state.blob_store = blob_store.clone();
                                     }
                                 }
-                                let msg = encode_agent_kv_client_message(kv.id, false, &[]);
-                                append_bus.append(&msg)?;
+                                append_bus.send(encode_agent_kv_client_message(kv.id, false, &[]));
                             }
                             KvMsgType::Unknown => {}
                         }
@@ -1638,10 +1849,10 @@ fn run_agent_turn_inner(
                             json!({"approved":policy==InteractionPolicy::AutoApprove && (allow_web || query.get("webFetchRequestQuery").is_none())})
                         };
                         let response = super::approval::response_for(&query, &decision)?;
-                        append_bus.append(&super::proto::encode_message_field(
+                        append_bus.send(super::proto::encode_message_field(
                             6,
                             &super::wire::encode("InteractionResponse", &response)?,
-                        ))?;
+                        ));
                     }
                     _ => {}
                 }
@@ -1661,9 +1872,16 @@ fn run_agent_turn_inner(
             "Cursor stream ended before the turn completed.".into(),
         ));
     }
+    let phase = Instant::now();
     save_checkpoint(config, &conversation_id, &conversation_state, &blob_store)?;
     finish_exec_threads(&mut exec_jobs.threads);
     drain_tool_events(&tool_rx, writer)?;
+    trace(|| format!("turn end: checkpoint saved in {:?}", phase.elapsed()));
+    if let Some(error) = append_bus.failure.lock().expect("append failure").take() {
+        if !cancelled {
+            return Err(SdkError::Transport(error));
+        }
+    }
 
     if let Some(message) = stream_error {
         return Err(SdkError::Transport(message));
@@ -1680,6 +1898,15 @@ fn run_agent_turn_inner(
     });
     write_stream_event(writer, result)?;
     write_frame(writer, true, b"{}")?;
+    // The server has already ended the turn. Acknowledgements for the last
+    // blobs finish on their workers (each holds the bus alive); neither the
+    // host nor the next turn needs to wait for them.
+    trace(|| {
+        format!(
+            "turn end: {} appends still in flight",
+            *append_bus.in_flight.lock().expect("append slots")
+        )
+    });
     Ok(())
 }
 
@@ -1726,7 +1953,10 @@ mod tests {
         let mut length = 0usize;
         loop {
             let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0, "request ended before its headers");
+            assert!(
+                reader.read_line(&mut line).unwrap() > 0,
+                "request ended before its headers"
+            );
             if line == "\r\n" {
                 break;
             }
@@ -1739,16 +1969,68 @@ mod tests {
         body
     }
     fn mock_bus(base: String) -> Arc<AppendBus> {
-        Arc::new(AppendBus {
-            base_url: base,
-            http: ureq::AgentBuilder::new()
+        Arc::new(AppendBus::new(
+            base,
+            ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(2))
                 .build(),
-            headers: Vec::new(),
-            request_id: "test-channel".into(),
-            seqno: Mutex::new(0),
-            failure: Mutex::new(None),
-        })
+            Vec::new(),
+            "test-channel".into(),
+        ))
+    }
+
+    #[test]
+    fn queued_appends_overlap_and_keep_their_sequence_numbers() {
+        // A server that holds every append for a while. Serialized appends
+        // would need count * delay; pipelined ones finish in about one delay.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        const COUNT: usize = 8;
+        const DELAY: Duration = Duration::from_millis(300);
+        let (seq_tx, seq_rx) = mpsc::channel::<u64>();
+        thread::spawn(move || {
+            for _ in 0..COUNT {
+                let (mut socket, _) = listener.accept().unwrap();
+                let seq_tx = seq_tx.clone();
+                thread::spawn(move || {
+                    let body = http_request(&mut socket);
+                    let (frames, _) = parse_grpc_frames(&body);
+                    let seqno = parse_proto_fields(&frames[0].data)
+                        .into_iter()
+                        .find(|f| f.field_number == 3)
+                        .and_then(|f| f.varint_value)
+                        .unwrap_or(0);
+                    seq_tx.send(seqno).unwrap();
+                    thread::sleep(DELAY);
+                    let ack = grpc_web_envelope(b"grpc-status: 0\r\n", 0x80);
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ack.len()
+                    )
+                    .unwrap();
+                    socket.write_all(&ack).unwrap();
+                });
+            }
+        });
+        let bus = mock_bus(base);
+        let started = Instant::now();
+        for index in 0..COUNT - 1 {
+            bus.send(format!("message {index}").into_bytes());
+        }
+        // The blocking variant shares the pipeline instead of waiting its turn.
+        bus.append(b"last").unwrap();
+        assert!(bus.drain(Duration::from_secs(5)));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < DELAY * 3,
+            "appends were serialized: {elapsed:?} for {COUNT} x {DELAY:?}"
+        );
+        let mut seen: Vec<u64> = seq_rx.try_iter().collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..COUNT as u64).collect::<Vec<_>>());
+        assert!(bus.failure.lock().unwrap().is_none());
+        assert_eq!(*bus.in_flight.lock().unwrap(), 0);
     }
 
     #[test]
@@ -1760,11 +2042,18 @@ mod tests {
             let mut bodies = Vec::new();
             // Two independent task channels must arrive on this single socket.
             let (mut socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let ack = grpc_web_envelope(b"grpc-status: 0\r\n", 0x80);
             for _ in 0..2 {
                 bodies.push(http_request(&mut socket));
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", ack.len()).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    ack.len()
+                )
+                .unwrap();
                 socket.write_all(&ack).unwrap();
             }
             // Simulate an idle connection lost between tasks, without announcing
@@ -1772,9 +2061,16 @@ mod tests {
             drop(socket);
             closed_tx.send(()).unwrap();
             let (mut socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             bodies.push(http_request(&mut socket));
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ack.len()).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                ack.len()
+            )
+            .unwrap();
             socket.write_all(&ack).unwrap();
             bodies
         });
@@ -1783,14 +2079,12 @@ mod tests {
             if turn == 2 {
                 closed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
             }
-            let bus = AppendBus {
-                base_url: base.clone(),
-                http: transport.http.clone(),
-                headers: Vec::new(),
-                request_id: format!("task-{turn}"),
-                seqno: Mutex::new(0),
-                failure: Mutex::new(None),
-            };
+            let bus = AppendBus::new(
+                base.clone(),
+                transport.http.clone(),
+                Vec::new(),
+                format!("task-{turn}"),
+            );
             bus.append(b"prompt").unwrap();
             // Drop the task's client clone; the transport must retain its pool.
         }

@@ -1,5 +1,6 @@
 use super::agent_run::{run_agent_turn, CheckpointCallback, RunConfig, RunOptions};
 use super::checkpoint::{CheckpointState, CheckpointStore};
+use super::outside::outside_commands_from_options;
 use super::policy::{interaction_policy_from_options, web_fetch_allowed_from_options};
 use super::{
     approval::Approvals,
@@ -279,6 +280,7 @@ impl LocalPlatform {
             store: Arc::clone(&self.store),
             approvals: Arc::clone(&self.approvals),
             sessions: Arc::clone(&record.sessions),
+            outside_commands: outside_commands_from_options(&effective),
         });
         let cancel_thread = Arc::clone(&cancel);
         let policy = interaction_policy_from_options(&effective);

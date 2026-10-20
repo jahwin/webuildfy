@@ -368,6 +368,21 @@ struct SettingsPageView: View {
                         .foregroundStyle(Color.white.opacity(0.42))
                 }
             }
+            SettingsFieldRow(label: "Outside project") {
+                VStack(alignment: .leading, spacing: 4) {
+                    SettingsStyledTextField(
+                        text: credentialBinding(
+                            bucket: AiSettingsCredentialKeys.coding,
+                            field: AiSettingsCredentialKeys.cursorOutsideCommands
+                        ),
+                        placeholder: "rm, mkdir",
+                        isSecure: false
+                    )
+                    Text("Commands in this list cannot run outside the project until you approve them in the coding agent window. Separate names with commas, for example rm, mkdir, mv. Leave blank to use rm and mkdir.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.white.opacity(0.42))
+                }
+            }
         }
     }
 
