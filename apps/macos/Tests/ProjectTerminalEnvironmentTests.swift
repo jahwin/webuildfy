@@ -2,7 +2,7 @@ import XCTest
 @testable import WebuildfyMac
 
 final class ProjectTerminalEnvironmentTests: XCTestCase {
-    func testMergedPathKeepsPreferredDirectoriesFirstAndDropsDuplicates() {
+    func testMergedPathRespectsShellAndCurrentDirectoriesBeforeFallbacks() {
         let path = ProjectTerminalEnvironment.mergedPath(
             preferred: ["/opt/homebrew/bin", "/Users/me/.nvm/versions/node/v22.0.0/bin"],
             login: ["/opt/homebrew/bin", "/usr/bin"],
@@ -11,8 +11,17 @@ final class ProjectTerminalEnvironmentTests: XCTestCase {
 
         XCTAssertEqual(
             path,
-            "/opt/homebrew/bin:/Users/me/.nvm/versions/node/v22.0.0/bin:/usr/bin:/bin"
+            "/opt/homebrew/bin:/usr/bin:/bin:/Users/me/.nvm/versions/node/v22.0.0/bin"
         )
+    }
+
+    func testFallbackCannotOverrideSelectedPHPOrNodeVersion() {
+        let path = ProjectTerminalEnvironment.mergedPath(
+            preferred: ["/opt/homebrew/bin", "/node/v24/bin"],
+            login: ["/opt/homebrew/opt/php@8.3/bin", "/node/v22/bin", "/usr/bin"],
+            current: ["/opt/homebrew/bin", "/usr/bin"]
+        )
+        XCTAssertEqual(path, "/opt/homebrew/opt/php@8.3/bin:/node/v22/bin:/usr/bin:/opt/homebrew/bin:/node/v24/bin")
     }
 
     func testMissingDirectoryIsRejected() {

@@ -39,7 +39,7 @@ struct WorkspaceProjectActionLogsModal: View {
         VStack(spacing: 0) {
             header(action)
             logBody
-            if !logs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !logs.isEmpty {
                 footer(action)
             }
         }
@@ -100,7 +100,7 @@ struct WorkspaceProjectActionLogsModal: View {
                 )
                 .clipShape(Capsule())
 
-            iconButton(systemImage: "doc.on.doc", help: "Copy logs", disabled: logs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            iconButton(systemImage: "doc.on.doc", help: "Copy logs", disabled: logs.isEmpty) {
                 copyLogs()
             }
             iconButton(systemImage: "xmark", help: "Close") {
@@ -116,29 +116,9 @@ struct WorkspaceProjectActionLogsModal: View {
     }
 
     private var logBody: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                Text(logs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                     ? "No output yet. Run this action to see logs here."
-                     : logs)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(Color(red: 226 / 255, green: 232 / 255, blue: 240 / 255).opacity(0.88))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                    .padding(14)
-                    .id("logs-end")
-            }
-            .onChange(of: logs) { _, _ in
-                withAnimation(.linear(duration: 0.08)) {
-                    proxy.scrollTo("logs-end", anchor: .bottom)
-                }
-            }
-            .onAppear {
-                proxy.scrollTo("logs-end", anchor: .bottom)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(red: 8 / 255, green: 8 / 255, blue: 10 / 255).opacity(0.95))
+        ProjectActionLogView(text: logs)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(red: 8 / 255, green: 8 / 255, blue: 10 / 255).opacity(0.95))
     }
 
     private func footer(_ action: ProjectAction) -> some View {
@@ -202,19 +182,23 @@ struct WorkspaceProjectActionLogsModal: View {
     }
 
     private func copyLogs() {
-        let text = logs.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        guard let action else { return }
+        Task { @MainActor in
+            let text = await viewModel.fetchProjectActionLogs(action)
+            guard !text.isEmpty else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
     }
 
     private func sendToAgent(_ action: ProjectAction) async {
-        let prompt = Self.fixPrompt(action: action, logs: logs)
-        guard !prompt.isEmpty else { return }
         sendError = nil
         isSending = true
+        defer { isSending = false }
+        let latest = await viewModel.fetchProjectActionLogs(action)
+        let prompt = Self.fixPrompt(action: action, logs: latest)
+        guard !prompt.isEmpty else { return }
         let sent = await viewModel.sendCodingPrompt(prompt)
-        isSending = false
         if sent {
             close()
         } else {
@@ -236,5 +220,83 @@ struct WorkspaceProjectActionLogsModal: View {
         \(excerpt)
         ```
         """
+    }
+}
+
+/// Keep log retention and display bounded by bytes, without splitting UTF-8.
+enum ProjectActionLogText {
+    static func tail(_ text: String, maximumBytes: Int) -> String {
+        guard text.utf8.count > maximumBytes else { return text }
+        var bytes = text.utf8.suffix(maximumBytes)
+        while let first = bytes.first, first & 0xC0 == 0x80 { bytes = bytes.dropFirst() }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    static func displayed(_ text: String) -> String {
+        guard !text.isEmpty else { return "No output yet. Run this action to see logs here." }
+        let tail = tail(text, maximumBytes: 64 * 1024)
+        return tail.utf8.count < text.utf8.count
+            ? "[Showing latest 64 KB. Copy logs for all retained output.]\n" + tail
+            : tail
+    }
+}
+
+/// Native text storage appends small updates without SwiftUI laying out the whole
+/// retained log or animating a giant Text view for every output event.
+struct ProjectActionLogView: NSViewRepresentable {
+    let text: String
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        let view = NSTextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.drawsBackground = false
+        view.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        view.textColor = NSColor(srgbRed: 226 / 255, green: 232 / 255, blue: 240 / 255, alpha: 0.88)
+        view.textContainerInset = NSSize(width: 14, height: 14)
+        view.minSize = .zero
+        view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        view.isVerticallyResizable = true
+        view.isHorizontallyResizable = false
+        view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true
+        view.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: .greatestFiniteMagnitude)
+        view.layoutManager?.allowsNonContiguousLayout = true
+        scroll.documentView = view
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let view = scroll.documentView as? NSTextView else { return }
+        let displayed = ProjectActionLogText.displayed(text)
+        let previous = context.coordinator.displayed
+        guard displayed != previous else { return }
+        if !previous.isEmpty, displayed.hasPrefix(previous) {
+            let remainder = String(decoding: displayed.utf8.dropFirst(previous.utf8.count), as: UTF8.self)
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: view.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+                .foregroundColor: view.textColor ?? NSColor.textColor,
+            ]
+            view.textStorage?.append(NSAttributedString(string: remainder, attributes: attributes))
+        } else {
+            view.string = displayed
+        }
+        context.coordinator.displayed = displayed
+        // Resolve the bounded document before scrolling. With deferred text
+        // layout, scrollToEndOfDocument can otherwise stop at an old height.
+        if let container = view.textContainer {
+            view.layoutManager?.ensureLayout(for: container)
+        }
+        view.scrollRangeToVisible(NSRange(location: view.string.utf16.count, length: 0))
+    }
+
+    final class Coordinator {
+        var displayed = ""
     }
 }

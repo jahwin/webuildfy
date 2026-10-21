@@ -172,6 +172,8 @@ final class ProjectWorkspaceViewModel {
     var isSavingProjectAction = false
     /// True while close actions, voice, and the coding agent are shutting down.
     var isEndingSession = false
+    var endingSessionMessage = "Ending session..."
+    var endSessionError: String?
 
     private var actionPreviewLoadedURL: [Int: String] = [:]
     /// Tabs whose current document loaded. Cleared when that server is started again.
@@ -248,7 +250,7 @@ final class ProjectWorkspaceViewModel {
             guard let self, self.projectId == eventProjectId else { return }
             self.applyCodingAgentEvent(payload)
         }
-        ProjectActionsClient.shared.onStatusEvent = { [weak self] eventProjectId, payload in
+        ProjectActionsClient.shared.observeStatusEvents(owner: self) { [weak self] eventProjectId, payload in
             guard let self, self.projectId == eventProjectId else { return }
             self.applyProjectActionStatus(payload)
         }
@@ -1017,7 +1019,7 @@ final class ProjectWorkspaceViewModel {
             status: "working",
             startedAt: startedAt,
             items: [
-                CodingAgentStep(id: "start", label: "Starting coding task", status: "in_progress"),
+                CodingAgentStep(id: "start", label: "Starting a task", status: "in_progress"),
             ],
             lastCommand: task,
             summary: nil,
@@ -1955,18 +1957,42 @@ final class ProjectWorkspaceViewModel {
         isProgressPanelVisible = true
     }
 
-    /// Close actions run first, then anything still running, then voice, then the coding agent.
-    func prepareEndSession() async {
+    /// Keep the workspace open until its close actions have finished successfully.
+    func prepareEndSession() async -> Bool {
         isEndingSession = true
+        endSessionError = nil
+        endingSessionMessage = "Running close actions..."
+        if let projectPayload = projectActionsPayload() {
+            guard let databaseURL else {
+                return failEndSession("The project database is not ready. Please try again.")
+            }
+            let configured = await ProjectActionsClient.shared.configure(databasePath: databaseURL.path)
+            guard configured.ok else {
+                return failEndSession(configured.error ?? "Could not connect to project actions.")
+            }
+            let closed = await ProjectActionsClient.shared.runClose(project: projectPayload, projectId: projectId)
+            guard closed.ok else {
+                return failEndSession(closed.error ?? "A close action could not finish. Check its logs and try again.")
+            }
+        }
+        endingSessionMessage = "Stopping project actions..."
+        let stopped = await ProjectActionsClient.shared.stopAll(projectId: projectId)
+        guard stopped.ok else {
+            return failEndSession(stopped.error ?? "Could not stop the remaining project actions.")
+        }
+        endingSessionMessage = "Closing session..."
         stopPreviewWatches()
         persistPreviewSession()
         webHost.releaseRunningContent()
-        if let projectPayload = projectActionsPayload() {
-            _ = await ProjectActionsClient.shared.runClose(project: projectPayload, projectId: projectId)
-        }
-        _ = await ProjectActionsClient.shared.stopAll(projectId: projectId)
         stopVoiceAgent()
         await closeCodingAgent()
+        return true
+    }
+
+    private func failEndSession(_ message: String) -> Bool {
+        endSessionError = message
+        isEndingSession = false
+        return false
     }
 
     private func closeCodingAgent() async {
@@ -2091,10 +2117,14 @@ final class ProjectWorkspaceViewModel {
     }
 
     func fetchProjectActionLogs(_ action: ProjectAction) async -> String {
-        let result = await ProjectActionsClient.shared.getLogs(projectId: projectId, actionId: action.id)
+        let result = await ProjectActionsClient.shared.getLogs(projectId: action.projectId, actionId: action.id)
+        guard result.ok else {
+            appendProjectActionError(action.id, "Could not load action logs: \(result.error ?? "The actions host did not return logs.")")
+            return projectActionLogs[action.id] ?? ""
+        }
         let remote = result.logs ?? ""
         let local = projectActionLogs[action.id] ?? ""
-        let text = Self.mergedActionLogs(local: local, remote: remote)
+        let text = ProjectActionLogText.tail(Self.mergedActionLogs(local: local, remote: remote), maximumBytes: 512 * 1024)
         projectActionLogs[action.id] = text
         return text
     }
@@ -2158,11 +2188,7 @@ final class ProjectWorkspaceViewModel {
     private func appendProjectActionLog(_ actionId: Int, _ chunk: String) {
         guard !chunk.isEmpty else { return }
         let current = projectActionLogs[actionId] ?? ""
-        var next = current + chunk
-        if next.count > 512 * 1024 {
-            next = String(next.suffix(512 * 1024))
-        }
-        projectActionLogs[actionId] = next
+        projectActionLogs[actionId] = ProjectActionLogText.tail(current + chunk, maximumBytes: 512 * 1024)
     }
 
     private func appendProjectActionError(_ actionId: Int, _ message: String) {
@@ -2179,6 +2205,7 @@ final class ProjectWorkspaceViewModel {
         }
         let status = payload["status"] as? String ?? ""
 
+        if status == "running" { projectActionLogs[actionId] = "" }
         if status == "output", let chunk = payload["output"] as? String {
             appendProjectActionLog(actionId, chunk)
         }
@@ -2189,6 +2216,9 @@ final class ProjectWorkspaceViewModel {
         if let index = projectActions.firstIndex(where: { $0.id == actionId }) {
             switch status {
             case "running":
+                if isEndingSession, projectActions[index].runOnClose {
+                    endingSessionMessage = "Running \(projectActions[index].name)..."
+                }
                 let started = projectActions[index].status != "running"
                 projectActions[index].status = "running"
                 if let preview = payload["previewUrl"] as? String, !preview.isEmpty {

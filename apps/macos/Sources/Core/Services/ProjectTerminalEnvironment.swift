@@ -24,7 +24,8 @@ enum ProjectTerminalEnvironment {
         }
         values["PATH"] = mergedPath(
             preferred: preferredExecutableDirectories(),
-            login: splitPath(loginShellPath()),
+            // The interactive terminal itself loads the user's shell profile.
+            login: [],
             current: splitPath(values["PATH"] ?? "")
         )
         values["PWD"] = directory
@@ -41,16 +42,14 @@ enum ProjectTerminalEnvironment {
     static func mergedPath(preferred: [String], login: [String], current: [String]) -> String {
         var seen = Set<String>()
         var ordered: [String] = []
-        for directory in preferred + login + current {
+        // Respect configured tool versions before adding discovery fallbacks.
+        for directory in login + current + preferred {
             let trimmed = directory.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
             ordered.append(trimmed)
         }
         return ordered.joined(separator: ":")
     }
-
-    private static let loginPathLock = NSLock()
-    private static var cachedLoginPath: String?
 
     private static func isParentAppEnvironment(_ key: String) -> Bool {
         switch key {
@@ -128,47 +127,4 @@ enum ProjectTerminalEnvironment {
         return false
     }
 
-    private static func loginShellPath() -> String {
-        loginPathLock.lock()
-        if let cachedLoginPath {
-            loginPathLock.unlock()
-            return cachedLoginPath
-        }
-        loginPathLock.unlock()
-
-        let value = readLoginShellPath()
-        loginPathLock.lock()
-        if cachedLoginPath == nil {
-            cachedLoginPath = value
-        }
-        let resolved = cachedLoginPath ?? value
-        loginPathLock.unlock()
-        return resolved
-    }
-
-    private static func readLoginShellPath() -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: shell())
-        process.arguments = ["-lc", "printf %s \"$PATH\""]
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return ""
-        }
-
-        let deadline = Date().addingTimeInterval(3)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-        if process.isRunning {
-            process.terminate()
-            return ""
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8) ?? ""
-    }
 }

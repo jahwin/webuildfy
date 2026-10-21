@@ -5,11 +5,30 @@ import Foundation
 final class ProjectActionsClient {
     static let shared = ProjectActionsClient()
 
-    var onStatusEvent: ((Int, [String: Any]) -> Void)?
+    private struct StatusObserver {
+        weak var owner: AnyObject?
+        let receive: (Int, [String: Any]) -> Void
+    }
+
+    private var statusObservers: [ObjectIdentifier: StatusObserver] = [:]
+
+    /// Workspace State initial values can be constructed and discarded during a
+    /// SwiftUI redraw. Each surviving workspace must retain its own subscription.
+    func observeStatusEvents(owner: AnyObject, receive: @escaping (Int, [String: Any]) -> Void) {
+        statusObservers = statusObservers.filter { $0.value.owner != nil }
+        statusObservers[ObjectIdentifier(owner)] = StatusObserver(owner: owner, receive: receive)
+    }
+
+    func publishStatusEvent(projectId: Int, payload: [String: Any]) {
+        statusObservers = statusObservers.filter { $0.value.owner != nil }
+        // Copy before callbacks, which may themselves register a workspace.
+        let receivers = statusObservers.values.map(\.receive)
+        for receive in receivers { receive(projectId, payload) }
+    }
 
     private var process: Process?
     private var stdinHandle: FileHandle?
-    private var stdoutBuffer = ""
+    private let transport = ProjectActionsTransport()
     private var pending: [String: CheckedContinuation<ProjectActionsCommandResult, Never>] = [:]
     private var startContinuation: CheckedContinuation<Void, Error>?
     private var startTask: Task<Void, Error>?
@@ -119,13 +138,16 @@ final class ProjectActionsClient {
 
         return await withCheckedContinuation { continuation in
             pending[id] = continuation
-            do {
-                try write(message)
-            } catch {
+            guard let stdinHandle else {
                 pending.removeValue(forKey: id)
-                continuation.resume(
-                    returning: ProjectActionsCommandResult(ok: false, error: error.localizedDescription)
-                )
+                continuation.resume(returning: ProjectActionsCommandResult(ok: false, error: "Project actions host is not running."))
+                return
+            }
+            transport.write(message, to: stdinHandle) { [weak self] error in
+                Task { @MainActor in
+                    guard let error, let waiting = self?.pending.removeValue(forKey: id) else { return }
+                    waiting.resume(returning: ProjectActionsCommandResult(ok: false, error: error.localizedDescription))
+                }
             }
         }
     }
@@ -167,11 +189,20 @@ final class ProjectActionsClient {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
+        let transport = transport
+        transport.reset()
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor in
-                self?.consume(text)
+            guard !data.isEmpty else { return }
+            transport.consume(data) { objects in
+                // The read queue is serial. Preserve its order on the main queue
+                // so a delayed "running" event cannot clear output already shown.
+                DispatchQueue.main.async {
+                    for object in objects {
+                        guard let kind = object["kind"] as? String else { continue }
+                        self?.handle(kind: kind, object: object)
+                    }
+                }
             }
         }
         stderrPipe.fileHandleForReading.readabilityHandler = { handle in
@@ -205,35 +236,6 @@ final class ProjectActionsClient {
         }
     }
 
-    private func write(_ message: [String: Any]) throws {
-        guard let stdinHandle else {
-            throw ProjectActionsLaunchError.failed("Project actions host is not running.")
-        }
-        guard JSONSerialization.isValidJSONObject(message),
-              var data = try? JSONSerialization.data(withJSONObject: message)
-        else {
-            throw ProjectActionsLaunchError.failed("Could not encode project actions command.")
-        }
-        data.append(0x0A)
-        try stdinHandle.write(contentsOf: data)
-    }
-
-    private func consume(_ text: String) {
-        stdoutBuffer.append(text)
-        while let newline = stdoutBuffer.firstIndex(of: "\n") {
-            let line = String(stdoutBuffer[..<newline]).trimmingCharacters(in: .whitespacesAndNewlines)
-            stdoutBuffer.removeSubrange(...newline)
-            guard !line.isEmpty else { continue }
-            guard let data = line.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let kind = object["kind"] as? String
-            else {
-                continue
-            }
-            handle(kind: kind, object: object)
-        }
-    }
-
     private func handle(kind: String, object: [String: Any]) {
         switch kind {
         case "ready":
@@ -255,7 +257,7 @@ final class ProjectActionsClient {
         case "event":
             let projectId = object["projectId"] as? Int ?? (object["projectId"] as? NSNumber)?.intValue
             if let projectId, let payload = object["payload"] as? [String: Any] {
-                onStatusEvent?(projectId, payload)
+                publishStatusEvent(projectId: projectId, payload: payload)
             }
         default:
             break
@@ -305,6 +307,15 @@ final class ProjectActionsClient {
         } else if let count = data["stoppedCount"] as? NSNumber {
             result.stoppedCount = count.intValue
         }
+        if let failures = (data["results"] as? [[String: Any]])?.filter({ $0["success"] as? Bool == false }),
+           !failures.isEmpty {
+            result.ok = false
+            result.error = failures.map { failure in
+                let name = failure["name"] as? String ?? "Close action"
+                let message = failure["error"] as? String ?? "Could not finish."
+                return "\(name): \(message)"
+            }.joined(separator: "\n")
+        }
         return result
     }
 
@@ -335,5 +346,54 @@ final class ProjectActionsClient {
 
     static func hostExecutable() -> URL? {
         WebuildfySidecarLocator.url(for: .actions)
+    }
+}
+
+/// Frame raw bytes before decoding: pipe reads can split both JSON and UTF-8.
+/// Parsing and pipe writes must never occupy the main actor during a build.
+struct ProjectActionsMessageDecoder {
+    private var buffer = Data()
+
+    mutating func consume(_ data: Data) -> [[String: Any]] {
+        buffer.append(data)
+        var objects: [[String: Any]] = []
+        while let newline = buffer.firstIndex(of: 0x0A) {
+            let line = buffer[..<newline]
+            if let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                objects.append(object)
+            }
+            buffer.removeSubrange(...newline)
+        }
+        return objects
+    }
+}
+
+private final class ProjectActionsTransport: @unchecked Sendable {
+    private let readQueue = DispatchQueue(label: "webuildfy.actions.read", qos: .utility)
+    private let writeQueue = DispatchQueue(label: "webuildfy.actions.write", qos: .utility)
+    private var decoder = ProjectActionsMessageDecoder()
+
+    func reset() {
+        readQueue.async { self.decoder = ProjectActionsMessageDecoder() }
+    }
+
+    func consume(_ data: Data, completion: @escaping ([[String: Any]]) -> Void) {
+        readQueue.async {
+            let objects = self.decoder.consume(data)
+            if !objects.isEmpty { completion(objects) }
+        }
+    }
+
+    func write(_ message: [String: Any], to handle: FileHandle, completion: @escaping (Error?) -> Void) {
+        writeQueue.async {
+            do {
+                var data = try JSONSerialization.data(withJSONObject: message)
+                data.append(0x0A)
+                try handle.write(contentsOf: data)
+                completion(nil)
+            } catch {
+                completion(error)
+            }
+        }
     }
 }

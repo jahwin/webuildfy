@@ -723,21 +723,32 @@ fn http_transport_error(error: ureq::Error) -> SdkError {
 
 fn retryable_transport(error: &str) -> bool {
     // Application/auth/resource errors cannot be fixed by replaying a request.
-    !(error.contains("status 8") || error.contains("HTTP 401") || error.contains("HTTP 403"))
-        && (error.contains("timed out")
-            || error.contains("Connection")
-            || error.contains("connection")
-            || error.contains("reset")
-            || error.contains("unexpected end")
-            || error.contains("mid-frame")
-            || error.contains("closed early")
-            || error.contains("sequence gap")
-            || error.contains("before the turn completed")
-            || error.contains("status 14")
-            || error.contains("HTTP 502")
-            || error.contains("HTTP 503")
-            || error.contains("HTTP 504"))
+    // ureq prints `status code 401`; other paths print `HTTP 401`.
+    if error.contains("status 8") || has_http_status(error, 401) || has_http_status(error, 403) {
+        return false;
+    }
+    error.contains("timed out")
+        || error.contains("Connection")
+        || error.contains("connection")
+        || error.contains("reset")
+        || error.contains("unexpected end")
+        || error.contains("mid-frame")
+        || error.contains("closed early")
+        || error.contains("sequence gap")
+        || error.contains("before the turn completed")
+        || error.contains("status 14")
+        || has_http_status(error, 502)
+        || has_http_status(error, 503)
+        || has_http_status(error, 504)
 }
+
+/// Gateway blips show up as `HTTP 503` or ureq's `status code 503`.
+fn has_http_status(error: &str, code: u16) -> bool {
+    let http = format!("HTTP {code}");
+    let ureq = format!("status code {code}");
+    error.contains(&http) || error.contains(&ureq)
+}
+
 fn reconnecting_reader(
     bus: Arc<AppendBus>,
     cancel: Arc<AtomicBool>,
@@ -2000,6 +2011,20 @@ fn save_checkpoint(
 mod tests {
     use super::super::proto::*;
     use super::*;
+
+    #[test]
+    fn gateway_blips_match_ureq_status_code_and_http_status() {
+        let bidi = "https://api2.cursor.sh/aiserver.v1.BidiService/BidiAppend";
+        for code in [502, 503, 504] {
+            assert!(retryable_transport(&format!("{bidi}: status code {code}")));
+            assert!(retryable_transport(&format!("HTTP {code}")));
+        }
+        assert!(!retryable_transport(&format!("{bidi}: status code 401")));
+        assert!(!retryable_transport(&format!("{bidi}: status code 403")));
+        assert!(!retryable_transport("HTTP 401"));
+        assert!(!retryable_transport("HTTP 403"));
+        assert!(retryable_transport("Connection interrupted"));
+    }
 
     #[test]
     fn heartbeat_shutdown_wakes_waiters_and_latches_early_completion() {

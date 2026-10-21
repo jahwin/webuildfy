@@ -42,6 +42,14 @@ struct ProjectWorkspacePageView: View {
         } message: {
             Text(viewModel.voiceError ?? "")
         }
+        .alert("Could not end session", isPresented: Binding(
+            get: { viewModel.endSessionError != nil },
+            set: { if !$0 { viewModel.endSessionError = nil } }
+        )) {
+            Button("OK", role: .cancel) { viewModel.endSessionError = nil }
+        } message: {
+            Text(viewModel.endSessionError ?? "")
+        }
         .overlay {
             if viewModel.isEndingSession {
                 endingSessionOverlay
@@ -286,7 +294,7 @@ struct ProjectWorkspacePageView: View {
                 ProgressView()
                     .controlSize(.regular)
                     .tint(.white)
-                Text("Ending session...")
+                Text(viewModel.endingSessionMessage)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.82))
             }
@@ -329,7 +337,7 @@ struct ProjectWorkspacePageView: View {
         guard !viewModel.isEndingSession else { return }
         viewModel.isEndingSession = true
         Task {
-            await viewModel.prepareEndSession()
+            guard await viewModel.prepareEndSession() else { return }
             if let spaceId = viewModel.endSessionSpaceId() {
                 appState.navigate(to: .projects(spaceId: spaceId))
             } else {

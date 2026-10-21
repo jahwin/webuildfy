@@ -108,13 +108,12 @@ final class WorkspacePreviewRetryTests: XCTestCase {
     }
 
     private func sendStatus(_ status: String) {
-        ProjectActionsClient.shared.onStatusEvent?(-987_654, ["actionId": 1, "status": status])
+        ProjectActionsClient.shared.publishStatusEvent(projectId: -987_654, payload: ["actionId": 1, "status": status])
     }
 
     private func stop(_ model: ProjectWorkspaceViewModel) {
         sendStatus("stopped")
         for tab in model.previewTabs { model.webHost.remove(tab.id) }
-        ProjectActionsClient.shared.onStatusEvent = nil
     }
 }
 

@@ -14,7 +14,7 @@ struct CodingProgressSnapshot: Equatable {
     var summaryStatus: String?
 
     var summaryIsReady: Bool {
-        summaryStatus == "done" || summaryStatus == "error"
+        summaryStatus == "done" || summaryStatus == "error" || summaryStatus == "stopped"
     }
 
     init(event: [String: Any]) {

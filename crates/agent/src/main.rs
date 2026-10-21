@@ -301,7 +301,7 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
         prune_runs(&mut guard, project_id);
     }
     broadcast_runs(state, project_id);
-    publish_ui(state, project_id, &run_id, "working", &task, vec![step("start", "Starting coding task", "in_progress")], None, "idle");
+    publish_ui(state, project_id, &run_id, "working", &task, vec![step("start", "Starting a task", "in_progress")], None, "idle");
 
     let context_items = message.get("contextItems").and_then(Value::as_array).cloned();
     let preview_url = message.get("previewUrl").and_then(Value::as_str).map(str::to_string);
@@ -383,7 +383,7 @@ fn start_run(
     let has_attachments = context_items.as_ref().is_some_and(|items| {
         items.iter().any(|item| item.get("path").and_then(Value::as_str).is_some())
     });
-    let mut items = vec![step("start", "Starting coding task", "completed")];
+    let mut items = vec![step("start", "Starting a task", "in_progress")];
     if has_attachments {
         items.push(step("attachments", "Preparing attachments", "in_progress"));
     }
@@ -399,7 +399,6 @@ fn start_run(
     if has_attachments {
         upsert_step(&mut items, step("attachments", "Attachments ready", "completed"));
     }
-    upsert_step(&mut items, step("submit", "Sending task to Cursor", "in_progress"));
     publish_ui(&state, project_id, &run_id, "working", &task, items.clone(), None, "idle");
     if stop_was_requested(&state, project_id, &run_id) {
         release_busy(&state, project_id, &agent_id, ephemeral, &bridge);
@@ -446,6 +445,18 @@ fn start_run(
             return;
         }
     };
+    upsert_step(&mut items, step("start", "Starting a task", "completed"));
+    upsert_step(&mut items, step("project", "Working on Project", "in_progress"));
+    publish_ui(
+        &state,
+        project_id,
+        &run_id,
+        "working",
+        &task,
+        items.clone(),
+        None,
+        "idle",
+    );
     drive_run(
         state,
         bridge,
@@ -473,11 +484,11 @@ fn publish_stopped(state: &Shared, project_id: i64, run_id: &str, task: &str) {
         "idle",
         task,
         vec![
-            step("start", "Starting coding task", "completed"),
+            step("start", "Starting a task", "completed"),
             step("done", "Stopped", "completed"),
         ],
         Some("Stopped."),
-        "done",
+        "stopped",
     );
     finish_record(state, project_id, run_id);
     broadcast_runs(state, project_id);
@@ -491,7 +502,7 @@ fn fail_start(state: &Shared, project_id: i64, run_id: &str, task: &str, message
         "idle",
         task,
         vec![
-            step("start", "Starting coding task", "completed"),
+            step("start", "Starting a task", "completed"),
             step("done", &trim_text(message, 180), "error"),
         ],
         Some(message),
@@ -551,7 +562,13 @@ fn drive_run(
         reader = next;
     };
 
-    let summary_status = if failed { "error" } else { "done" };
+    let summary_status = if cancelled {
+        "stopped"
+    } else if failed {
+        "error"
+    } else {
+        "done"
+    };
     let label = if cancelled {
         "Stopped".into()
     } else if failed {
@@ -1035,6 +1052,9 @@ fn consume_stream(
             }
             if let Some(update) = activity_from_message(message) {
                 let quiet = update.status == "in_progress" && last_ui.elapsed() < Duration::from_millis(70);
+                if update.id == "project" {
+                    upsert_step(items, step("start", "Starting a task", "completed"));
+                }
                 upsert_step(items, update);
                 if quiet {
                     ui_dirty = true;
@@ -1050,6 +1070,9 @@ fn consume_stream(
         } else if let Some(step_value) = value.get("step") {
             if let Some(update) = activity_from_message(step_value) {
                 let quiet = update.status == "in_progress" && last_ui.elapsed() < Duration::from_millis(70);
+                if update.id == "project" {
+                    upsert_step(items, step("start", "Starting a task", "completed"));
+                }
                 upsert_step(items, update);
                 if quiet {
                     ui_dirty = true;
@@ -1550,17 +1573,17 @@ fn activity_from_message(message: &Value) -> Option<Step> {
         }
         "submission" => {
             let sending = body["state"] == "sending";
-            Some(step(
-                "submit",
-                if sending { "Sending task to Cursor" } else { "Working with Cursor" },
-                if sending { "in_progress" } else { "completed" },
-            ))
+            if sending {
+                Some(step("start", "Starting a task", "in_progress"))
+            } else {
+                Some(step("project", "Working on Project", "in_progress"))
+            }
         }
         "connection" => {
             if body["state"] == "reconnecting" {
                 Some(step("connection", "Reconnecting to Cursor", "in_progress"))
             } else {
-                Some(step("submit", "Working with Cursor", "completed"))
+                Some(step("project", "Working on Project", "in_progress"))
             }
         }
         "shell_output" => Some(step("shell-output", &trim_text(body["text"].as_str().unwrap_or(""),140), "in_progress")),
@@ -1720,7 +1743,7 @@ fn collapse_duplicate_tools(items: &mut Vec<Step>) {
 }
 
 fn is_meta_step(id: &str) -> bool {
-    matches!(id, "connection" | "start" | "submit" | "attachments" | "done" | "status" | "thinking")
+    matches!(id, "connection" | "start" | "submit" | "project" | "attachments" | "done" | "status" | "thinking")
 }
 
 fn tool_work_key(item: &Step) -> String {
@@ -1749,7 +1772,7 @@ fn publish_ui(
         };
         let kind = match item.id.as_str() {
             "thinking" => "thought",
-            "status" | "start" | "attachments" | "submit" | "done" => "status",
+            "status" | "start" | "attachments" | "submit" | "project" | "done" => "status",
             _ => "tool",
         };
         json!({

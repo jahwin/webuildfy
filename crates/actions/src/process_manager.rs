@@ -16,6 +16,7 @@ use std::os::unix::process::CommandExt;
 
 const MAX_ACTION_OUTPUT_CHARS: usize = 512 * 1024;
 const OUTPUT_BROADCAST_INTERVAL_MS: u64 = 250;
+const MAX_PENDING_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ActionStatusEvent {
@@ -49,12 +50,14 @@ struct RunningEntry {
 struct OutputQueueEntry {
     pending: String,
     last_flush: Instant,
+    truncated: bool,
 }
 
 struct Inner {
     lifecycle: Mutex<()>,
     running: Mutex<HashMap<String, RunningEntry>>,
     completed_output: Mutex<HashMap<String, String>>,
+    completed_exit: Mutex<HashMap<String, Result<i32, String>>>,
     output_queue: Mutex<HashMap<String, OutputQueueEntry>>,
     preview_ready_sent: Mutex<HashMap<String, bool>>,
     voice_session_active: AtomicBool,
@@ -72,6 +75,7 @@ impl ProcessManager {
                 lifecycle: Mutex::new(()),
                 running: Mutex::new(HashMap::new()),
                 completed_output: Mutex::new(HashMap::new()),
+                completed_exit: Mutex::new(HashMap::new()),
                 output_queue: Mutex::new(HashMap::new()),
                 preview_ready_sent: Mutex::new(HashMap::new()),
                 voice_session_active: AtomicBool::new(false),
@@ -138,6 +142,10 @@ impl ProcessManager {
         let output = entry.output_buffer.clone();
         drop(running);
         self.store_completed(&key, &output);
+        self.inner.completed_exit.lock().unwrap().insert(
+            key.clone(),
+            Err("Action was stopped before it finished.".into()),
+        );
         self.flush_output(project_id, action_id, true);
         self.inner.output_queue.lock().unwrap().remove(&key);
         self.inner.preview_ready_sent.lock().unwrap().remove(&key);
@@ -220,6 +228,7 @@ impl ProcessManager {
         {
             let mut running = self.inner.running.lock().unwrap();
             self.inner.completed_output.lock().unwrap().remove(&key);
+            self.inner.completed_exit.lock().unwrap().remove(&key);
             self.inner.preview_ready_sent.lock().unwrap().remove(&key);
             running.insert(
                 key.clone(),
@@ -300,25 +309,24 @@ impl ProcessManager {
     ) -> Result<i32, String> {
         self.run_action(project_id, action_id, command, cwd, false, preview_url)?;
         let deadline = Instant::now() + timeout;
+        let key = Self::key(project_id, action_id);
         loop {
+            // Completion is published under the lifecycle lock. Merely seeing
+            // the child disappear can race with recording its exit status.
+            {
+                let _lifecycle = self.inner.lifecycle.lock().unwrap();
+                if !self.is_action_running(project_id, action_id) {
+                    return match self.inner.completed_exit.lock().unwrap().get(&key) {
+                        Some(Ok(0)) => Ok(0),
+                        Some(Ok(code)) => Err(format!("Process exited with code {code}.")),
+                        Some(Err(error)) => Err(error.clone()),
+                        None => Err("Action ended without an exit status.".into()),
+                    };
+                }
+            }
             if Instant::now() >= deadline {
                 let _ = self.stop_action(project_id, action_id);
                 return Err(format!("Action timed out after {}s.", timeout.as_secs()));
-            }
-            if !self.is_action_running(project_id, action_id) {
-                let key = Self::key(project_id, action_id);
-                let output = self
-                    .inner
-                    .completed_output
-                    .lock()
-                    .unwrap()
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_default();
-                if output.contains("[Process exited with code") {
-                    return Err(output.chars().rev().take(500).collect::<String>());
-                }
-                return Ok(0);
             }
             thread::sleep(Duration::from_millis(200));
         }
@@ -420,7 +428,10 @@ impl ProcessManager {
                     entry.output_buffer = entry.output_buffer[start..].to_string();
                 }
                 if entry.preview_url.is_none() {
-                    if let Some(url) = extract_dev_url(&entry.output_buffer) {
+                    // Search only recent output; rescanning the entire retained log for
+                    // every chunk makes verbose builds progressively more expensive.
+                    let recent = bounded_tail(&entry.output_buffer, 8192);
+                    if let Some(url) = extract_dev_url(recent) {
                         entry.preview_url = Some(url.clone());
                         detected_url = Some(url);
                     }
@@ -442,18 +453,24 @@ impl ProcessManager {
             let entry = queue.entry(key).or_insert(OutputQueueEntry {
                 pending: String::new(),
                 last_flush: Instant::now(),
+                truncated: false,
             });
             entry.pending.push_str(text);
+            if entry.pending.len() > MAX_PENDING_OUTPUT_BYTES {
+                entry.pending = bounded_tail(&entry.pending, MAX_PENDING_OUTPUT_BYTES).to_string();
+                entry.truncated = true;
+            }
         }
-        // Send each chunk right away. Waiting for a later chunk left logs blank
-        // when a dev server printed once and then sat idle.
-        self.flush_output(project_id, action_id, true);
+        // The child monitor flushes on a timer, including when a server prints
+        // once and then goes idle. Pipe readers never publish per-chunk UI work.
     }
 
     fn flush_output(&self, project_id: i64, action_id: i64, force: bool) {
-        if !force && self.inner.voice_session_active.load(Ordering::SeqCst) {
-            return;
-        }
+        let interval_ms = if self.inner.voice_session_active.load(Ordering::SeqCst) {
+            1000
+        } else {
+            OUTPUT_BROADCAST_INTERVAL_MS
+        };
         let key = Self::key(project_id, action_id);
         let chunk = {
             let mut queue = self.inner.output_queue.lock().unwrap();
@@ -463,12 +480,13 @@ impl ProcessManager {
             if entry.pending.is_empty() {
                 return;
             }
-            if !force
-                && (entry.last_flush.elapsed().as_millis() as u64) < OUTPUT_BROADCAST_INTERVAL_MS
-            {
+            if !force && (entry.last_flush.elapsed().as_millis() as u64) < interval_ms {
                 return;
             }
-            let out = std::mem::take(&mut entry.pending);
+            let mut out = std::mem::take(&mut entry.pending);
+            if std::mem::take(&mut entry.truncated) {
+                out.insert_str(0, "[Live output truncated; showing latest output]\n");
+            }
             entry.last_flush = Instant::now();
             out
         };
@@ -542,8 +560,24 @@ impl ProcessManager {
                     return Some(Ok(code));
                 }
                 Ok(None) => {
+                    let project_id = entry.project_id;
+                    let action_id = entry.action_id;
                     drop(running);
-                    thread::sleep(Duration::from_millis(200));
+                    // Independent of new output, so the final partial batch is
+                    // delivered even while the process remains alive and idle.
+                    let _lifecycle = self.inner.lifecycle.lock().unwrap();
+                    if self
+                        .inner
+                        .running
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .is_some_and(|entry| entry.run_id == run_id)
+                    {
+                        self.flush_output(project_id, action_id, false);
+                    }
+                    drop(_lifecycle);
+                    thread::sleep(Duration::from_millis(100));
                 }
                 Err(e) => return Some(Err(e.to_string())),
             }
@@ -591,6 +625,11 @@ impl ProcessManager {
             let output = entry.output_buffer.clone();
             drop(running);
             self.store_completed(key, &output);
+            self.inner
+                .completed_exit
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), exit.clone());
             hint
         };
         self.flush_output(project_id, action_id, true);
@@ -733,19 +772,27 @@ impl ProcessManager {
         #[cfg(unix)]
         {
             let pid = child.id();
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(format!("-{pid}"))
-                .status();
+            // Signal the process group directly: command-line kill implementations
+            // disagree on parsing a negative PID and can leave bundler children alive.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGTERM);
+            }
             thread::sleep(Duration::from_millis(400));
-            let _ = Command::new("kill")
-                .arg("-KILL")
-                .arg(format!("-{pid}"))
-                .status();
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
         }
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+fn bounded_tail(text: &str, max_bytes: usize) -> &str {
+    let mut start = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 fn build_action_env() -> Vec<(String, String)> {
@@ -753,6 +800,7 @@ fn build_action_env() -> Vec<(String, String)> {
     let mut env: HashMap<String, String> = std::env::vars()
         .filter(|(key, _)| !is_parent_app_env(key))
         .collect();
+    // Fallbacks help GUI launches; the user's shell startup keeps final control.
     env.insert("PATH".into(), build_action_path());
     env.insert("FORCE_COLOR".into(), "1".into());
     env.insert("NODE_OPTIONS".into(), "--dns-result-order=ipv4first".into());
@@ -786,16 +834,12 @@ fn user_shell() -> String {
 
 fn spawn_action_command(command: &str, cwd: &Path) -> Result<Child, String> {
     let shell = user_shell();
-    // Login startup (.zprofile) often puts an old system Node ahead of nvm, and
-    // sometimes changes directory. Go back to the project after that, then run.
-    let path = build_action_path();
+    // Match an ordinary terminal: tool managers, PHP version selection, aliases,
+    // and exported variables are frequently configured in .zshrc / .bashrc.
+    // Do not overwrite PATH after startup. Restore cwd if a profile changed it.
     let dir = shell_quote(&cwd.to_string_lossy());
-    let wrapped = format!(
-        "cd {dir} || exit 1\nexport PWD={dir}\nexport PATH={}\nhash -r 2>/dev/null || true\n{}",
-        shell_quote(&path),
-        command
-    );
-    spawn_logged_command(&shell, &["-lc", &wrapped], cwd)
+    let wrapped = format!("cd {dir} || exit 1\nexport PWD={dir}\n{command}");
+    spawn_logged_command(&shell, &["-lic", &wrapped], cwd)
 }
 
 fn shell_quote(value: &str) -> String {
@@ -812,20 +856,31 @@ fn spawn_logged_command(program: &str, args: &[&str], cwd: &Path) -> Result<Chil
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     #[cfg(unix)]
-    {
-        cmd.process_group(0);
+    unsafe {
+        // A separate process group still inherits the app's controlling terminal.
+        // When the app was launched from Terminal, interactive zsh then tries to
+        // acquire that terminal and stops on SIGTTOU before reading its profile.
+        // A new session detaches the terminal and also creates the process group
+        // used by stop_action to terminate the command and its descendants.
+        // setsid is async-signal-safe; do no allocation or locking before exec.
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
     }
     cmd.spawn().map_err(|e| e.to_string())
 }
 
 fn build_action_path() -> String {
     let preferred = resolve_preferred_node_bin_dirs();
-    let login = split_path(&login_shell_path());
     let current = split_path(&std::env::var("PATH").unwrap_or_default());
 
     let mut seen = std::collections::HashSet::new();
     let mut all = Vec::new();
-    for dir in preferred.into_iter().chain(login).chain(current) {
+    for dir in current.into_iter().chain(preferred) {
         if dir.is_empty() || !seen.insert(dir.clone()) {
             continue;
         }
@@ -840,32 +895,6 @@ fn split_path(path: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
-}
-
-fn login_shell_path() -> String {
-    use std::sync::mpsc;
-    use std::sync::OnceLock;
-
-    static CACHED: OnceLock<String> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
-                let output = Command::new(user_shell())
-                    .arg("-lc")
-                    .arg("printf %s \"$PATH\"")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .output();
-                let _ = tx.send(output);
-            });
-            match rx.recv_timeout(Duration::from_secs(3)) {
-                Ok(Ok(output)) => String::from_utf8(output.stdout).unwrap_or_default(),
-                _ => String::new(),
-            }
-        })
-        .clone()
 }
 
 fn resolve_preferred_node_bin_dirs() -> Vec<String> {
@@ -1023,6 +1052,242 @@ mod tests {
 
     fn manager() -> ProcessManager {
         ProcessManager::new(Arc::new(|_| {}))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn action_runs_when_host_inherits_a_controlling_terminal() {
+        use std::os::fd::{FromRawFd, RawFd};
+
+        // Reproduce scripts/run-macos-app.sh: the app has a controlling terminal,
+        // while each action is a background process group with piped output.
+        let mut master: RawFd = -1;
+        let mut slave: RawFd = -1;
+        unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let _master = unsafe { fs::File::from_raw_fd(master) };
+        let slave = unsafe { fs::File::from_raw_fd(slave) };
+        let profile = std::env::temp_dir().join(format!("actions-tty-{}", std::process::id()));
+        fs::create_dir_all(&profile).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "process_manager::tests::controlling_terminal_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("SHELL", "/bin/zsh")
+            .env("ZDOTDIR", &profile)
+            .stdin(slave)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::signal(libc::SIGTTIN, libc::SIG_DFL);
+                libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        let _ = fs::remove_dir_all(profile);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess helper"]
+    fn controlling_terminal_child() {
+        unsafe {
+            assert_eq!(libc::tcgetpgrp(0), libc::getpgrp());
+        }
+        let mut child = spawn_action_command(
+            "printf 'action-stdout\\n'; printf 'action-stderr\\n' >&2",
+            &std::env::temp_dir(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                ProcessManager::kill_process_tree(&mut child);
+                panic!("action never executed: interactive shell stopped by inherited terminal job control");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("action-stdout"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("action-stderr"));
+    }
+
+    #[test]
+    fn action_uses_interactive_profile_and_restores_project_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "actions-profile-{}",
+            NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bin = root.join("selected php/bin");
+        let cwd = root.join("project's folder");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(bin.join("php"), "#!/bin/sh\nprintf 'selected-php\\n'\n").unwrap();
+        fs::set_permissions(bin.join("php"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join(".zprofile"), "cd /\n").unwrap();
+        fs::write(root.join(".zshrc"), format!(
+            "export PATH={}:$PATH\nexport ACTION_PROFILE=loaded\nprofile_tool() {{ printf 'profile-function\\n'; }}\n",
+            shell_quote(&bin.to_string_lossy())
+        )).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process_manager::tests::shell_profile_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("SHELL", "/bin/zsh")
+            .env("ZDOTDIR", &root)
+            .env("ACTION_TEST_CWD", &cwd)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "subprocess helper"]
+    fn shell_profile_child() {
+        let cwd = PathBuf::from(std::env::var("ACTION_TEST_CWD").unwrap());
+        let output = spawn_action_command(
+            "php; profile_tool; printf '%s\\n' \"$ACTION_PROFILE\"; pwd",
+            &cwd,
+        )
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("selected-php"), "{text}");
+        assert!(text.contains("profile-function"), "{text}");
+        assert!(text.contains("loaded"), "{text}");
+        assert!(text.contains(&*cwd.to_string_lossy()), "{text}");
+    }
+
+    #[test]
+    fn burst_output_is_batched_and_pending_memory_is_bounded() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let pm = ProcessManager::new(Arc::new(move |event| captured.lock().unwrap().push(event)));
+        for _ in 0..1024 {
+            pm.queue_output(1, 1, &"✓".repeat(1024));
+        }
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "pipe readers must not flood IPC"
+        );
+        assert!(
+            pm.inner.output_queue.lock().unwrap()["1:1"].pending.len() <= MAX_PENDING_OUTPUT_BYTES
+        );
+        pm.flush_output(1, 1, true);
+        let captured = events.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let text = captured[0].output.as_ref().unwrap();
+        assert!(text.starts_with("[Live output truncated;"));
+        assert!(text.ends_with('✓'));
+    }
+
+    #[test]
+    fn close_action_wait_uses_exit_status_instead_of_log_text() {
+        let pm = ProcessManager::new(Arc::new(|_| {}));
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            pm.run_action_and_wait(
+                1,
+                901,
+                "printf '[Process exited with code is only text\\n'; sleep 1",
+                &std::env::temp_dir(),
+                None,
+                timeout,
+            ),
+            Ok(0),
+        );
+        assert_eq!(
+            pm.run_action_and_wait(
+                1,
+                901,
+                "exit 7",
+                &std::env::temp_dir(),
+                None,
+                timeout,
+            ),
+            Err("Process exited with code 7.".into()),
+        );
+    }
+
+    #[test]
+    fn idle_server_delivers_output_without_waiting_for_another_chunk() {
+        for voice_active in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let pm = ProcessManager::new(Arc::new(move |event| {
+                let _ = tx.send(event);
+            }));
+            pm.set_voice_session_active(voice_active);
+            pm.run_action(
+                1,
+                5,
+                "printf 'server-ready\\n'; sleep 30",
+                &std::env::temp_dir(),
+                true,
+                None,
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut delivered = false;
+            while let Ok(event) =
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                if event
+                    .output
+                    .as_deref()
+                    .is_some_and(|text| text.contains("server-ready"))
+                {
+                    delivered = true;
+                    break;
+                }
+            }
+            let still_running = pm.is_action_running(1, 5);
+            pm.stop_action(1, 5).unwrap();
+            assert!(
+                delivered && still_running,
+                "output must arrive while server is idle, voice={voice_active}"
+            );
+        }
     }
 
     #[test]

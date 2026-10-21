@@ -63,7 +63,14 @@ fn main() {
             Ok(v) => v,
             Err(_) => continue,
         };
-        handle_message(Arc::clone(&state), &stdout, message);
+        if message["cmd"].as_str() == Some("runClose") {
+            // Close hooks may take minutes. Keep logs and stop controls available.
+            let state = Arc::clone(&state);
+            let stdout = Arc::clone(&stdout);
+            std::thread::spawn(move || handle_message(state, &stdout, message));
+        } else {
+            handle_message(Arc::clone(&state), &stdout, message);
+        }
     }
 }
 
@@ -433,37 +440,44 @@ fn cmd_run_close(state: &Arc<AppState>, message: &Value) -> Result<Option<Value>
         .and_then(|v| v.as_i64())
         .ok_or_else(|| "projectId is required.".to_string())?;
 
-    // Leave other actions running. Session end runs these first, then stops whatever is still up.
-    with_conn(state, |conn| {
-        let actions = list_close_project_actions(conn, project_id).map_err(|e| e.to_string())?;
-        let mut results = Vec::new();
-        for action in actions {
-            let cwd = action_cwd(conn, &action, &project_path, is_workspace, &folders)
-                .map_err(|e| e.to_string())?;
-            let result = state.processes.run_action_and_wait(
-                project_id,
-                action.id,
-                &action.command,
-                std::path::Path::new(&cwd),
-                action.preview_url.clone(),
-                std::time::Duration::from_secs(300),
-            );
-            results.push(json!({
-                "actionId": action.id,
-                "name": action.name,
-                "success": result.is_ok(),
-                "error": result.err(),
-            }));
-        }
-        let failed = results
-            .iter()
-            .filter(|r| r.get("success").and_then(|v| v.as_bool()) == Some(false))
-            .count();
-        Ok(Some(json!({
-            "results": results,
-            "failedCount": failed,
-        })))
-    })
+    // Resolve database data first; never hold the connection lock while waiting
+    // for a command, otherwise even listing actions stalls behind a close hook.
+    let actions = with_conn(state, |conn| {
+        list_close_project_actions(conn, project_id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|action| {
+                let cwd = action_cwd(conn, &action, &project_path, is_workspace, &folders)
+                    .map_err(|e| e.to_string())?;
+                Ok((action, cwd))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })?;
+    let mut results = Vec::new();
+    for (action, cwd) in actions {
+        let result = state.processes.run_action_and_wait(
+            project_id,
+            action.id,
+            &action.command,
+            std::path::Path::new(&cwd),
+            action.preview_url.clone(),
+            std::time::Duration::from_secs(300),
+        );
+        results.push(json!({
+            "actionId": action.id,
+            "name": action.name,
+            "success": result.is_ok(),
+            "error": result.err(),
+        }));
+    }
+    let failed = results
+        .iter()
+        .filter(|r| r.get("success").and_then(|v| v.as_bool()) == Some(false))
+        .count();
+    Ok(Some(json!({
+        "results": results,
+        "failedCount": failed,
+    })))
 }
 
 fn cmd_get_logs(state: &Arc<AppState>, message: &Value) -> Result<Option<Value>, String> {

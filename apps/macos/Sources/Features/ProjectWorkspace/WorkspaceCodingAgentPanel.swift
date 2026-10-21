@@ -593,7 +593,7 @@ struct WorkspaceCodingAgentPanel: View {
                     maxHeight: min(220, max(80, bounds.height * 0.4)),
                     scrollTargetID: activeProgressStepID(in: items),
                     scrollToken: stepTrackingToken,
-                    shouldAutoScroll: isWorking,
+                    shouldAutoScroll: true,
                     onAutoScroll: { UiSounds.play(.codingAgentAutoScroll) }
                 ) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -614,34 +614,55 @@ struct WorkspaceCodingAgentPanel: View {
         if let active = items.last(where: { $0.status == "in_progress" }) {
             return active.id
         }
+        if let done = items.last(where: { $0.id == "done" }) {
+            return done.id
+        }
         if let running = items.last(where: { $0.status != "completed" && $0.status != "error" }) {
             return running.id
         }
         return items.last?.id
     }
 
+    private static func isRunStopped(_ run: CodingAgentRunState) -> Bool {
+        run.summaryStatus == "stopped"
+            || run.items.contains { isStoppedStep($0) }
+    }
+
+    private static func isStoppedStep(_ item: CodingAgentStep) -> Bool {
+        item.id == "done" && item.label == "Stopped"
+    }
+
     private func stepCard(_ item: CodingAgentStep) -> some View {
         let inProgress = item.status != "completed" && item.status != "error"
         let isError = item.status == "error"
+        let isStopped = Self.isStoppedStep(item)
         return HStack(alignment: .top, spacing: 8) {
-            stepIndicator(item.status)
+            stepIndicator(status: item.status, stopped: isStopped)
                 .padding(.top, 1)
             Text(item.label)
                 .font(.system(size: 11))
-                .foregroundStyle(isError ? Color(red: 254 / 255, green: 202 / 255, blue: 202 / 255) : (inProgress ? Color(red: 221 / 255, green: 214 / 255, blue: 254 / 255) : Color.white.opacity(0.88)))
+                .foregroundStyle(
+                    isError
+                        ? Color(red: 254 / 255, green: 202 / 255, blue: 202 / 255)
+                        : (isStopped
+                            ? Color(red: 252 / 255, green: 165 / 255, blue: 165 / 255)
+                            : (inProgress ? Color(red: 221 / 255, green: 214 / 255, blue: 254 / 255) : Color.white.opacity(0.88)))
+                )
                 .lineLimit(isError ? 4 : 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .background(
-            inProgress ? Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255).opacity(0.08) : Color.white.opacity(0.03),
+            inProgress
+                ? Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255).opacity(0.08)
+                : (isStopped ? Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255).opacity(0.12) : Color.white.opacity(0.03)),
             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
         .overlay {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .strokeBorder(
-                    isError
+                    isError || isStopped
                         ? Color(red: 248 / 255, green: 113 / 255, blue: 113 / 255).opacity(0.35)
                         : (inProgress ? Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.22) : Color.white.opacity(0.05)),
                     lineWidth: 1
@@ -807,6 +828,7 @@ struct WorkspaceCodingAgentPanel: View {
                 ForEach(Array(viewModel.codingRuns.enumerated()), id: \.element.id) { index, run in
                     let selected = run.runId == viewModel.selectedCodingRunId
                     let working = run.status == "working"
+                    let stopped = Self.isRunStopped(run)
                     HStack(spacing: 2) {
                         Button {
                             viewModel.selectCodingRun(run.runId)
@@ -814,6 +836,12 @@ struct WorkspaceCodingAgentPanel: View {
                             HStack(spacing: 5) {
                                 if working {
                                     ProgressView().controlSize(.mini)
+                                } else if stopped {
+                                    Image(systemName: "stop.fill")
+                                        .font(.system(size: 7, weight: .bold))
+                                        .foregroundStyle(Color(red: 252 / 255, green: 165 / 255, blue: 165 / 255))
+                                        .frame(width: 14, height: 14)
+                                        .background(Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255).opacity(0.22), in: Circle())
                                 } else {
                                     Text("\(index + 1)")
                                         .font(.system(size: 8, weight: .bold))
@@ -849,7 +877,9 @@ struct WorkspaceCodingAgentPanel: View {
                         Capsule().strokeBorder(
                             working
                                 ? Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255).opacity(selected ? 0.55 : 0.35)
-                                : (selected ? Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.45) : Color.white.opacity(0.08)),
+                                : (stopped
+                                    ? Color(red: 248 / 255, green: 113 / 255, blue: 113 / 255).opacity(selected ? 0.62 : 0.42)
+                                    : (selected ? Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.45) : Color.white.opacity(0.08))),
                             lineWidth: 1
                         )
                     }
@@ -930,19 +960,25 @@ struct WorkspaceCodingAgentPanel: View {
     }
 
     @ViewBuilder
-    private func stepIndicator(_ status: String) -> some View {
-        switch status {
-        case "completed":
-            Image(systemName: "checkmark")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Color(red: 34 / 255, green: 197 / 255, blue: 94 / 255))
-        case "error":
-            Image(systemName: "exclamationmark.circle")
-                .font(.system(size: 11, weight: .semibold))
+    private func stepIndicator(status: String, stopped: Bool = false) -> some View {
+        if stopped {
+            Image(systemName: "stop.fill")
+                .font(.system(size: 9, weight: .bold))
                 .foregroundStyle(Color(red: 248 / 255, green: 113 / 255, blue: 113 / 255))
-        default:
-            ProgressView().controlSize(.mini)
-                .tint(Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255))
+        } else {
+            switch status {
+            case "completed":
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(Color(red: 34 / 255, green: 197 / 255, blue: 94 / 255))
+            case "error":
+                Image(systemName: "exclamationmark.circle")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(red: 248 / 255, green: 113 / 255, blue: 113 / 255))
+            default:
+                ProgressView().controlSize(.mini)
+                    .tint(Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255))
+            }
         }
     }
 
@@ -1385,6 +1421,12 @@ struct CodingLastCommandOverlay: View {
                 "Failed",
                 StarterTheme.errorText,
                 Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255).opacity(0.16)
+            )
+        case "stopped":
+            return (
+                "Stopped",
+                Color(red: 252 / 255, green: 165 / 255, blue: 165 / 255),
+                Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255).opacity(0.2)
             )
         case "done":
             return (
