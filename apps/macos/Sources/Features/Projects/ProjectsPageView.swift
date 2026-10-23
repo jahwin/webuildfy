@@ -100,17 +100,7 @@ struct ProjectsPageView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background {
-                ZStack {
-                    StarterTheme.background
-                    RadialGradient(
-                        colors: [StarterTheme.violet.opacity(0.08), .clear],
-                        center: .topLeading,
-                        startRadius: 0,
-                        endRadius: 420
-                    )
-                }
-            }
+            .background(StarterTheme.background)
 
             ProjectsFilterPanelView(
                 isOpen: isFilterPanelOpen,
@@ -348,10 +338,10 @@ struct ProjectsPageView: View {
             } else {
                 LazyVGrid(
                     columns: viewMode == .grid
-                        ? [GridItem(.adaptive(minimum: 280, maximum: 380), spacing: 18)]
+                        ? [GridItem(.adaptive(minimum: 240, maximum: 300), spacing: 16)]
                         : [GridItem(.flexible())],
                     alignment: .leading,
-                    spacing: 18
+                    spacing: 16
                 ) {
                     ForEach(Array(filteredProjects.enumerated()), id: \.element.id) { index, project in
                         ProjectsPageProjectCard(

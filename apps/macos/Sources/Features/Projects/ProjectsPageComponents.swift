@@ -106,6 +106,7 @@ struct ProjectsEmptyStateView: View {
 struct ProjectEmblem: View {
     let project: Project
     var size: CGFloat = 46
+    var showsWorkspaceBadge = true
 
     private var cornerRadius: CGFloat { size * 0.28 }
 
@@ -118,7 +119,7 @@ struct ProjectEmblem: View {
                         .strokeBorder(accent.opacity(0.25), lineWidth: 1)
                 }
             emblemContent
-            if project.isWorkspace {
+            if project.isWorkspace && showsWorkspaceBadge {
                 Image(systemName: "square.stack.3d.up.fill")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(accent)
@@ -176,9 +177,9 @@ struct ProjectsPageProjectCard: View {
                     if viewMode == .grid { gridContent }
                     else { listContent }
                 }
-                .padding(20)
+                .padding(viewMode == .grid ? 18 : 20)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(RoundedRectangle(cornerRadius: 18))
+                .contentShape(RoundedRectangle(cornerRadius: 16))
             }
             .buttonStyle(.plain)
             .simultaneousGesture(TapGesture(count: 2).onEnded { onOpen() })
@@ -190,28 +191,24 @@ struct ProjectsPageProjectCard: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(project.isPinned ? accent : Color.white.opacity(isHovering ? 0.75 : 0.35))
                     .frame(width: 30, height: 30)
-                    .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(project.isPinned ? 0.08 : 0.03)))
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(isHovering ? 0.04 : 0)))
             }
             .buttonStyle(.plain)
             .help(project.isPinned ? "Unpin project" : "Pin project")
             .accessibilityLabel(project.isPinned ? "Unpin \(displayName)" : "Pin \(displayName)")
-            .padding(16)
+            .padding(viewMode == .grid ? 12 : 16)
         }
         .background {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(StarterTheme.cardBackground)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(red: 16 / 255, green: 17 / 255, blue: 19 / 255))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(Color.white.opacity(isHovering ? 0.025 : 0))
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(LinearGradient(colors: [accent.opacity(isSelected ? 0.12 : 0.045), .clear], startPoint: .topLeading, endPoint: .bottomTrailing))
                 }
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(isDropTarget || isSelected ? accent.opacity(0.65) : Color.white.opacity(isHovering ? 0.18 : 0.09), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(isDropTarget || isSelected ? accent.opacity(0.65) : Color.white.opacity(isHovering ? 0.22 : 0.12), lineWidth: 1)
                 .allowsHitTesting(false)
         }
         .overlay {
@@ -243,120 +240,117 @@ struct ProjectsPageProjectCard: View {
 
     private var gridContent: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                ProjectEmblem(project: project)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(project.projectType ?? "Local project")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.70))
-                    Text(project.isWorkspace ? "Workspace · \(project.workspace?.projectCount ?? 0) folders" : "Project")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.42))
-                }
-                .lineLimit(1)
-                .padding(.trailing, 26)
-            }
-            .padding(.bottom, 20)
+            ProjectEmblem(project: project, size: 40, showsWorkspaceBadge: false)
+                .padding(.bottom, 16)
 
             Text(displayName)
-                .font(.system(size: 19, weight: .semibold))
+                .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.94))
                 .lineLimit(1)
                 .help(displayName)
-            Text(project.path)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.40))
+            Text(projectSubtitle)
+                .font(.system(size: 12))
+                .foregroundStyle(Color.white.opacity(0.52))
                 .lineLimit(1)
-                .truncationMode(.middle)
                 .padding(.top, 6)
-                .help(project.path)
 
             projectStats
-                .padding(.top, 18)
-                .padding(.bottom, 16)
-            Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1)
+                .padding(.top, 14)
+                .padding(.bottom, 12)
+            Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
             HStack(spacing: 8) {
                 Image(systemName: project.pathExists ? "clock" : "exclamationmark.circle")
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                 Text(project.pathExists ? activityLabel : "Folder unavailable")
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isHovering ? accent : Color.white.opacity(0.35))
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(isHovering ? accent : Color.white.opacity(0.4))
             }
-            .foregroundStyle(project.pathExists ? Color.white.opacity(0.47) : StarterTheme.errorText)
-            .padding(.top, 13)
+            .foregroundStyle(project.pathExists ? Color.white.opacity(0.5) : StarterTheme.errorText)
+            .padding(.top, 12)
         }
     }
 
     private var listContent: some View {
         HStack(spacing: 16) {
-            ProjectEmblem(project: project)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(displayName).font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.white.opacity(0.94))
-                    Text(project.projectType ?? (project.isWorkspace ? "Workspace" : "Project"))
-                        .font(.system(size: 10)).foregroundStyle(accent)
-                }
-                .lineLimit(1)
-                Text(project.path).font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.45)).lineLimit(1).truncationMode(.middle)
-                projectStats
+            ProjectEmblem(project: project, showsWorkspaceBadge: false)
+            VStack(alignment: .leading, spacing: 7) {
+                Text(displayName)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.94))
+                    .lineLimit(1)
+                    .help(displayName)
+                Text(projectSubtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.white.opacity(0.52))
+                    .lineLimit(1)
             }
             Spacer(minLength: 8)
-            Text(project.pathExists ? activityLabel : "Folder unavailable")
-                .font(.system(size: 11))
-                .foregroundStyle(project.pathExists ? Color.white.opacity(0.45) : StarterTheme.errorText)
-                .lineLimit(1)
-                .frame(maxWidth: 190, alignment: .trailing)
-                .padding(.trailing, 36)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 20) {
+                    projectStats
+                    listActivity
+                }
+                listActivity
+                Color.clear.frame(width: 0, height: 0)
+            }
+            .padding(.trailing, 36)
         }
     }
 
+    private var listActivity: some View {
+        Text(project.pathExists ? activityLabel : "Folder unavailable")
+            .font(.system(size: 12))
+            .foregroundStyle(project.pathExists ? Color.white.opacity(0.5) : StarterTheme.errorText)
+            .lineLimit(1)
+            .fixedSize()
+    }
+
+    private var projectSubtitle: String {
+        [project.projectType, project.isWorkspace ? "Workspace" : "Project"]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
     private var projectStats: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             if let git = summary?.git, git.isRepo {
-                HStack(spacing: 5) {
-                    Image(systemName: "arrow.triangle.branch")
-                    Text(git.branch ?? "detached").lineLimit(1).truncationMode(.middle)
-                    if git.hasChanges {
-                        Text("\(git.changeCount)")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(StarterTheme.purpleSoft)
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(Capsule().fill(StarterTheme.violet.opacity(0.18)))
-                    }
-                }
-                .layoutPriority(-1)
-                .help("Branch: \(git.branch ?? "detached") · \(git.changeCount) changes")
-            } else {
-                Label(project.isWorkspace ? "Workspace" : "Local folder", systemImage: "folder")
-                    .lineLimit(1).layoutPriority(-1)
+                projectBadge(git.branch ?? "detached")
+                    .help("Branch: \(git.branch ?? "detached")")
             }
-            Spacer(minLength: 0)
-            if let summary, summary.noteCount > 0 {
-                Label("\(summary.noteCount)", systemImage: "note.text")
-                    .help("\(summary.noteCount) notes")
-                    .accessibilityLabel("\(summary.noteCount) notes")
-            }
-            if let summary, summary.actionCount > 0 {
-                Label("\(summary.actionCount)", systemImage: "bolt")
-                    .help("\(summary.actionCount) actions")
-                    .accessibilityLabel("\(summary.actionCount) actions")
+            if project.isWorkspace {
+                let count = project.workspace?.projectCount ?? 0
+                projectBadge("\(count) folders")
             }
         }
-        .font(.system(size: 11))
-        .foregroundStyle(Color.white.opacity(0.60))
-        .frame(height: 20)
+        .frame(height: 26, alignment: .leading)
+    }
+
+    private func projectBadge(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12))
+            .foregroundStyle(Color.white.opacity(0.6))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white.opacity(0.035))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
+                    }
+            }
     }
 
     private var activityLabel: String {
         if let lastOpened = project.lastOpenedAt, !lastOpened.isEmpty {
-            return "Opened \(ProjectDateFormatting.format(lastOpened))"
+            return "Opened \(ProjectDateFormatting.formatDay(lastOpened))"
         }
-        return "Added \(ProjectDateFormatting.format(project.createdAt))"
+        return "Added \(ProjectDateFormatting.formatDay(project.createdAt))"
     }
 }
 

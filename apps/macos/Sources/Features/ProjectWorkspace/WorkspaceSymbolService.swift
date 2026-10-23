@@ -38,6 +38,47 @@ struct WorkspaceSourcePosition: Equatable, Sendable {
     var json: [String: Int] { ["line": line, "character": character] }
 }
 
+/// Build once per immutable buffer, then translate all UTF-16 coordinates without rescanning it.
+struct WorkspaceSourceMap: Equatable, Sendable {
+    private var starts = [0]
+    private var ends: [Int] = []
+    let length: Int
+
+    init(_ text: String) {
+        let units = Array(text.utf16)
+        length = units.count
+        var index = 0
+        while index < units.count {
+            if units[index] == 13 || units[index] == 10 {
+                ends.append(index)
+                if units[index] == 13, index + 1 < units.count, units[index + 1] == 10 { index += 1 }
+                starts.append(index + 1)
+            }
+            index += 1
+        }
+        ends.append(length)
+    }
+
+    func position(at offset: Int) -> WorkspaceSourcePosition {
+        let offset = min(max(0, offset), length)
+        var lower = 0, upper = starts.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if starts[middle] <= offset { lower = middle + 1 } else { upper = middle }
+        }
+        // Match the existing coordinate convention for the interior of a CRLF pair.
+        if lower < starts.count, offset > ends[lower - 1] { return .init(line: lower, character: 0) }
+        let line = max(0, lower - 1)
+        return .init(line: line, character: offset - starts[line])
+    }
+
+    func offset(at position: WorkspaceSourcePosition) -> Int {
+        let line = max(0, position.line)
+        guard line < starts.count else { return length }
+        return starts[line] + min(max(0, position.character), ends[line] - starts[line])
+    }
+}
+
 struct WorkspaceSymbolLocation: Equatable, Sendable {
     var path: String
     var start: WorkspaceSourcePosition

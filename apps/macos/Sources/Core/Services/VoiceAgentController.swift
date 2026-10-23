@@ -148,6 +148,9 @@ final class VoiceAgentController {
 
     private func refreshAwareness() {
         guard isReady, let workspace else { return }
+        // Idle awareness can wait for a typing pause. Speech-end capture still reads the live buffer.
+        deliverCodingCues(codingNarration.collectDue(now: Date().timeIntervalSince1970))
+        guard !workspace.isFilesOpen || !workspace.fileExplorer.isEditorActivelyTyping else { return }
         // Resolve symbols in the background while speaking; never interject about cursor changes.
         if workspace.isFilesOpen { workspace.fileExplorer.refreshVoiceEditorScopes() }
         guard !workspace.isUserSpeaking else { return }
@@ -161,7 +164,6 @@ final class VoiceAgentController {
             speak(terminalSpeak)
             askedAboutTerminal = true
         }
-        deliverCodingCues(codingNarration.collectDue(now: Date().timeIntervalSince1970))
     }
 
     private func terminalSpeakPrompt(in workspace: ProjectWorkspaceViewModel) -> String? {

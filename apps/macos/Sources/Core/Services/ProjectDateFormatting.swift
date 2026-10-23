@@ -6,6 +6,11 @@ enum ProjectDateFormatting {
         return DateFormatter.projectDisplay.string(from: date)
     }
 
+    static func formatDay(_ dateString: String) -> String {
+        guard let date = parse(dateString) else { return dateString }
+        return DateFormatter.projectDay.string(from: date)
+    }
+
     static func formatOptional(_ dateString: String?) -> String {
         guard let dateString, !dateString.isEmpty else { return "Never" }
         return format(dateString)
@@ -23,6 +28,12 @@ enum ProjectDateFormatting {
 }
 
 private extension DateFormatter {
+    static let projectDay: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.setLocalizedDateFormatFromTemplate("d MMM yyyy")
+        return formatter
+    }()
+
     static let projectDisplay: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .short

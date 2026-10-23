@@ -78,6 +78,23 @@ final class WorkspaceVoiceEditorContextTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "Editor snapshots use the existing attachment cleanup lifecycle")
     }
 
+    func testCodingAttachmentCarriesExactProjectTargetAndScope() throws {
+        let content = "function greet() { return '🦊'; }"
+        let selection = (content as NSString).range(of: "return '🦊'")
+        let scope = WorkspaceCodeScope(name: "greet", kind: "function", range: NSRange(location: 0, length: content.utf16.count), signature: "function greet()")
+        let context = WorkspaceVoiceEditorContext(path: "/project/src/greet.ts", content: content,
+            savedContent: "function greet() {}", selections: [selection], projectRoot: "/project", scopes: [scope])
+        let url = try context.writeAttachment()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(payload["projectRoot"] as? String, "/project")
+        XCTAssertEqual(payload["relativePath"] as? String, "src/greet.ts")
+        XCTAssertEqual(payload["buffer"] as? String, content)
+        XCTAssertEqual((payload["enclosingSymbol"] as? [String: Any])?["name"] as? String, "greet")
+        XCTAssertTrue(context.codingInstructions(attachment: url).contains("Do not search the repository to rediscover"))
+        XCTAssertTrue(context.awareness.contains("Project-relative target: src/greet.ts"))
+    }
+
     func testLargeAndMultipleSelectionsAreCompleteInAttachment() throws {
         let text = String(repeating: "selected 🦊 line\n", count: 6000)
         let end = (text as NSString).length
@@ -164,6 +181,8 @@ final class WorkspaceVoiceEditorContextTests: XCTestCase {
         await model.reconcileVoiceEdit(context)
         XCTAssertEqual(model.editorContent, "agentUpdated();")
         XCTAssertFalse(model.isEditorDirty)
+        XCTAssertEqual(model.editorNavigation.reveal?.animateChanges, true)
+        XCTAssertEqual(model.editorNavigation.reveal?.restoreScroll, true)
         model.editorContent = "newerTyping();"
         try "secondAgentUpdate();".write(to: file, atomically: true, encoding: .utf8)
         await model.reconcileVoiceEdit(context)

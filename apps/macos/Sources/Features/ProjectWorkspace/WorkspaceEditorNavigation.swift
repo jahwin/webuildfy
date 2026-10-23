@@ -16,6 +16,8 @@ struct WorkspaceEditorReveal {
     var path: String
     var position: WorkspaceEditorPosition
     var restoreScroll: Bool
+    var animateChanges = false
+    var agentChanges: [WorkspaceEditorTextChange] = []
 }
 
 struct WorkspaceNavigationHistory {

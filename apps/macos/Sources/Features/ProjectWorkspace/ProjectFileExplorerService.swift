@@ -697,7 +697,14 @@ final class WorkspaceFileExplorerModel {
         symbolService.stop()
     }
 
+    var isEditorActivelyTyping: Bool {
+        editorTextSource.appliedGeneration == editorGeneration
+            && ProcessInfo.processInfo.systemUptime - editorTextSource.lastEditTime < 0.6
+    }
+
     func noteEditorTyping() {
+        scopeTask?.cancel()
+        scopePath = nil
         if !isEditorDirty { isEditorDirty = true }
     }
 
@@ -782,7 +789,7 @@ final class WorkspaceFileExplorerModel {
     }
 
     func refreshVoiceEditorScopes() {
-        guard let file = openFile, !isEditorLoading,
+        guard let file = openFile, !isEditorLoading, !isEditorActivelyTyping,
               scopePath != file.path || scopeRevision != editorContentRevision else { return }
         scopeTask?.cancel()
         scopePath = file.path
@@ -813,7 +820,7 @@ final class WorkspaceFileExplorerModel {
               let selections = editorNavigation.captureSelections?(), !selections.isEmpty else { return nil }
         let hasCurrentScopes = scopePath == file.path && scopeRevision == editorContentRevision
         return WorkspaceVoiceEditorContext(path: file.path, content: editorContent, savedContent: editorSavedContent,
-            selections: selections, sessionID: editorSession, scopes: hasCurrentScopes ? editorScopes : [],
+            selections: selections, sessionID: editorSession, projectRoot: roots.filter { ProjectFileExplorerService.isPath(file.path, within: [$0]) }.max(by: { $0.count < $1.count }), scopes: hasCurrentScopes ? editorScopes : [],
             scopeStatus: hasCurrentScopes ? scopeStatus : "Function information is being prepared; use the surrounding code meanwhile.")
     }
 
@@ -840,10 +847,15 @@ final class WorkspaceFileExplorerModel {
         let updated = result as String
         if openFile?.path == context.path {
             guard editorContent == context.content else { return "The file changed while I was editing. Your newer changes are preserved; please ask again." }
+            let changes = ordered.map { index, range -> WorkspaceEditorTextChange in
+                var change = WorkspaceEditorTextChange(from: (context.content as NSString).substring(with: range), to: replacements[index])
+                change.range.location += range.location
+                return change
+            }
             editorContent = updated
             let first = ordered[0]
             let caret = first.element.location + (replacements[first.offset] as NSString).length
-            editorNavigation.reveal = .init(path: context.path, position: .init(selection: NSRange(location: min(caret, (updated as NSString).length), length: 0)), restoreScroll: false)
+            editorNavigation.reveal = .init(path: context.path, position: .init(selection: NSRange(location: min(caret, (updated as NSString).length), length: 0)), restoreScroll: true, animateChanges: true, agentChanges: changes)
         } else if var draft = editorDrafts[context.path] {
             guard draft.content == context.content else { return "The file changed while I was editing. Your newer changes are preserved; please ask again." }
             draft.content = updated
@@ -858,6 +870,8 @@ final class WorkspaceFileExplorerModel {
         let session = editorSession, roots = roots
         let result = await Self.perform { try ProjectFileExplorerService.readFile(filePath: context.path, roots: roots) }
         guard session == editorSession, case .success(let file) = result, file.content != context.savedContent else { return }
+        // The disk read suspends: include keystrokes that arrived while it was in flight.
+        pullLiveEditorText()
         if openFile?.path == context.path {
             guard editorContent == context.content || editorContent == file.content else {
                 pendingVoiceDiskContent = file.content
@@ -870,7 +884,7 @@ final class WorkspaceFileExplorerModel {
             editorDrafts[context.path] = nil
             voiceDiskChanges[context.path] = nil
             editorNavigation.capturePath = nil
-            editorNavigation.reveal = .init(path: context.path, position: position, restoreScroll: true)
+            editorNavigation.reveal = .init(path: context.path, position: position, restoreScroll: true, animateChanges: true)
         } else if var draft = editorDrafts[context.path], draft.content == context.content || draft.content == file.content {
             draft.content = file.content
             draft.savedContent = file.content

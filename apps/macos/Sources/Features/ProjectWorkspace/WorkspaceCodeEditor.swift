@@ -6,6 +6,7 @@ final class WorkspaceEditorTextSource {
     weak var textView: NSTextView?
     var appliedGeneration = 0
     var editRevision = 0
+    var lastEditTime: TimeInterval = 0
 
     func liveText() -> String? { textView?.string }
 }
@@ -42,7 +43,7 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
         textView.delegate = context.coordinator
         textView.isEditable = true
         textView.isSelectable = true
-        textView.isRichText = true
+        textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
         textView.usesFindBar = true
@@ -82,6 +83,10 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
         scroll.verticalRulerView = ruler
         scroll.rulersVisible = true
         context.coordinator.textView = textView
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.viewportChanged),
+                                               name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.finishAgentAnimation),
+                                               name: NSScrollView.willStartLiveScrollNotification, object: scroll)
         context.coordinator.lineNumberRuler = ruler
         context.coordinator.replaceText(text, fileName: fileName, generation: contentGeneration)
         context.coordinator.configure(self)
@@ -96,7 +101,9 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
             context.coordinator.invalidateLookup()
             context.coordinator.textView?.undoManager?.removeAllActions()
         }
-        if pathChanged || contentChanged {
+        if !pathChanged, contentChanged, let reveal, reveal.path == filePath, reveal.animateChanges, reveal.id != context.coordinator.appliedReveal {
+            context.coordinator.applyAgentText(text, fileName: fileName, generation: contentGeneration, revealID: reveal.id, proposed: reveal.agentChanges)
+        } else if pathChanged || contentChanged {
             context.coordinator.replaceText(text, fileName: fileName, generation: contentGeneration)
         } else if context.coordinator.fileName != fileName {
             context.coordinator.fileName = fileName
@@ -107,6 +114,9 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
         coordinator.publishTask?.cancel()
+        coordinator.highlightTask?.cancel()
+        coordinator.finishAgentAnimation()
+        NotificationCenter.default.removeObserver(coordinator)
         coordinator.invalidateLookup()
     }
 
@@ -123,7 +133,7 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
         private var lookupID = UUID()
         private var hoverRange: NSRange?
         private var popover: NSPopover?
-        private var appliedReveal: UUID?
+        fileprivate var appliedReveal: UUID?
         private var explicitLookup = false
         private weak var navigation: WorkspaceEditorNavigation?
         fileprivate weak var lineNumberRuler: WorkspaceLineNumberRulerView?
@@ -132,7 +142,14 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
         private var textSource: WorkspaceEditorTextSource?
         private var onTyping: (() -> Void)?
         private var pendingEdit: WorkspacePendingEdit?
-        private var highlightSession = WorkspaceHighlightSession()
+        fileprivate var highlightTask: Task<Void, Never>?
+        private var highlightRevision = 0
+        private var syntaxSnapshot: WorkspaceSyntaxSnapshot?
+        private var highlightedViewport: NSRange?
+        private var viewportUpdateScheduled = false
+        private var agentAnimationTask: Task<Void, Never>?
+        private var hiddenAgentRange: NSRange?
+        var isAnimatingAgentChange: Bool { hiddenAgentRange != nil }
         private var lineCount = 1
         private var knownLine = 0
         private var knownLineStart = 0
@@ -144,8 +161,11 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
             onNavigate = editor.onNavigate
             onTyping = editor.onTyping
             textSource = editor.textSource
+            if textSource?.textView !== textView { textSource?.editRevision = 0 }
             textSource?.textView = textView
+            textSource?.appliedGeneration = appliedGeneration
             textView?.formatFileName = editor.fileName
+            textView?.onUserInteraction = { [weak self] in self?.finishAgentAnimation() }
             editor.navigation?.capturePath = filePath
             editor.navigation?.captureSelections = { [weak self] in
                 self?.textView?.selectedRanges.map(\.rangeValue) ?? []
@@ -154,13 +174,18 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
                 guard let view = self?.textView else { return .init() }
                 return WorkspaceEditorPosition(selection: view.selectedRange(), scrollOrigin: view.enclosingScrollView?.contentView.bounds.origin ?? .zero)
             }
-            guard editor.lookup != nil else { return }
-            textView?.onSymbolHover = { [weak self] offset in self?.hover(at: offset) }
-            textView?.onSymbolAction = { [weak self] offset, query in self?.resolve(at: offset, query: query, automatic: false) }
+            if editor.lookup != nil {
+                textView?.onSymbolHover = { [weak self] offset in self?.hover(at: offset) }
+                textView?.onSymbolAction = { [weak self] offset, query in self?.resolve(at: offset, query: query, automatic: false) }
+            } else {
+                textView?.onSymbolHover = nil
+                textView?.onSymbolAction = nil
+            }
             if let reveal = editor.reveal, reveal.path == filePath, reveal.id != appliedReveal {
                 invalidateLookup()
-                editor.navigation?.capturePath = nil
                 appliedReveal = reveal.id
+                guard !reveal.animateChanges else { return }
+                editor.navigation?.capturePath = nil
                 // SwiftUI has to finish sizing the text view before restoring the viewport.
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.appliedReveal == reveal.id, self.filePath == reveal.path, let view = self.textView else { return }
@@ -259,41 +284,219 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
         }
 
         func replaceText(_ value: String, fileName: String, generation: Int) {
+            finishAgentAnimation()
             self.fileName = fileName
             guard let textView else { return }
             publishTask?.cancel()
             pendingEdit = nil
             isHighlighting = true
             textView.undoManager?.removeAllActions()
-            textView.string = value
-            let undo = textView.undoManager
-            undo?.disableUndoRegistration()
+            textView.textStorage?.setAttributedString(NSAttributedString(string: value, attributes: WorkspaceCodeTheme.baseAttributes))
+            textView.layoutManager?.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: (value as NSString).length))
+            lineCount = 1
             highlightFull()
-            undo?.enableUndoRegistration()
             isHighlighting = false
             appliedGeneration = generation
             textView.formatFileName = fileName
             textSource?.textView = textView
             textSource?.appliedGeneration = generation
             textSource?.editRevision = 0
+            textSource?.lastEditTime = 0
             knownLine = 0
             knownLineStart = 0
             lineNumberRuler?.resetLineCache()
             lineNumberRuler?.setLineCount(lineCount)
         }
 
-        func highlightFull() {
-            guard let textView, let storage = textView.textStorage else { return }
+        /// Commit the complete result once. Only its visible glyphs are revealed over time, so
+        /// saves, voice snapshots and user edits can never observe a partially applied AI result.
+        func applyAgentText(_ value: String, fileName: String, generation: Int, revealID: UUID, proposed: [WorkspaceEditorTextChange]) {
+            guard let view = textView, let storage = view.textStorage else { return }
+            finishAgentAnimation()
+            invalidateLookup()
+            publishTask?.cancel()
+            highlightTask?.cancel()
+            let change = WorkspaceEditorTextChangeSet(from: view.string, to: value, proposed: proposed)
+            let selections = view.selectedRanges.map { change.mapSelection($0.rangeValue) }
+            let visible = visibleCharacters()
+            let preferred = change.changes.first { NSLocationInRange($0.range.location, visible) }?.range.location ?? visible.location
+            let viewport = captureViewport(preferredOffset: preferred)
+            let oldText = view.string as NSString
+            let lineDelta = change.changes.reduce(0) { delta, edit in
+                let inserted = edit.replacement as NSString
+                return delta + WorkspaceEditorTextMetrics.newlineCount(in: inserted, range: NSRange(location: 0, length: inserted.length))
+                    - WorkspaceEditorTextMetrics.newlineCount(in: oldText, range: edit.range)
+            }
+            isHighlighting = true
+            view.suppressAutomaticScrolling = true
+            view.undoManager?.removeAllActions()
             storage.beginEditing()
-            lineCount = WorkspaceCodeHighlighter.apply(to: storage, fileName: fileName, session: &highlightSession)
+            for edit in change.changes.reversed() {
+                storage.replaceCharacters(in: edit.range, with: NSAttributedString(string: edit.replacement, attributes: WorkspaceCodeTheme.baseAttributes))
+            }
             storage.endEditing()
-            textView.typingAttributes = WorkspaceCodeTheme.baseAttributes
+            view.selectedRanges = selections.map { NSValue(range: $0) }
+            view.typingAttributes = WorkspaceCodeTheme.baseAttributes
+            lineCount = max(1, lineCount + lineDelta)
+            lineNumberRuler?.resetLineCache()
             lineNumberRuler?.setLineCount(lineCount)
-            lineNumberRuler?.needsDisplay = true
+            knownLine = 0
+            knownLineStart = 0
+            pendingEdit = nil
+            self.fileName = fileName
+            appliedGeneration = generation
+            appliedReveal = revealID // Do not run the old asynchronous scroll-to-caret reveal.
+            textSource?.appliedGeneration = generation
+            textSource?.editRevision = 0
+            textSource?.lastEditTime = 0
+            view.layoutSubtreeIfNeeded()
+            if let viewport, let scroll = view.enclosingScrollView {
+                let mapped = change.map(viewport.offset)
+                let y = lineY(at: mapped) - viewport.screenY
+                var bounds = scroll.contentView.bounds
+                bounds.origin = NSPoint(x: viewport.x, y: max(0, y))
+                scroll.contentView.scroll(to: scroll.contentView.constrainBoundsRect(bounds).origin)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            view.suppressAutomaticScrolling = false
+            isHighlighting = false
+            highlightFull()
+            updateSelectionStatus()
+            let updatedVisible = visibleCharacters()
+            if let insertion = change.insertedRanges.first(where: { NSIntersectionRange($0, updatedVisible).length > 0 }) {
+                beginAgentAnimation(in: insertion)
+            }
+        }
+
+        private func visibleCharacters() -> NSRange {
+            guard let view = textView, let layout = view.layoutManager, let container = view.textContainer else { return .init() }
+            var rect = view.visibleRect
+            rect.origin.x -= view.textContainerOrigin.x
+            rect.origin.y -= view.textContainerOrigin.y
+            return layout.characterRange(forGlyphRange: layout.glyphRange(forBoundingRect: rect, in: container), actualGlyphRange: nil)
+        }
+
+        private func lineY(at offset: Int) -> CGFloat {
+            guard let view = textView, let layout = view.layoutManager, let storage = view.textStorage else { return 0 }
+            let length = storage.length
+            guard length > 0 else { return view.textContainerOrigin.y }
+            let range = NSRange(location: min(max(0, offset), length - 1), length: 1)
+            layout.ensureLayout(forCharacterRange: range)
+            let glyph = layout.glyphIndexForCharacter(at: range.location)
+            return layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + view.textContainerOrigin.y
+        }
+
+        private func captureViewport(preferredOffset: Int) -> (offset: Int, screenY: CGFloat, x: CGFloat)? {
+            guard let view = textView, let scroll = view.enclosingScrollView else { return nil }
+            let visible = visibleCharacters()
+            // Anchor the start of the edited section if it is on screen; otherwise keep the
+            // current top line anchored. A user who scrolled away is never dragged back.
+            let offset = NSLocationInRange(preferredOffset, visible) ? preferredOffset : visible.location
+            return (offset, lineY(at: offset) - scroll.contentView.bounds.minY, scroll.contentView.bounds.minX)
+        }
+
+        private func beginAgentAnimation(in inserted: NSRange) {
+            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+                  let view = textView, let storage = view.textStorage else { return }
+            let visible = NSIntersectionRange(inserted, visibleCharacters())
+            guard visible.length > 0, visible.length <= 8_000 else { return }
+            // Expand to grapheme boundaries, then stay inside the inserted region.
+            let range = NSIntersectionRange(inserted, (storage.string as NSString).rangeOfComposedCharacterSequences(for: visible))
+            let frames = WorkspaceEditorTypingFrames(text: (storage.string as NSString).substring(with: range), start: range.location)
+            guard !frames.offsets.isEmpty else { return }
+            hiddenAgentRange = range
+            view.layoutManager?.addTemporaryAttribute(.foregroundColor, value: NSColor.clear, forCharacterRange: range)
+            let generation = appliedGeneration
+            let started = ProcessInfo.processInfo.systemUptime
+            // Adaptive batches, at most 24 frames / 0.8 seconds even for a large insertion.
+            let duration = min(0.8, max(0.15, Double(range.length) / 240))
+            agentAnimationTask = Task { @MainActor [weak self] in
+                for (index, offset) in frames.offsets.enumerated() {
+                    let due = started + duration * Double(index + 1) / Double(frames.offsets.count)
+                    let delay = max(0, due - ProcessInfo.processInfo.systemUptime)
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                    guard let self, self.appliedGeneration == generation, let hidden = self.hiddenAgentRange else { return }
+                    self.restoreSyntax(in: NSRange(location: hidden.location, length: offset - hidden.location))
+                    self.hiddenAgentRange = offset < NSMaxRange(hidden) ? NSRange(location: offset, length: NSMaxRange(hidden) - offset) : nil
+                }
+                self?.agentAnimationTask = nil
+            }
+        }
+
+        @objc func finishAgentAnimation() {
+            agentAnimationTask?.cancel()
+            agentAnimationTask = nil
+            if let hiddenAgentRange { restoreSyntax(in: hiddenAgentRange) }
+            hiddenAgentRange = nil
+        }
+
+        private func restoreSyntax(in range: NSRange) {
+            guard range.length > 0, let view = textView, let layout = view.layoutManager,
+                  NSMaxRange(range) <= (view.textStorage?.length ?? 0) else { return }
+            layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
+            if let snapshot = syntaxSnapshot, snapshot.length == view.textStorage?.length {
+                for span in snapshot.spans(in: range) {
+                    layout.addTemporaryAttribute(.foregroundColor, value: span.color, forCharacterRange: NSIntersectionRange(span.range, range))
+                }
+            }
+        }
+
+        /// Tokenize an immutable snapshot away from AppKit's typing/layout callbacks.
+        /// Only the current revision may publish, and only visible colors touch the layout manager.
+        func highlightFull() {
+            highlightTask?.cancel()
+            highlightRevision &+= 1
+            syntaxSnapshot = nil
+            highlightedViewport = nil
+            let revision = highlightRevision, name = fileName
+            highlightTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                guard let self, let source = self.textView?.string else { return }
+                let snapshot = await WorkspaceSyntaxRenderer.shared.render(source, fileName: name)
+                guard !Task.isCancelled, self.highlightRevision == revision,
+                      let snapshot else { return }
+                self.syntaxSnapshot = snapshot
+                self.lineCount = snapshot.lineCount
+                self.lineNumberRuler?.setLineCount(snapshot.lineCount)
+                self.viewportChanged()
+            }
+        }
+
+        @objc fileprivate func viewportChanged() {
+            guard !viewportUpdateScheduled, syntaxSnapshot != nil else { return }
+            viewportUpdateScheduled = true
+            // Bounds notifications can arrive inside TextKit layout. Never reenter layout there.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.viewportUpdateScheduled = false
+                self.applyVisibleHighlights()
+            }
+        }
+
+        private func applyVisibleHighlights() {
+            guard let snapshot = syntaxSnapshot, let view = textView,
+                  let layout = view.layoutManager, let container = view.textContainer,
+                  snapshot.length == view.textStorage?.length else { return }
+            var rect = view.visibleRect
+            rect.origin.x -= view.textContainerOrigin.x
+            rect.origin.y -= view.textContainerOrigin.y
+            let glyphs = layout.glyphRange(forBoundingRect: rect, in: container)
+            let visible = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+            guard visible.length > 0, visible != highlightedViewport else { return }
+            highlightedViewport = visible
+            layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: visible)
+            for span in snapshot.spans(in: visible) {
+                layout.addTemporaryAttribute(.foregroundColor, value: span.color,
+                                             forCharacterRange: NSIntersectionRange(span.range, visible))
+            }
+            if let hiddenAgentRange {
+                layout.addTemporaryAttribute(.foregroundColor, value: NSColor.clear, forCharacterRange: hiddenAgentRange)
+            }
         }
 
         func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
             guard !isHighlighting else { return true }
+            finishAgentAnimation()
             let existing = textView.string as NSString
             let replacement = (replacementString ?? "") as NSString
             let oldNewlines = WorkspaceEditorTextMetrics.newlineCount(in: existing, range: affectedCharRange)
@@ -351,9 +554,11 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard !isHighlighting, let textView = notification.object as? NSTextView else { return }
+            finishAgentAnimation()
             invalidateLookup()
             onTyping?()
             textSource?.editRevision += 1
+            textSource?.lastEditTime = ProcessInfo.processInfo.systemUptime
             let edit = pendingEdit
             pendingEdit = nil
             if let edit {
@@ -365,20 +570,9 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
                 }
             }
             schedulePublish()
-            guard let storage = textView.textStorage else { return }
-            let undo = textView.undoManager
-            undo?.disableUndoRegistration()
-            isHighlighting = true
-            storage.beginEditing()
-            if let edit, WorkspaceCodeHighlighter.applyIncremental(to: storage, fileName: fileName, session: &highlightSession, edit: edit) {
-                lineCount = max(lineCount, highlightSession.lineStates.count)
-            } else {
-                lineCount = WorkspaceCodeHighlighter.apply(to: storage, fileName: fileName, session: &highlightSession)
-            }
-            storage.endEditing()
+            // Color changes are temporary layout attributes, never undoable text-storage edits.
+            highlightFull()
             textView.typingAttributes = WorkspaceCodeTheme.baseAttributes
-            isHighlighting = false
-            undo?.enableUndoRegistration()
             lineNumberRuler?.setLineCount(lineCount)
         }
 
@@ -440,6 +634,18 @@ private struct WorkspaceSymbolPopover: View {
 
 private final class WorkspaceHighlightTextView: NSTextView {
     var formatFileName = ""
+    var onUserInteraction: (() -> Void)?
+    var suppressAutomaticScrolling = false
+
+    override func scrollRangeToVisible(_ range: NSRange) {
+        if !suppressAutomaticScrolling { super.scrollRangeToVisible(range) }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        onUserInteraction?()
+        super.scrollWheel(with: event)
+    }
+
     var onSymbolHover: ((Int?) -> Void)?
     var onSymbolAction: ((Int, WorkspaceSymbolQuery) -> Void)?
     private var symbolTrackingArea: NSTrackingArea?
@@ -489,6 +695,7 @@ private final class WorkspaceHighlightTextView: NSTextView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        onUserInteraction?()
         if onSymbolAction != nil, event.modifierFlags.contains(.command), let offset = symbolOffset(for: event) {
             setSelectedRange(NSRange(location: offset, length: 0))
             onSymbolAction?(offset, .definition)
@@ -496,6 +703,7 @@ private final class WorkspaceHighlightTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        onUserInteraction?()
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         if isEditable, flags.isEmpty, isReturn {
@@ -712,28 +920,55 @@ private enum WorkspaceCodeTheme {
     }
 }
 
+struct WorkspaceSyntaxSpan {
+    var range: NSRange
+    var color: NSColor
+}
+
+struct WorkspaceSyntaxSnapshot {
+    var length: Int
+    var lineCount: Int
+    var colors: [WorkspaceSyntaxSpan]
+
+    /// Binary search avoids walking all tokens when scrolling near the end of a large file.
+    func spans(in range: NSRange) -> ArraySlice<WorkspaceSyntaxSpan> {
+        var lower = 0, upper = colors.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if NSMaxRange(colors[middle].range) <= range.location { lower = middle + 1 }
+            else { upper = middle }
+        }
+        let start = lower
+        while lower < colors.count, colors[lower].range.location < NSMaxRange(range) { lower += 1 }
+        return colors[start..<lower]
+    }
+}
+
+/// Owns the lexer and its caches on a serial executor, never on the UI actor.
+actor WorkspaceSyntaxRenderer {
+    static let shared = WorkspaceSyntaxRenderer()
+    private init() {}
+
+    func render(_ text: String, fileName: String) -> WorkspaceSyntaxSnapshot? {
+        guard !Task.isCancelled else { return nil }
+        let storage = NSMutableAttributedString(string: text)
+        let count = WorkspaceCodeHighlighter.apply(to: storage, fileName: fileName)
+        guard !Task.isCancelled else { return nil }
+        var colors: [WorkspaceSyntaxSpan] = []
+        storage.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            if let color = value as? NSColor, !color.isEqual(WorkspaceCodeTheme.text) {
+                colors.append(WorkspaceSyntaxSpan(range: range, color: color))
+            }
+        }
+        return WorkspaceSyntaxSnapshot(length: storage.length, lineCount: count, colors: colors)
+    }
+}
+
 private struct WorkspacePendingEdit {
     var location: Int
     var replacedLength: Int
     var insertedLength: Int
     var newlineDelta: Int
-}
-
-private struct WorkspaceHighlightSession {
-    var fileName = ""
-    /// Lexer state at the first character of each line. Empty until the file has been colored.
-    var lineStates: [UInt8] = []
-}
-
-private enum WorkspaceLexState: UInt8 {
-    case normal = 0
-    case blockComment = 1
-    case htmlComment = 2
-    case template = 3
-    case tripleDouble = 4
-    case tripleSingle = 5
-    case pyDouble = 6
-    case pySingle = 7
 }
 
 private enum WorkspaceEditorTextMetrics {
@@ -763,256 +998,27 @@ private enum WorkspaceCodeHighlighter {
     private static let maxHighlightLength = 400_000
     private static var keywordCache: [String: Set<String>] = [:]
     private static var controlCache: [String: Set<String>] = [:]
-    private static var paintsTokens = true
 
-    /// Colors the whole buffer and rebuilds per-line lexer state. Returns the line count.
+    /// Colors a worker-owned snapshot. The live editor storage is never passed here.
     @discardableResult
-    static func apply(to storage: NSTextStorage, fileName: String, session: inout WorkspaceHighlightSession) -> Int {
-        session.fileName = fileName
-        session.lineStates = [WorkspaceLexState.normal.rawValue]
+    static func apply(to storage: NSMutableAttributedString, fileName: String) -> Int {
         let length = storage.length
         guard length > 0 else { return 1 }
         let text = storage.string as NSString
         guard length <= maxHighlightLength else {
-            session.lineStates = []
             return WorkspaceEditorTextMetrics.newlineCount(in: text, range: NSRange(location: 0, length: length)) + 1
         }
         storage.addAttribute(.foregroundColor, value: WorkspaceCodeTheme.text, range: NSRange(location: 0, length: length))
         let language = languageID(for: fileName)
         var index = 0
         while index < length {
-            index = consume(text, storage: storage, at: index, language: language, states: &session.lineStates)
+            if Task.isCancelled { return 1 }
+            index = max(index + 1, paintNextToken(in: text, storage: storage, at: index, language: language))
         }
-        return max(1, session.lineStates.count)
+        return WorkspaceEditorTextMetrics.newlineCount(in: text, range: NSRange(location: 0, length: length)) + 1
     }
 
-    /// Recolors only the lines touched by an edit, then stops once later lines are unchanged.
-    static func applyIncremental(to storage: NSTextStorage, fileName: String, session: inout WorkspaceHighlightSession, edit: WorkspacePendingEdit) -> Bool {
-        guard storage.length <= maxHighlightLength else { return true }
-        guard session.fileName == fileName, !session.lineStates.isEmpty else { return false }
-        let text = storage.string as NSString
-        let location = min(max(0, edit.location), text.length)
-        let line = lineIndex(in: text, at: location)
-        let startLine = line.index > 0 ? line.index - 1 : 0
-        guard startLine < session.lineStates.count else { return false }
-        let startOffset = startLine == line.index ? line.start : previousLineStart(in: text, before: line.start)
-        var dirtyEnd = min(text.length, edit.location + max(0, edit.insertedLength))
-        if text.length > 0, dirtyEnd > 0 {
-            dirtyEnd = lineEnd(text, min(dirtyEnd, text.length) - 1)
-            // A newline insert splits a line. Recolor the piece that moved onto the next line too.
-            if dirtyEnd < text.length {
-                var after = dirtyEnd + 1
-                if text.character(at: dirtyEnd) == 13, after < text.length, text.character(at: after) == 10 { after += 1 }
-                if after < text.length { dirtyEnd = lineEnd(text, after) }
-            }
-        }
-        if dirtyEnd < startOffset { dirtyEnd = startOffset }
-
-        paintsTokens = false
-        var states = Array(session.lineStates.prefix(startLine))
-        let startState = session.lineStates[startLine]
-        states.append(startState)
-        var index = startOffset
-        let language = languageID(for: fileName)
-        if startState != WorkspaceLexState.normal.rawValue {
-            index = closeOpenState(startState, in: text, storage: storage, from: index, language: language, states: &states)
-        }
-        var rejoined = false
-        while index < text.length {
-            let before = states.count
-            index = consume(text, storage: storage, at: index, language: language, states: &states)
-            if index >= dirtyEnd, states.count > before {
-                let enteredLine = states.count - 1
-                let oldLine = enteredLine - edit.newlineDelta
-                if oldLine >= 0, oldLine < session.lineStates.count, session.lineStates[oldLine] == states[enteredLine] {
-                    states.removeLast()
-                    states.append(contentsOf: session.lineStates[oldLine...])
-                    rejoined = true
-                    break
-                }
-            }
-            if states.count > session.lineStates.count + abs(edit.newlineDelta) + 8000 {
-                paintsTokens = true
-                return false
-            }
-        }
-        paintsTokens = true
-        let expectedLines = session.lineStates.count + edit.newlineDelta
-        guard states.count == expectedLines else { return false }
-        let repaintEnd = min(index, text.length)
-        if repaintEnd > startOffset {
-            storage.addAttribute(.foregroundColor, value: WorkspaceCodeTheme.text, range: NSRange(location: startOffset, length: repaintEnd - startOffset))
-            var paintIndex = startOffset
-            var ignored: [UInt8] = []
-            if startState != WorkspaceLexState.normal.rawValue {
-                paintIndex = closeOpenState(startState, in: text, storage: storage, from: paintIndex, language: language, states: &ignored)
-            }
-            while paintIndex < repaintEnd {
-                paintIndex = consume(text, storage: storage, at: paintIndex, language: language, states: &ignored)
-            }
-        }
-        session.lineStates = states
-        return rejoined || index >= text.length
-    }
-
-    private static func consume(_ text: NSString, storage: NSTextStorage, at index: Int, language: String, states: inout [UInt8]) -> Int {
-        guard index < text.length else { return index }
-        let character = text.character(at: index)
-        if character == 13 || character == 10 {
-            var next = index + 1
-            if character == 13, next < text.length, text.character(at: next) == 10 { next += 1 }
-            states.append(WorkspaceLexState.normal.rawValue)
-            return next
-        }
-        let start = index
-        let next = paintNextToken(in: text, storage: storage, at: index, language: language)
-        if let carried = carriedState(in: text, at: start, language: language), next > start {
-            appendCrossedLines(in: text, from: start, to: next, state: carried, states: &states)
-        }
-        return next == index ? index + 1 : next
-    }
-
-    private static func closeOpenState(_ state: UInt8, in text: NSString, storage: NSTextStorage, from index: Int, language: String, states: inout [UInt8]) -> Int {
-        let end = endOfOpenState(state, in: text, from: index, language: language)
-        let color: NSColor
-        switch WorkspaceLexState(rawValue: state) {
-        case .template, .tripleDouble, .tripleSingle, .pyDouble, .pySingle:
-            color = WorkspaceCodeTheme.string
-        default:
-            color = WorkspaceCodeTheme.comment
-        }
-        paint(storage, NSRange(location: index, length: max(0, end - index)), color)
-        appendCrossedLines(in: text, from: index, to: end, state: state, states: &states)
-        return end
-    }
-
-    private static func endOfOpenState(_ state: UInt8, in text: NSString, from index: Int, language: String) -> Int {
-        let length = text.length
-        switch WorkspaceLexState(rawValue: state) {
-        case .blockComment:
-            return markerEnd(text, from: index, marker: "*/")
-        case .htmlComment:
-            return markerEnd(text, from: index, marker: "-->")
-        case .template:
-            return quotedEnd(text, from: index, quote: UInt16(UnicodeScalar("`").value), language: language, allowLineBreak: true)
-        case .tripleDouble:
-            return tripleEnd(text, from: index, quote: UInt16(UnicodeScalar("\"").value))
-        case .tripleSingle:
-            return tripleEnd(text, from: index, quote: UInt16(UnicodeScalar("'").value))
-        case .pyDouble:
-            return quotedEnd(text, from: index, quote: UInt16(UnicodeScalar("\"").value), language: "python", allowLineBreak: true)
-        case .pySingle:
-            return quotedEnd(text, from: index, quote: UInt16(UnicodeScalar("'").value), language: "python", allowLineBreak: true)
-        default:
-            return min(index, length)
-        }
-    }
-
-    private static func markerEnd(_ text: NSString, from index: Int, marker: String) -> Int {
-        let found = text.range(of: marker, options: [], range: NSRange(location: index, length: text.length - index))
-        return found.location == NSNotFound ? text.length : found.location + marker.utf16.count
-    }
-
-    private static func tripleEnd(_ text: NSString, from index: Int, quote: unichar) -> Int {
-        var cursor = index
-        while cursor + 2 < text.length {
-            if text.character(at: cursor) == quote, text.character(at: cursor + 1) == quote, text.character(at: cursor + 2) == quote {
-                return cursor + 3
-            }
-            cursor += 1
-        }
-        return text.length
-    }
-
-    private static func quotedEnd(_ text: NSString, from index: Int, quote: unichar, language: String, allowLineBreak: Bool) -> Int {
-        var cursor = index
-        while cursor < text.length {
-            let character = text.character(at: cursor)
-            if character == UInt16(UnicodeScalar("\\").value), language != "json" {
-                cursor += 2
-                continue
-            }
-            if character == quote { return cursor + 1 }
-            if !allowLineBreak, character == 10 || character == 13 { return cursor }
-            cursor += 1
-        }
-        return text.length
-    }
-
-    private static func carriedState(in text: NSString, at index: Int, language: String) -> UInt8? {
-        guard index < text.length else { return nil }
-        let slash = UInt16(UnicodeScalar("/").value)
-        let star = UInt16(UnicodeScalar("*").value)
-        let less = UInt16(UnicodeScalar("<").value)
-        let dash = UInt16(UnicodeScalar("-").value)
-        let bang = UInt16(UnicodeScalar("!").value)
-        let tick = UInt16(UnicodeScalar("`").value)
-        let quote = UInt16(UnicodeScalar("\"").value)
-        let single = UInt16(UnicodeScalar("'").value)
-        let character = text.character(at: index)
-        if character == slash, index + 1 < text.length, text.character(at: index + 1) == star, usesBlockComments(language) {
-            return WorkspaceLexState.blockComment.rawValue
-        }
-        if character == less, index + 3 < text.length,
-           text.character(at: index + 1) == bang, text.character(at: index + 2) == dash, text.character(at: index + 3) == dash,
-           language == "html" || language == "xml" || language == "markdown" {
-            return WorkspaceLexState.htmlComment.rawValue
-        }
-        if character == tick, usesTemplateStrings(language) { return WorkspaceLexState.template.rawValue }
-        if language == "python", character == quote || character == single {
-            if index + 2 < text.length, text.character(at: index + 1) == character, text.character(at: index + 2) == character {
-                return character == quote ? WorkspaceLexState.tripleDouble.rawValue : WorkspaceLexState.tripleSingle.rawValue
-            }
-            return character == quote ? WorkspaceLexState.pyDouble.rawValue : WorkspaceLexState.pySingle.rawValue
-        }
-        return nil
-    }
-
-    private static func appendCrossedLines(in text: NSString, from start: Int, to end: Int, state: UInt8, states: inout [UInt8]) {
-        var index = start
-        while index < end {
-            let character = text.character(at: index)
-            if character == 13 || character == 10 {
-                index += 1
-                if character == 13, index < end, text.character(at: index) == 10 { index += 1 }
-                if index <= end { states.append(state) }
-            } else {
-                index += 1
-            }
-        }
-    }
-
-    private static func lineIndex(in text: NSString, at location: Int) -> (index: Int, start: Int) {
-        let limit = min(max(0, location), text.length)
-        var line = 0
-        var start = 0
-        var range = NSRange(location: 0, length: limit)
-        while range.length > 0 {
-            let found = text.rangeOfCharacter(from: .newlines, options: [], range: range)
-            guard found.location != NSNotFound, found.location < limit else { break }
-            var next = found.location + 1
-            if text.character(at: found.location) == 13, next < text.length, text.character(at: next) == 10 { next += 1 }
-            line += 1
-            start = next
-            if next >= limit { break }
-            range = NSRange(location: next, length: limit - next)
-        }
-        return (line, start)
-    }
-
-    private static func previousLineStart(in text: NSString, before lineStart: Int) -> Int {
-        guard lineStart > 0 else { return 0 }
-        var index = lineStart - 1
-        if index > 0, text.character(at: index) == 10, text.character(at: index - 1) == 13 { index -= 1 }
-        while index > 0 {
-            let character = text.character(at: index - 1)
-            if character == 10 || character == 13 { return index }
-            index -= 1
-        }
-        return 0
-    }
-
-    private static func paintNextToken(in text: NSString, storage: NSTextStorage, at index: Int, language: String) -> Int {
+    private static func paintNextToken(in text: NSString, storage: NSMutableAttributedString, at index: Int, language: String) -> Int {
         let character = text.character(at: index)
         if isWhitespace(character) {
             return index + 1
@@ -1051,7 +1057,7 @@ private enum WorkspaceCodeHighlighter {
         return index + 1
     }
 
-    private static func paintTag(in text: NSString, storage: NSTextStorage, at start: Int, language: String) -> Int {
+    private static func paintTag(in text: NSString, storage: NSMutableAttributedString, at start: Int, language: String) -> Int {
         var index = start + 1
         if index < text.length, text.character(at: index) == UInt16(UnicodeScalar("/").value) {
             index += 1
@@ -1178,7 +1184,7 @@ private enum WorkspaceCodeHighlighter {
         while cursor < length {
             let character = text.character(at: cursor)
             if character == UInt16(UnicodeScalar("\\").value), language != "json" {
-                cursor += 2
+                cursor = min(cursor + 2, length)
                 continue
             }
             if character == quote { return cursor + 1 }
@@ -1206,8 +1212,8 @@ private enum WorkspaceCodeHighlighter {
         return nil
     }
 
-    private static func paint(_ storage: NSTextStorage, _ range: NSRange, _ color: NSColor) {
-        guard paintsTokens, range.length > 0, range.location + range.length <= storage.length else { return }
+    private static func paint(_ storage: NSMutableAttributedString, _ range: NSRange, _ color: NSColor) {
+        guard range.length > 0, range.location + range.length <= storage.length else { return }
         var existing = NSRange()
         if let current = storage.attribute(.foregroundColor, at: range.location, longestEffectiveRange: &existing, in: range) as? NSColor,
            current.isEqual(color), existing.location <= range.location, NSMaxRange(existing) >= NSMaxRange(range) {
