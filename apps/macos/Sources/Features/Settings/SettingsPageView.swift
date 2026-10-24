@@ -6,6 +6,8 @@ struct SettingsPageView: View {
     var showsAppSidebar = true
     var onClose: (() -> Void)?
     @State private var viewModel = SettingsViewModel()
+    @State private var runtimeInfo: CodingRuntimeInfo?
+    @State private var runtimeInfoError: String?
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -310,6 +312,13 @@ struct SettingsPageView: View {
         CursorRuntime.normalized(viewModel.credentials[AiSettingsCredentialKeys.coding]?[AiSettingsCredentialKeys.cursorRuntime])
     }
 
+    @MainActor
+    private func refreshRuntimeInfo() async {
+        let result = await CodingAgentClient.shared.runtimeInfo()
+        runtimeInfo = result.runtimeInfo
+        runtimeInfoError = result.ok ? nil : (result.error ?? "Version unavailable")
+    }
+
     private var codingAgentSection: some View {
         VStack(spacing: 0) {
             SettingsFieldRow(label: "Coding engine") {
@@ -337,6 +346,23 @@ struct SettingsPageView: View {
                             .foregroundStyle(Color.white.opacity(0.65))
                     }
                 }
+            }
+            SettingsFieldRow(label: "Engine version") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(runtimeInfo?.label(for: codingRuntime) ?? runtimeInfoError ?? "Checking version…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.white.opacity(0.65))
+                        .textSelection(.enabled)
+                    if let runtimeInfo {
+                        Text("Agent host: \(runtimeInfo.hostVersion)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.white.opacity(0.45))
+                    }
+                    Button("Refresh version") { Task { await refreshRuntimeInfo() } }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(StarterTheme.purpleSoft)
+                }
+                .task(id: codingRuntime) { await refreshRuntimeInfo() }
             }
             credentialFieldsSection(
                 bucket: AiSettingsCredentialKeys.coding,

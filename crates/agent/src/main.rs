@@ -140,6 +140,7 @@ fn handle_message(state: &Shared, message: Value) {
         "stop" => stop_task(state, &message),
         "reset" => reset_agent(state, &message),
         "info" => Ok(info(state, number_id(message.get("projectId")))),
+        "runtimeInfo" => runtime_info(state),
         "checkpoints" => list_checkpoints(state, &message),
         "checkpointDiff" => checkpoint_diff(state, &message),
         "checkpointDecide" => checkpoint_decide(state, &message),
@@ -1001,6 +1002,7 @@ fn consume_stream(
     let mut status_error = None;
     let mut last_ui = Instant::now() - Duration::from_secs(1);
     let mut ui_dirty = false;
+    let mut delta_text = String::new();
     loop {
         let frame = match read_frame(&mut **reader) {
             Ok(Some(frame)) => frame,
@@ -1044,14 +1046,16 @@ fn consume_stream(
         }
         if let Some(message) = value.get("sdkMessage") {
             if message["type"] == "status" {
-                let payload = &message["message"];
+                let payload = message_body(message);
                 let status = payload["status"].as_str().unwrap_or("").to_lowercase();
                 if status.contains("error") || status.contains("fail") {
-                    status_error = payload["message"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                    status_error = find_string(payload, &["message", "text"]);
                 }
             }
             if let Some(update) = activity_from_message(message) {
-                let quiet = update.status == "in_progress" && last_ui.elapsed() < Duration::from_millis(70);
+                let quiet = update.status == "in_progress"
+                    && items.iter().any(|item| item.id == update.id && item.status == update.status)
+                    && last_ui.elapsed() < Duration::from_millis(70);
                 if update.id == "project" {
                     upsert_step(items, step("start", "Starting a task", "completed"));
                 }
@@ -1067,9 +1071,26 @@ fn consume_stream(
             if let Some(text) = assistant_text(message) {
                 summary = text;
             }
+        } else if let Some(delta) = value.get("interactionUpdate") {
+            if delta["type"] == "text-delta" {
+                let body = delta.get("update").unwrap_or(delta);
+                if let Some(text) = body["text"].as_str().filter(|text| !text.is_empty()) {
+                    delta_text.push_str(text);
+                    delta_text = progress_label(&delta_text);
+                    upsert_step(items, step("assistant-progress", &progress_label(&delta_text), "in_progress"));
+                    ui_dirty = true;
+                    if last_ui.elapsed() >= Duration::from_millis(70) {
+                        publish_ui(state, project_id, run_id, "working", task, items.clone(), None, "idle");
+                        last_ui = Instant::now();
+                        ui_dirty = false;
+                    }
+                }
+            }
         } else if let Some(step_value) = value.get("step") {
             if let Some(update) = activity_from_message(step_value) {
-                let quiet = update.status == "in_progress" && last_ui.elapsed() < Duration::from_millis(70);
+                let quiet = update.status == "in_progress"
+                    && items.iter().any(|item| item.id == update.id && item.status == update.status)
+                    && last_ui.elapsed() < Duration::from_millis(70);
                 if update.id == "project" {
                     upsert_step(items, step("start", "Starting a task", "completed"));
                 }
@@ -1272,6 +1293,26 @@ fn ensure_bridge(state: &Shared, project_id: i64, project: &Project, api_key: &s
     Ok(bridge)
 }
 
+fn runtime_info(state: &Shared) -> Result<Value, String> {
+    let client = state.lock().expect("coding state").bridge.clone();
+    let running = match client {
+        Some(client) if client.backend() == RuntimeBackend::Bridge => {
+            let version = client.post_json("SdkBridgeControlService", "GetVersion", json!({}))
+                .map_err(|error| error.to_string())?;
+            json!({"engine":"bridge", "version":version["bridgeVersion"], "protocol":version["protocolVersion"]})
+        }
+        Some(_) => json!({"engine":"rust", "version":cursor_sdk::runtime::RUST_SDK_VERSION}),
+        None => Value::Null,
+    };
+    Ok(json!({
+        "hostVersion": env!("CARGO_PKG_VERSION"),
+        "rustVersion": cursor_sdk::runtime::RUST_SDK_VERSION,
+        "rustSchemaVersion": cursor_sdk::runtime::RUST_SCHEMA_VERSION,
+        "bridgeVersion": cursor_sdk::runtime::BRIDGE_VERSION,
+        "running": running
+    }))
+}
+
 fn publish_bridge_setup(project_id: i64, phase: &str, received: u64, total: Option<u64>, backend: RuntimeBackend) {
     let percent = total.filter(|total| *total > 0).map(|total| {
         ((received as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as i64
@@ -1335,6 +1376,7 @@ fn send_body(state: &Shared, agent_id: &str, text: &str, images: &Value, force: 
         "message": message,
         "options": {
             "enableSteps": true,
+            "enableDeltas": true,
             "local": {
                 "force": force,
                 "interactionPolicy": interaction_policy,
@@ -1528,10 +1570,29 @@ fn step(id: &str, label: &str, status: &str) -> Step {
     Step { id: id.into(), label: label.into(), status: status.into() }
 }
 
+fn progress_label(text: &str) -> String {
+    let tail: String = text.chars().rev().take(180).collect::<Vec<_>>().into_iter().rev().collect();
+    tail.trim().to_owned()
+}
+
+// Bridge SDK messages can wrap a complete SDK message or just its payload.
+fn message_body(message: &Value) -> &Value {
+    message.get("message").filter(|body| body.is_object()).unwrap_or(message)
+}
+
 fn activity_from_message(message: &Value) -> Option<Step> {
     let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
-    let body = message.get("message").or_else(|| message.get("step")).unwrap_or(message);
+    let body = message_body(message);
+    let body = body.get("step").unwrap_or(body);
     match kind {
+        "assistant" | "assistantMessage" => assistant_text(message).map(|text| step("assistant-progress", &progress_label(&text), "in_progress")),
+        "task" => find_string(body, &["text", "message"]).map(|text| step("status", &trim_text(&text, 140), "in_progress")),
+        "step" | "" if body.get("label").is_some() => {
+            let id = find_string(body, &["id"]).unwrap_or_else(|| "step".into());
+            let label = body["label"].as_str()?;
+            let status = body["status"].as_str().unwrap_or("in_progress");
+            Some(step(&format!("step-{id}"), &trim_text(label, 140), status))
+        }
         "tool_call" => {
             let name = find_string(body, &["name", "toolName", "tool_name"]).unwrap_or_else(|| "tool".into());
             let file = find_string(body, &["path", "filePath", "file", "targetFile"]);
@@ -1594,10 +1655,12 @@ fn activity_from_message(message: &Value) -> Option<Step> {
 }
 
 fn assistant_text(message: &Value) -> Option<String> {
-    if message.get("type").and_then(Value::as_str) != Some("assistant") {
+    if !matches!(message.get("type").and_then(Value::as_str), Some("assistant" | "assistantMessage")) {
         return None;
     }
-    let body = message.get("message").unwrap_or(message);
+    let body = message.get("step").unwrap_or(message);
+    let body = message_body(body);
+    let body = message_body(body);
     let text = collect_text(body);
     if text.trim().is_empty() { None } else { Some(text) }
 }
@@ -1690,60 +1753,22 @@ fn upsert_step(items: &mut Vec<Step>, step: Step) {
 }
 
 fn collapse_duplicate_tools(items: &mut Vec<Step>) {
-    let mut winner: HashMap<String, usize> = HashMap::new();
-    for (index, item) in items.iter().enumerate() {
-        if is_meta_step(&item.id) {
-            continue;
-        }
-        let key = tool_work_key(item);
-        if key.is_empty() {
-            continue;
-        }
-        match winner.get(&key).copied() {
-            None => {
-                winner.insert(key, index);
-            }
-            Some(kept) => {
-                let prefer_new = items[kept].id.starts_with("exec-") && !item.id.starts_with("exec-");
-                if prefer_new {
-                    winner.insert(key, index);
-                }
-            }
-        }
-    }
-    let winners: HashSet<usize> = winner.values().copied().collect();
-    let promotions: Vec<(usize, String, String)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            if winners.contains(&index) || is_meta_step(&item.id) {
-                return None;
-            }
-            let kept = *winner.get(&tool_work_key(item))?;
-            if items[kept].status == "in_progress" && item.status != "in_progress" {
-                Some((kept, item.status.clone(), item.label.clone()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    for (kept, status, label) in promotions {
-        items[kept].status = status;
-        if !label.is_empty() {
-            items[kept].label = label;
-        }
-    }
-    let mut next = Vec::with_capacity(items.len());
-    for (index, item) in items.drain(..).enumerate() {
-        if is_meta_step(&item.id) || tool_work_key(&item).is_empty() || winners.contains(&index) {
-            next.push(item);
-        }
-    }
-    *items = next;
+    // Rust can report a tool through both exec and interaction callbacks. Only
+    // collapse those duplicate sources; separate calls to the same file are work.
+    let duplicates: HashSet<String> = items.iter()
+        .filter(|item| item.id.starts_with("exec-"))
+        .filter(|item| items.iter().any(|other| {
+            !other.id.starts_with("exec-") && !is_meta_step(&other.id)
+                && other.status == item.status
+                && !tool_work_key(item).is_empty()
+                && tool_work_key(other) == tool_work_key(item)
+        }))
+        .map(|item| item.id.clone()).collect();
+    items.retain(|item| !duplicates.contains(&item.id));
 }
 
 fn is_meta_step(id: &str) -> bool {
-    matches!(id, "connection" | "start" | "submit" | "project" | "attachments" | "done" | "status" | "thinking")
+    id.starts_with("step-") || matches!(id, "connection" | "start" | "submit" | "project" | "attachments" | "done" | "status" | "thinking" | "assistant-progress")
 }
 
 fn tool_work_key(item: &Step) -> String {
@@ -1771,8 +1796,9 @@ fn publish_ui(
             _ => "done",
         };
         let kind = match item.id.as_str() {
+            id if id.starts_with("step-") => "status",
             "thinking" => "thought",
-            "status" | "start" | "attachments" | "submit" | "project" | "done" => "status",
+            "status" | "start" | "attachments" | "submit" | "project" | "done" | "assistant-progress" => "status",
             _ => "tool",
         };
         json!({
@@ -2198,6 +2224,65 @@ mod tests {
     }
 
     #[test]
+    fn progress_accepts_rust_steps_and_bridge_messages() {
+        for value in [
+            json!({"id":"7","label":"Working","status":"in_progress"}),
+            json!({"type":"step","step":{"id":"7","label":"Step done","status":"completed"}}),
+        ] {
+            let activity = activity_from_message(&value).unwrap();
+            assert_eq!(activity.id, "step-7");
+        }
+        let text = json!({"type":"assistant", "message":{"type":"assistant","message":{"content":[{"type":"text","text":"Checking the build"}]}}});
+        assert_eq!(activity_from_message(&text).unwrap().label, "Checking the build");
+        let bridge_step = json!({"type":"assistantMessage","step":{"type":"assistantMessage","message":{"text":"Build passed"}}});
+        assert_eq!(activity_from_message(&bridge_step).unwrap().label, "Build passed");
+        assert!(progress_label(&format!("{}Latest update", "a".repeat(200))).ends_with("Latest update"));
+        let status = json!({"type":"status","message":"Indexing files", "status":"RUNNING"});
+        assert_eq!(activity_from_message(&status).unwrap().label, "Indexing files");
+        let task = json!({"type":"task","text":"Running checks"});
+        assert_eq!(activity_from_message(&task).unwrap().label, "Running checks");
+    }
+
+    #[test]
+    fn repeated_file_operations_keep_the_new_call_visible() {
+        let mut items = vec![step("first", "read src/main.rs", "completed")];
+        upsert_step(&mut items, step("second", "read src/main.rs", "in_progress"));
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].status, "in_progress");
+    }
+
+    #[test]
+    fn stream_retains_progress_before_the_result() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let values = [
+            json!({"sdkMessage":{"type":"assistant","message":{"content":[{"type":"text","text":"Checking files"}]}}}),
+            json!({"interactionUpdate":{"type":"text-delta","update":{"text":"Running checks"}}}),
+            json!({"step":{"id":"3","label":"Build checked","status":"completed"}}),
+            json!({"result":{"status":"RUN_LIFECYCLE_STATUS_FINISHED","result":{"result":"Done"}}}),
+        ];
+        let bytes: Vec<u8> = values.iter().flat_map(|v| cursor_sdk::frame_message(&serde_json::to_vec(v).unwrap())).collect();
+        let mut reader: Box<dyn std::io::Read + Send> = Box::new(std::io::Cursor::new(bytes));
+        let mut items = Vec::new();
+        let outcome = consume_stream(&state, 1, "test", "test", &mut items, &mut reader);
+        assert!(!outcome.failed);
+        assert_eq!(outcome.summary, "Done");
+        assert!(items.iter().any(|item| item.id == "assistant-progress" && item.label == "Running checks"));
+        assert!(items.iter().any(|item| item.id == "step-3" && item.status == "completed"));
+    }
+
+    #[test]
+    fn version_info_does_not_claim_an_inactive_engine_is_running() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let info = runtime_info(&state).unwrap();
+        assert!(info["running"].is_null());
+        assert_eq!(info["bridgeVersion"], cursor_sdk::runtime::BRIDGE_VERSION);
+        let schema: Value = serde_json::from_str(include_str!("../../cursor-sdk/src/local/wire-schema.json")).unwrap();
+        assert_eq!(info["rustSchemaVersion"], schema["sdkVersion"]);
+        let body = send_body(&state, "agent", "test", &json!({}), false);
+        assert_eq!(body["options"]["enableDeltas"], true);
+    }
+
+    #[test]
     fn bridge_stream_ignores_keepalives_but_requires_a_terminal_result() {
         let outcome = stream_outcome(vec![json!({}), json!({"futureEnvelope":{}}), json!({"result":{"status":"RUN_LIFECYCLE_STATUS_FINISHED","result":{"result":"done"}}}), json!({"done":{}})]);
         assert!(!outcome.failed);
@@ -2211,6 +2296,8 @@ mod tests {
         let failure = stream_outcome(vec![json!({"sdkMessage":{"type":"status","message":{"status":"error","message":"Account quota exceeded"}}}), json!({"result":{"status":"RUN_LIFECYCLE_STATUS_ERROR"}})]);
         assert!(failure.failed);
         assert_eq!(failure.summary, "Account quota exceeded");
+        let flat_failure = stream_outcome(vec![json!({"sdkMessage":{"type":"status","status":"ERROR","message":"Bridge quota exceeded"}}), json!({"result":{"status":"RUN_LIFECYCLE_STATUS_ERROR"}})]);
+        assert_eq!(flat_failure.summary, "Bridge quota exceeded");
         let cancelled = stream_outcome(vec![json!({"result":{"status":5}})]);
         assert!(cancelled.cancelled && !cancelled.failed);
     }

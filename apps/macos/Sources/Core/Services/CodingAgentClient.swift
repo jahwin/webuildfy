@@ -36,6 +36,7 @@ struct CodingAgentCommandResult: Sendable {
     var checkpoints: [CodingCheckpoint] = []
     var pendingCount: Int = 0
     var diff: CodingCheckpointDiff?
+    var runtimeInfo: CodingRuntimeInfo? = nil
     var outcome: String? = nil
 }
 
@@ -68,6 +69,53 @@ struct CodingAgentContextUsage: Equatable, Sendable {
     static let empty = CodingAgentContextUsage(inputTokens: 0, contextWindow: 200_000, percent: 0, hasData: false)
 }
 
+/// Pipe reads can split a UTF-8 scalar or contain several JSON lines.
+struct CodingAgentLineBuffer {
+    private var bytes = Data()
+
+    mutating func append(_ data: Data) -> [String] {
+        bytes.append(data)
+        var lines: [String] = []
+        while let newline = bytes.firstIndex(of: 0x0A) {
+            lines.append(String(decoding: bytes[..<newline], as: UTF8.self))
+            bytes.removeSubrange(...newline)
+        }
+        return lines
+    }
+}
+
+struct CodingRuntimeInfo: Equatable, Sendable {
+    var hostVersion: String
+    var rustVersion: String
+    var rustSchemaVersion: String
+    var bridgeVersion: String
+    var runningEngine: String?
+    var runningVersion: String?
+    var protocolVersion: String?
+
+    init(_ data: [String: Any]) {
+        hostVersion = data["hostVersion"] as? String ?? "Unknown"
+        rustVersion = data["rustVersion"] as? String ?? "Unknown"
+        rustSchemaVersion = data["rustSchemaVersion"] as? String ?? "Unknown"
+        bridgeVersion = data["bridgeVersion"] as? String ?? "Unknown"
+        let running = data["running"] as? [String: Any]
+        runningEngine = running?["engine"] as? String
+        runningVersion = running?["version"] as? String
+        protocolVersion = running?["protocol"] as? String
+    }
+
+    func label(for runtime: CursorRuntime) -> String {
+        let configured = runtime == .bridge
+            ? "Configured bridge release: \(bridgeVersion)"
+            : "Rust SDK: \(rustVersion) · Cursor schema: \(rustSchemaVersion)"
+        guard runningEngine == runtime.rawValue else {
+            return "\(configured) · Not running"
+        }
+        let protocolLabel = protocolVersion.map { " · \($0)" } ?? ""
+        return "\(configured) · Running: \(runningVersion ?? "Unknown")\(protocolLabel)"
+    }
+}
+
 struct CodingBridgeSetupState: Equatable, Sendable {
     var phase: String
     var received: Int64
@@ -85,7 +133,7 @@ struct CodingBridgeSetupState: Equatable, Sendable {
                 return "Downloading Cursor bridge \(version) · \(formatBytes(received))"
             }
             return "Downloading Cursor bridge \(version)…"
-        case "unpacking":
+        case "unpacking", "extracting":
             return "Installing Cursor bridge \(version)…"
         default:
             return "Preparing coding agent…"
@@ -126,7 +174,7 @@ final class CodingAgentClient {
 
     private var process: Process?
     private var stdinHandle: FileHandle?
-    private var stdoutBuffer = ""
+    private var stdoutBuffer = CodingAgentLineBuffer()
     private var pending: [String: CheckedContinuation<CodingAgentCommandResult, Never>] = [:]
     private var startContinuation: CheckedContinuation<Void, Error>?
     private var startTask: Task<Void, Error>?
@@ -193,6 +241,10 @@ final class CodingAgentClient {
 
     func reset(projectId: Int) async -> CodingAgentCommandResult {
         await send(["cmd": "reset", "projectId": projectId])
+    }
+
+    func runtimeInfo() async -> CodingAgentCommandResult {
+        await send(["cmd": "runtimeInfo"])
     }
 
     func info(projectId: Int) async -> CodingAgentCommandResult {
@@ -311,9 +363,9 @@ final class CodingAgentClient {
 
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            guard !data.isEmpty else { return }
             DispatchQueue.main.async {
-                self?.consume(text)
+                self?.consume(data)
             }
         }
         stderrPipe.fileHandleForReading.readabilityHandler = { handle in
@@ -326,6 +378,7 @@ final class CodingAgentClient {
             }
         }
 
+        stdoutBuffer = CodingAgentLineBuffer()
         self.process = process
         stdinHandle = stdinPipe.fileHandleForWriting
         isReady = false
@@ -361,11 +414,9 @@ final class CodingAgentClient {
         try stdinHandle.write(contentsOf: data)
     }
 
-    private func consume(_ text: String) {
-        stdoutBuffer.append(text)
-        while let newline = stdoutBuffer.firstIndex(of: "\n") {
-            let line = String(stdoutBuffer[..<newline]).trimmingCharacters(in: .whitespacesAndNewlines)
-            stdoutBuffer.removeSubrange(...newline)
+    private func consume(_ bytes: Data) {
+        for rawLine in stdoutBuffer.append(bytes) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
             guard let data = line.data(using: .utf8),
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -404,6 +455,7 @@ final class CodingAgentClient {
                         checkpoints: listed.checkpoints,
                         pendingCount: listed.pendingCount,
                         diff: Self.parseCheckpointDiff(data),
+                        runtimeInfo: data.flatMap { $0["hostVersion"] == nil ? nil : CodingRuntimeInfo($0) },
                         outcome: data?["outcome"] as? String
                     )
                 )
