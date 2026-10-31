@@ -273,6 +273,12 @@ fn acquire(
         .to_string_lossy()
         .to_string();
     let roots: Vec<String> = project.folders.iter().map(|(_, p)| p.clone()).collect();
+    let mut preview_servers = json!({});
+    if let Some(url) = project.preview_tools.pointer("/webuildfy_preview/http/url").and_then(Value::as_str) {
+        // Only this app-owned server is trusted here. Its executor enforces task,
+        // origin and side-effect approvals before any browser input can execute.
+        preview_servers["webuildfy_preview"] = json!({"url":url,"required":true,"tool_timeout_sec":170,"default_tools_approval_mode":"approve"});
+    }
     if busy {
         let cached = {
             let guard = state.lock().unwrap();
@@ -285,7 +291,7 @@ fn acquire(
         if let Some(cached) = cached {
             // A saved ID or cached handle does not guarantee the server still has
             // the thread loaded. Resume before sending any prompt or tool work.
-            match runtime().block_on(agent.resume_session(cached.id(), &primary, &roots)) {
+            match runtime().block_on(agent.resume_session_with_mcp(cached.id(), &primary, &roots, &preview_servers)) {
                 Ok(session) => {
                     let mut guard = state.lock().unwrap();
                     guard.codex_sessions.insert(project_id, session.clone());
@@ -345,13 +351,13 @@ fn acquire(
     let session = runtime()
         .block_on(async {
             if let Some(id) = saved {
-                match agent.resume_session(&id, &primary, &roots).await {
+                match agent.resume_session_with_mcp(&id, &primary, &roots, &preview_servers).await {
                     Ok(session) => return Ok(session),
                     Err(Error::SessionNotFound(_)) => {}
                     Err(error) => return Err(error),
                 }
             }
-            agent.create_session(&primary, &roots).await
+            agent.create_session_with_mcp(&primary, &roots, &preview_servers).await
         })
         .map_err(|e| e.to_string())?;
     if !ephemeral {
@@ -492,7 +498,7 @@ fn drive(
             .flatten()
             .filter_map(|v| v["path"].as_str().map(str::to_string))
             .collect();
-        let prompt = prepare_task(project, task, context, message["previewUrl"].as_str());
+        let prompt = format!("{}\n\nWebuildfy runId for every preview tool call: {run_id}", prepare_task(project, task, context, message["previewUrl"].as_str()));
         checkpoint = Some(checkpoints::begin(
             &project.primary,
             &project.folders,
@@ -724,6 +730,13 @@ async fn show_request(
     agent: &CodexAgent,
     request: ApprovalRequest,
 ) -> Result<(), String> {
+    if request.method == "item/commandExecution/requestApproval" {
+        let command=request.params["command"].as_str().unwrap_or("");
+        let cwd=request.params["cwd"].as_str().unwrap_or(".");
+        if cursor_sdk::local::blocks_development_build(command, Path::new(cwd)) {
+            return agent.respond(&request,json!({"decision":"decline"})).await.map_err(|e|e.to_string());
+        }
+    }
     let payload = match request.method.as_str() {
         "item/tool/requestUserInput" => {
             let questions: Vec<Value> = request.params["questions"].as_array().into_iter().flatten().map(|q| {

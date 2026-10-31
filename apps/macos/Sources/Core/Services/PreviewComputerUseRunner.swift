@@ -778,7 +778,7 @@ final class PreviewComputerUseRunner {
     }
     """
 
-    private static let clickAction = """
+    static let clickAction = """
     function (el) {
       el.focus();
       el.click();
@@ -786,7 +786,7 @@ final class PreviewComputerUseRunner {
     }
     """
 
-    private static func findScript(ref: String, action: String) -> String {
+    static func findScript(ref: String, action: String) -> String {
         """
         (\(findAndAct))(\(jsonLiteral(ref)), \(action))
         """
@@ -803,6 +803,7 @@ final class PreviewComputerUseRunner {
       return {
         ok: result?.ok !== false,
         error: result?.error,
+        metadata: result?.metadata,
         text: (el.getAttribute('aria-label') || el.innerText || el.value || '').toString().trim().slice(0, 80),
         box,
         url: location.href,
@@ -811,14 +812,16 @@ final class PreviewComputerUseRunner {
     }
     """
 
-    private static func typeScript(ref: String, text: String) -> String {
+    static func typeScript(ref: String, text: String, runKey: String? = nil) -> String {
         """
-        (\(typeLikeAPerson))(\(jsonLiteral(ref)), \(jsonLiteral(text)))
+        (\(typeLikeAPerson))(\(jsonLiteral(ref)), \(jsonLiteral(text)), \(runKey.map(jsonLiteral) ?? "null"))
         """
     }
 
     private static let typeLikeAPerson = """
-    async function typeLikeAPerson(targetRef, nextText) {
+    async function typeLikeAPerson(targetRef, nextText, runKey) {
+      const cancelled = () => runKey && window.__webuildfyCancelledRuns?.includes(runKey);
+      if (cancelled()) return {ok:false,error:'The coding task stopped.'};
       const el = document.querySelector('[data-webuildfy-ref="' + targetRef + '"]');
       if (!el) return { ok: false, error: 'Element ' + targetRef + ' is gone. Take a new snapshot.' };
       const canType = 'value' in el || el.isContentEditable;
@@ -842,6 +845,7 @@ final class PreviewComputerUseRunner {
       const delay = chars.length > 64 ? 16 : 28;
       let current = '';
       for (const char of chars) {
+        if (cancelled()) return {ok:false,error:'The coding task stopped.'};
         current += char;
         el.dispatchEvent(new KeyboardEvent('keydown', { key: char, bubbles: true, cancelable: true }));
         setValue(current, 'insertText', char);
@@ -860,7 +864,7 @@ final class PreviewComputerUseRunner {
     }
     """
 
-    private static func keyScript(_ key: String) -> String {
+    static func keyScript(_ key: String) -> String {
         """
         (() => {
           const target = document.activeElement || document.body;
@@ -875,7 +879,7 @@ final class PreviewComputerUseRunner {
         """
     }
 
-    private static func scrollScript(direction: String, amount: Double) -> String {
+    static func scrollScript(direction: String, amount: Double) -> String {
         """
         (() => {
           const delta = \(amount);
@@ -939,7 +943,7 @@ final class PreviewComputerUseRunner {
         """
     }
 
-    private static let snapshotScript = """
+    static let snapshotScript = """
     (() => {
       const interactive = [
         'a[href]', 'button', 'input', 'select', 'textarea', 'summary',
@@ -963,7 +967,7 @@ final class PreviewComputerUseRunner {
           el.getAttribute('aria-label') || labelledText || el.getAttribute('placeholder') ||
           el.getAttribute('title') || el.getAttribute('name') || el.getAttribute('alt') ||
           (typeof el.innerText === 'string' ? el.innerText : '') ||
-          (typeof el.value === 'string' ? el.value : '') || ''
+          (el.type !== 'password' && typeof el.value === 'string' ? el.value : '') || ''
         ).replace(/\\s+/g, ' ').trim().slice(0, 80);
       };
       document.querySelectorAll('[data-webuildfy-ref]').forEach((el) => el.removeAttribute('data-webuildfy-ref'));
@@ -982,7 +986,7 @@ final class PreviewComputerUseRunner {
           type: el.getAttribute('type') || '',
           name: el.getAttribute('name') || '',
           text: labelFor(el),
-          value: typeof el.value === 'string' ? el.value.slice(0, 80) : '',
+          value: el.type === 'password' || /password|secret|token|api.?key/i.test((el.name||'')+' '+(el.id||'')+' '+(el.getAttribute('aria-label')||'')) ? '[hidden]' : typeof el.value === 'string' ? el.value.slice(0, 80) : '',
           href: typeof el.href === 'string' ? el.href : '',
           disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true',
           box: { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) }

@@ -112,7 +112,9 @@ and covered by contract tests, but access requires account eligibility.
 
 ## Remaining differences
 
-OS sandboxing, MCP server execution, hooks and custom tools remain unimplemented.
+The app-owned loopback HTTP MCP preview bridge supports tool discovery, calls,
+text/image results, and server-state inspection. Remote MCP servers and subprocess
+MCP transports, OS sandboxing, hooks, and custom tools remain unimplemented.
 Cloud handles use a separate Rust type and expose cloud SSE events rather than the
 local frame wrapper. Unknown requests continue to fail explicitly.
 

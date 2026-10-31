@@ -81,6 +81,73 @@ cd apps/macos
 swift run
 ```
 
+## Coding-agent browser verification
+
+Coding tasks now receive the existing authenticated WebKit preview as callable
+MCP tools in the Rust Cursor runtime, official Cursor bridge, and Codex. No extra
+browser, testing dependency, or preview-model API key is needed for direct tools.
+Codex's connection is configured per workspace session, including resumed
+sessions, using its [App Server MCP configuration](https://learn.chatgpt.com/docs/app-server).
+
+The normal task instructions include relevant implementation, browser testing,
+diagnostics, fixes, and retesting within the original request. UI tasks receive
+screenshots as images to inspect and compare with supplied design references.
+Read-only questions do not trigger browser testing. Coding tasks may run existing
+lint, formatting, non-emitting type checks, and relevant tests. They must inspect
+scripts and lifecycle hooks first, skip checks requiring builds, and leave active
+dev servers and their output/cache directories alone. All engines receive this
+policy. The Rust runtime additionally rejects recognized build invocations,
+including package lifecycle hooks and persistent-shell input; Codex rejects
+recognized builds when they request execution approval. The official bridge and
+Codex commands that do not request approval rely on the task policy, rather than
+a universal shell interception mechanism.
+
+| Tool | Purpose |
+| --- | --- |
+| `preview_navigate` | Open a test URL, reload, back, or forward |
+| `preview_snapshot` | Visible text, numbered controls, viewport, and overflow |
+| `preview_interact` | Click, type, key, and scroll using the existing interaction scripts |
+| `preview_wait` | Bounded wait for a page, text, or selector |
+| `preview_viewport` | Exact custom CSS dimensions; restore after testing |
+| `preview_screenshot` | Return the viewport image directly to the coding agent |
+| `preview_diagnostics` | Console/runtime errors, failed requests, visible errors, configured test URLs, and existing server/build logs |
+| `preview_report` | Record tested behavior, screenshot sizes, fixes, unresolved issues, and verification limits |
+
+Responsive checks use 375 × 812, 768 × 1024, 1440 × 900, and 1920 × 1080,
+or custom sizes from 240–2560 pixels wide and 240–1600 pixels high. The preview
+must remain visible for viewport changes; the tool checks the actual dimensions
+and reports failures. Screenshots contain the current viewport, so below-fold
+content requires scrolling and another capture. This uses WebKit, not a separate
+Chromium browser, and does not add cross-origin frame automation.
+
+The bridge binds only to loopback with a private capability URL. Calls require
+an active task ID. Project action preview origins and the current localhost
+preview are authorized testing environments; additional origins require approval
+for that task. Redirects and popups cannot bypass the boundary. Routine navigation, clicks, typing, scrolling, and keypresses run autonomously.
+Controls indicating deletion, database migrations, irreversible resets, or other
+consequential actions use the existing plain-language approval and voice flow. Approvals are checked against the original page and
+control before input executes. Ending a task resolves pending approvals, cancels
+typing, and restores its viewport. Concurrent tasks cannot control the same tab.
+
+Each run has a 96-action limit, waits are bounded, and an identical failed check
+stops after three failures. Reports include missing screenshot/diagnostic evidence
+instead of treating it as a pass. Provider availability, application credentials,
+and model compliance still affect end-to-end verification; unavailable checks
+must be reported explicitly in the task's final answer.
+
+Codex trusts only this app-owned server to dispatch calls; the workspace executor
+still enforces its own origin and interaction approvals. Command/file approvals
+and other servers' policies are unchanged.
+
+Run browser integration checks with
+`swift test --package-path apps/macos --filter CodingPreviewToolTests`.
+Rust MCP transport and Codex session tests run with
+`cargo test -p cursor-sdk -p webuildfy-codex-sdk -p webuildfy-agent --lib --bins`.
+Opt-in live checks use the saved coding account in a temporary fixture workspace:
+set `WEBUILDFY_LIVE_PREVIEW_TEST=1` for direct tool/approval verification or
+`WEBUILDFY_LIVE_PREVIEW_UI_TEST=1` for an ordinary UI request that must implement
+and verify its own change. These tests call the configured provider.
+
 ## Project layout
 
 ```

@@ -3,6 +3,7 @@ mod checkpoint;
 mod context;
 mod exec_handler;
 mod interaction;
+mod mcp;
 mod outside;
 mod platform;
 mod policy;
@@ -33,3 +34,5 @@ pub(crate) use attachments::{cloud_message, prepare_media};
 
 #[cfg(test)]
 mod benchmarks;
+
+pub use outside::blocks_development_build;

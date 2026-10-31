@@ -29,8 +29,8 @@ enum WorkspacePreviewCapture {
     static let jpegQuality: CGFloat = 0.72
     static let minPoints: CGFloat = 8
 
-    static func jpegData(from image: NSImage, quality: CGFloat = jpegQuality) -> Data? {
-        guard let cgImage = scaledCGImage(from: image, maxPixelWidth: maxPixelWidth) else {
+    static func jpegData(from image: NSImage, quality: CGFloat = jpegQuality, maxPixelSize: CGFloat = maxPixelWidth) -> Data? {
+        guard let cgImage = scaledCGImage(from: image, maxPixelWidth: maxPixelSize) else {
             return nil
         }
         let data = NSMutableData()

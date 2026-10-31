@@ -130,7 +130,7 @@ impl CodexAgent {
         workspace: impl AsRef<Path>,
         roots: &[String],
     ) -> Result<CodexSession> {
-        self.session(workspace.as_ref(), roots, None).await
+        self.session(workspace.as_ref(), roots, None, None).await
     }
     pub async fn resume_session(
         &self,
@@ -138,13 +138,21 @@ impl CodexAgent {
         workspace: impl AsRef<Path>,
         roots: &[String],
     ) -> Result<CodexSession> {
-        self.session(workspace.as_ref(), roots, Some(id)).await
+        self.session(workspace.as_ref(), roots, Some(id), None).await
+    }
+    /// App-owned test tools, scoped to this workspace session rather than global config.
+    pub async fn create_session_with_mcp(&self, workspace: impl AsRef<Path>, roots: &[String], servers: &Value) -> Result<CodexSession> {
+        self.session(workspace.as_ref(), roots, None, Some(servers)).await
+    }
+    pub async fn resume_session_with_mcp(&self, id: &str, workspace: impl AsRef<Path>, roots: &[String], servers: &Value) -> Result<CodexSession> {
+        self.session(workspace.as_ref(), roots, Some(id), Some(servers)).await
     }
     async fn session(
         &self,
         workspace: &Path,
         roots: &[String],
         id: Option<&str>,
+        mcp_servers: Option<&Value>,
     ) -> Result<CodexSession> {
         let status = self.auth_status(true).await?;
         if !status.authenticated {
@@ -174,6 +182,7 @@ impl CodexAgent {
             }
         }
         let mut params = self.config.thread_params(&workspace, &canonical_roots);
+        if let Some(servers) = mcp_servers { params["config"]["mcp_servers"] = servers.clone(); }
         if let Some(id) = id {
             let stored = self
                 .transport

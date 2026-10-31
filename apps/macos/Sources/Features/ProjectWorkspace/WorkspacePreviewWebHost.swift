@@ -41,6 +41,10 @@ private final class PreviewDownloadTicket {
 
 final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     var onStateChange: ((String) -> Void)?
+    var testingOrigins: [String: Set<String>] = [:]
+    var blockedTestingNavigation: [String: String] = [:]
+    var approvedTestingNavigations: [String: Set<String>] = [:]
+    var allowsApprovedTestingInputNavigation: Set<String> = []
     /// Main-frame load finished. `false` means the preview should be retried while its action runs.
     var onDocumentFinished: ((String, Bool) -> Void)?
     var onOpenNewTab: ((URL) -> Void)?
@@ -99,6 +103,7 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = websiteDataStore
         let controller = WKUserContentController()
+        controller.addUserScript(WKUserScript(source: CodingPreviewScripts.installDiagnostics, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         controller.addUserScript(
             WKUserScript(
                 source: WorkspaceNetworkMonitorScript.source,
@@ -292,6 +297,12 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
     }
 
     /// Snapshot only the dragged region of the live web view. SwiftUI panels are not part of this image.
+    @MainActor
+    func evaluateAsyncJavaScript(tabId: String, expression: String) async throws -> Any? {
+        guard let webView = views[tabId] else { throw WorkspacePreviewCaptureError.noPreview }
+        return try await webView.callAsyncJavaScript("return await (\(expression));", arguments: [:], in: nil, contentWorld: .page)
+    }
+
     @MainActor
     func captureRegion(tabId: String, rect: CGRect, viewSize: CGSize) async throws -> NSImage {
         guard let webView = views[tabId] else {
@@ -608,6 +619,11 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
             }
         }
         if shouldDownloadNavigationResponse(navigationResponse) {
+            if let tabId = tabByView[ObjectIdentifier(webView)], testingOrigins[tabId] != nil {
+                blockedTestingNavigation[tabId] = navigationResponse.response.url?.absoluteString ?? "download"
+                decisionHandler(.cancel)
+                return
+            }
             decisionHandler(.download)
             publish(webView)
             return
@@ -623,6 +639,11 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
         if shouldDownloadNavigationAction(navigationAction) {
+            if let tabId = tabByView[ObjectIdentifier(webView)], testingOrigins[tabId] != nil {
+                blockedTestingNavigation[tabId] = navigationAction.request.url?.absoluteString ?? "download"
+                decisionHandler(.cancel, preferences)
+                return
+            }
             decisionHandler(.download, preferences)
             return
         }
@@ -637,6 +658,11 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         if shouldDownloadNavigationAction(navigationAction) {
+            if let tabId = tabByView[ObjectIdentifier(webView)], testingOrigins[tabId] != nil {
+                blockedTestingNavigation[tabId] = navigationAction.request.url?.absoluteString ?? "download"
+                decisionHandler(.cancel)
+                return
+            }
             decisionHandler(.download)
             return
         }
@@ -648,6 +674,23 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
+        if let tabId = tabByView[ObjectIdentifier(webView)], testingOrigins[tabId] != nil,
+           navigationAction.targetFrame?.isMainFrame != false, let url = navigationAction.request.url?.absoluteString,
+           CodingPreviewTools.navigationNeedsApproval(url),
+           !allowsApprovedTestingInputNavigation.contains(tabId),
+           approvedTestingNavigations[tabId]?.remove(url) == nil {
+            blockedTestingNavigation[tabId] = url
+            decisionHandler(.cancel)
+            return
+        }
+        if let tabId = tabByView[ObjectIdentifier(webView)], let origins = testingOrigins[tabId],
+           navigationAction.targetFrame?.isMainFrame != false,
+           let url = navigationAction.request.url,
+           CodingPreviewTools.origin(url.absoluteString).map({ !origins.contains($0) }) ?? true {
+            blockedTestingNavigation[tabId] = url.absoluteString
+            decisionHandler(.cancel)
+            return
+        }
         if navigationAction.targetFrame == nil {
             if isAuthPopup(webView) {
                 webView.load(navigationAction.request)
@@ -719,6 +762,10 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
+        if let tabId = tabByView[ObjectIdentifier(webView)], testingOrigins[tabId] != nil {
+            blockedTestingNavigation[tabId] = navigationAction.request.url?.absoluteString ?? "popup"
+            return nil
+        }
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         let popupView = WKWebView(frame: .zero, configuration: configuration)
         popupView.uiDelegate = self
@@ -1777,14 +1824,17 @@ private enum WorkspaceNetworkMonitorScript {
 
 struct WorkspaceWebView: NSViewRepresentable {
     let webView: WKWebView
+    var testingViewport: CGSize? = nil
 
     func makeNSView(context: Context) -> NSView {
-        let container = NSView()
+        let container = WorkspacePreviewContainer()
+        container.testingViewport = testingViewport
         attach(webView, to: container)
         return container
     }
 
     func updateNSView(_ container: NSView, context: Context) {
+        (container as? WorkspacePreviewContainer)?.testingViewport = testingViewport
         if container.subviews.first !== webView {
             container.subviews.forEach { $0.removeFromSuperview() }
             attach(webView, to: container)
@@ -1798,5 +1848,17 @@ struct WorkspaceWebView: NSViewRepresentable {
         webView.autoresizingMask = [.width, .height]
         container.addSubview(webView)
         (webView.navigationDelegate as? WorkspacePreviewWebHost)?.refreshCropOverlay(for: webView)
+    }
+}
+
+private final class WorkspacePreviewContainer: NSView {
+    var testingViewport: CGSize? { didSet { needsLayout = true } }
+
+    override func layout() {
+        super.layout()
+        let size = testingViewport ?? frame.size
+        if bounds.size != size { setBoundsSize(size) }
+        subviews.first?.autoresizingMask = []
+        subviews.first?.frame = CGRect(origin: .zero, size: size)
     }
 }

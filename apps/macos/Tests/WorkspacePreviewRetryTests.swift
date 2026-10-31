@@ -120,9 +120,12 @@ final class WorkspacePreviewRetryTests: XCTestCase {
 /// Real HTTP responses exercise WebKit's navigation callbacks, including successful
 /// navigation to a temporary 503 page before the application becomes ready.
 @MainActor
-private final class PreviewTestServer {
+final class PreviewTestServer {
     private let listener: NWListener
     private let failures: [String: Int]
+    private let content: String?
+    var contentURL: URL?
+    private let redirects: [String: String]
     private var connections: [NWConnection] = []
     private var requestCounts: [String: Int] = [:]
 
@@ -130,8 +133,10 @@ private final class PreviewTestServer {
         requestCounts.filter { failures[$0.key] != nil }
     }
 
-    init(failures: [String: Int]) throws {
+    init(failures: [String: Int], content: String? = nil, redirects: [String: String] = [:]) throws {
         self.failures = failures
+        self.content = content
+        self.redirects = redirects
         listener = try NWListener(using: .tcp, on: .any)
     }
 
@@ -167,9 +172,15 @@ private final class PreviewTestServer {
                       let path = request.split(separator: " ").dropFirst().first.map(String.init)
                 else { connection.cancel(); return }
                 self.requestCounts[path, default: 0] += 1
+                if let target = self.redirects[path] {
+                    let response = "HTTP/1.1 302 Found\r\nLocation: \(target)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                    return
+                }
                 let unavailable = self.requestCounts[path, default: 0] <= self.failures[path, default: 0]
                 let status = unavailable ? "503 Service Unavailable" : "200 OK"
-                let body = "<html><body>\(status)</body></html>"
+                let fileContent = self.contentURL.flatMap { try? String(contentsOf: $0) }
+                let body = unavailable ? "<html><body>\(status)</body></html>" : fileContent ?? self.content ?? "<html><body>\(status)</body></html>"
                 let response = "HTTP/1.1 \(status)\r\nContent-Type: text/html\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
                 connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
             }

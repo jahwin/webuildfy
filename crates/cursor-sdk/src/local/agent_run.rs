@@ -178,6 +178,7 @@ pub struct RunOptions {
     pub workspace: super::workspace::Workspace,
     pub model: Value,
     pub tool_options: Value,
+    pub mcp: Arc<super::mcp::McpTools>,
     pub selected_context: Value,
     pub recovery: Arc<RecoveryState>,
     pub mode: String,
@@ -1255,6 +1256,10 @@ fn run_agent_turn_inner(
         &json!({"modelId":selection["id"],"parameters":selection.get("params").cloned().unwrap_or_else(||json!([])),"maxMode":selection.get("maxMode")}),
     )?;
     run_request.extend(super::proto::encode_message_field(9, &requested));
+    if !config.options.mcp.definitions.is_empty() {
+        let tools = super::wire::encode("McpTools", &json!({"mcpTools":config.options.mcp.definitions}))?;
+        run_request.extend(super::proto::encode_message_field(4, &tools));
+    }
     run_request.extend(super::proto::encode_uint32_field(19, 1));
     run_request.extend(super::proto::encode_string_field(25, server_run_id));
     let message_body = encode_agent_client_message(&run_request);
@@ -1543,7 +1548,7 @@ fn run_agent_turn_inner(
                 if parse_proto_fields(&bytes).iter().any(|f| {
                     matches!(
                         f.field_number,
-                        2 | 3 | 4 | 14 | 16 | 23 | 30 | 46 | 47 | 48 | 52
+                        2 | 3 | 4 | 11 | 14 | 16 | 23 | 30 | 46 | 47 | 48 | 52
                     )
                 }) {
                     options.recovery.unsafe_exec.store(true, Ordering::Relaxed);

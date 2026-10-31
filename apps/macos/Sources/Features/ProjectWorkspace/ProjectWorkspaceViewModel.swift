@@ -100,6 +100,8 @@ final class ProjectWorkspaceViewModel {
     var isLastCommandOpen = false
     var codingChatDraft = ""
     var codingInteractions: [CodingAgentInteraction] = []
+    var previewTesting: CodingPreviewTools?
+    @ObservationIgnored private var previewApprovals: [CodingAgentInteraction.Key: CheckedContinuation<Bool, Never>] = [:]
     @ObservationIgnored var approvalSummaryGenerator: (URL?, CodingAgentInteraction) async throws -> String = {
         try await CodingApprovalSummaryService.summarize(databaseURL: $0, request: $1)
     }
@@ -259,6 +261,7 @@ final class ProjectWorkspaceViewModel {
             guard let self, self.projectId == eventProjectId else { return }
             self.applyProjectActionStatus(payload)
         }
+        previewTesting = CodingPreviewTools(workspace: self, projectId: projectId)
     }
 
     var selectedCodingRun: CodingAgentRunState? {
@@ -509,6 +512,7 @@ final class ProjectWorkspaceViewModel {
         defer { isSendingCodingPrompt = false }
 
         // Read saved engine/settings before each task, including warmed sessions.
+        await previewTesting?.start()
         do {
             let configured = await CodingAgentClient.shared.configure(
                 project: codingProjectPayload() ?? [:],
@@ -1060,6 +1064,9 @@ final class ProjectWorkspaceViewModel {
         }
         isStoppingCoding = true
         defer { isStoppingCoding = false }
+        for run in codingRuns where run.status == "working" && (all || runId == nil || run.runId == runId) {
+            previewTesting?.finish(runId: run.runId)
+        }
         let result = await CodingAgentClient.shared.stop(
             projectId: projectId,
             runId: runId,
@@ -2001,6 +2008,7 @@ final class ProjectWorkspaceViewModel {
     }
 
     private func closeCodingAgent() async {
+        previewTesting?.stop()
         removeCodingInteractions { _ in true }
         if codingRuns.contains(where: { $0.status == "working" }) {
             _ = await requestCodingStop(runId: nil, all: true, reason: "Session ended")
@@ -2377,6 +2385,7 @@ final class ProjectWorkspaceViewModel {
 
     /// Prepare the selected coding engine as soon as the project opens.
     private func prepareCodingAgent() async {
+        await previewTesting?.start()
         guard let payload = codingProjectPayload() else { return }
         let credentials = codingCredentials()
         let apiKey = credentials["apiKey"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2416,6 +2425,7 @@ final class ProjectWorkspaceViewModel {
             "isWorkspace": isWorkspace,
             "workspaceName": project.workspace?.name ?? "",
             "workspaceFolders": folders,
+            "previewTools": previewTesting?.configuration ?? [:],
         ]
     }
 
@@ -2687,6 +2697,11 @@ final class ProjectWorkspaceViewModel {
         guard let current = codingInteractions.first(where: { $0.key == request.key }),
               current.summaryRevision == request.summaryRevision,
               !approved || current.canApprove else { return }
+        if let continuation = previewApprovals.removeValue(forKey: request.key) {
+            removeCodingInteractions { $0.key == request.key }
+            continuation.resume(returning: approved)
+            return
+        }
         guard let project else { return }
         let result = await CodingAgentClient.shared.respondToInteraction(projectId: project.id, requestId: request.id, response: ["approved": approved, "answers": answers])
         if result.ok { removeCodingInteractions { $0.key == request.key && $0.summaryRevision == request.summaryRevision } }
@@ -2730,10 +2745,31 @@ final class ProjectWorkspaceViewModel {
     }
 
     private func removeCodingInteractions(where predicate: (CodingAgentInteraction) -> Bool) {
-        for request in codingInteractions where predicate(request) {
+        let matching = codingInteractions.filter(predicate)
+        let revisions = Set(matching.map(\.summaryRevision))
+        for request in matching {
+            previewApprovals.removeValue(forKey: request.key)?.resume(returning: false)
             approvalSummaryTasks.removeValue(forKey: request.key)?.cancel()
         }
-        codingInteractions.removeAll(where: predicate)
+        codingInteractions.removeAll { revisions.contains($0.summaryRevision) }
+    }
+
+    func requestPreviewApproval(runId: String, details: [String: Any]) async -> Bool {
+        let raw: [String: Any] = ["id": "preview-\(UUID().uuidString)", "kind": "tool", "payload": details]
+        guard let request = CodingAgentInteraction.parse(raw, runId: runId),
+              codingRuns.contains(where: { $0.runId == runId && $0.status == "working" }), !isEndingSession else { return false }
+        return await withCheckedContinuation { continuation in
+            previewApprovals[request.key] = continuation
+            receiveCodingInteraction(request)
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(150))
+                self?.removeCodingInteractions { $0.key == request.key }
+            }
+        }
+    }
+
+    func resolvePreviewApprovals(runId: String) {
+        removeCodingInteractions { $0.runId == runId && previewApprovals[$0.key] != nil }
     }
 
     private func applyCodingAgentEvent(_ payload: [String: Any]) {
@@ -2887,6 +2923,7 @@ final class ProjectWorkspaceViewModel {
             knownWorkingRunIds.insert(runId)
         } else {
             knownWorkingRunIds.remove(runId)
+            previewTesting?.finish(runId: runId)
             removeCodingInteractions { $0.runId == runId }
         }
 

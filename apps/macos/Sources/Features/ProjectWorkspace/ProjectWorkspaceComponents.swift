@@ -759,7 +759,10 @@ struct ProjectWorkspacePreviewArea: View {
     private func previewViewport(availableWidth: CGFloat, availableHeight: CGFloat) -> some View {
         let content = previewContent
 
-        if let maxWidth = previewMaxWidth {
+        if let viewport = viewModel.previewTesting?.viewports[viewModel.activeTabId] {
+            let scale = min(1, availableWidth / viewport.width, availableHeight / viewport.height)
+            content.frame(width: viewport.width * scale, height: viewport.height * scale)
+        } else if let maxWidth = previewMaxWidth {
             let width = min(maxWidth, availableWidth)
             let previewHeight = viewModel.resolvedConstrainedPreviewHeight(availableHeight: availableHeight)
             VStack(spacing: 0) {
@@ -804,6 +807,7 @@ struct ProjectWorkspacePreviewArea: View {
                     tabs: viewModel.previewTabs,
                     activeTabId: viewModel.activeTabId,
                     previewMaxWidth: previewMaxWidth,
+                    testingViewport: viewModel.previewTesting?.viewports[viewModel.activeTabId],
                     webHost: viewModel.webHost
                 )
                 if let computerUse = viewModel.previewComputerUse {
@@ -893,11 +897,12 @@ private struct WorkspacePreviewWebStack: View {
     let tabs: [WorkspacePreviewTab]
     let activeTabId: String
     let previewMaxWidth: CGFloat?
+    let testingViewport: CGSize?
     let webHost: WorkspacePreviewWebHost
 
     var body: some View {
         if let tab = tabs.first(where: { $0.id == activeTabId && $0.url != nil }) {
-            WorkspaceWebView(webView: webHost.webView(for: tab.id))
+            WorkspaceWebView(webView: webHost.webView(for: tab.id), testingViewport: testingViewport)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .onChange(of: previewMaxWidth) { _, _ in
                     webHost.notifyViewportResize(tabId: tab.id)

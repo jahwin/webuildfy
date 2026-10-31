@@ -70,6 +70,9 @@ pub(super) fn check_stdin(
     chars: &str,
     roots: &[PathBuf],
 ) -> Result<(), crate::error::SdkError> {
+    if blocks_development_build(chars, Path::new("/__unresolved_stdin_directory__")) {
+        return Err(crate::error::SdkError::Agent("Build commands are disabled during coding tasks. Use lint, formatting or non-emitting checks instead.".into()));
+    }
     check_shell(
         restricted,
         chars,
@@ -734,5 +737,63 @@ mod tests {
         .is_some());
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
+    }
+}
+
+/// Protect running previews from build output being overwritten by agent checks.
+pub fn blocks_development_build(command: &str, cwd: &Path) -> bool {
+    development_build(command, cwd, 0)
+}
+fn development_build(command: &str, cwd: &Path, depth: usize) -> bool {
+    if depth > 8 { return true; }
+    if substitutions(command).iter().any(|s| development_build(s, cwd, depth + 1)) { return true; }
+    let mut directory = cwd.to_path_buf();
+    for (words, _) in shell_segments(command) {
+        let Some((name, args, _)) = command_invocation(&words) else { continue; };
+        if name == "cd" { if let Some(path) = args.first() { directory = materialize_path(&directory, path); } continue; }
+        if matches!(name.as_str(), "sh"|"bash"|"zsh"|"fish") && args.iter().any(|s| s.starts_with('-') && s.contains('c')) {
+            if args.last().is_some_and(|s| development_build(s, &directory, depth+1)) { return true; }
+        }
+        if matches!(name.as_str(), "npx"|"bunx") {
+            let inner=args.iter().filter(|a| !a.starts_with('-')).cloned().collect::<Vec<_>>().join(" ");
+            if development_build(&inner, &directory, depth+1) { return true; }
+        }
+        let build_word=|s: &str| s=="build" || s.starts_with("build:") || s.ends_with(":build");
+        if matches!(name.as_str(), "make"|"gmake"|"ninja"|"xcodebuild"|"msbuild"|"webpack"|"rollup") { return true; }
+        if matches!(name.as_str(), "next"|"vite"|"nuxt"|"astro"|"ng"|"cargo"|"swift"|"dotnet"|"go"|"docker"|"cmake") && args.iter().any(|a| build_word(a) || a=="--build" || a=="buildx") { return true; }
+        if name=="tsc" && (!args.iter().any(|a| a=="--noEmit" || a=="--noEmit=true") || args.windows(2).any(|a| a[0]=="--noEmit" && a[1]=="false") || args.iter().any(|a| a=="-b" || a=="--build")) { return true; }
+        if matches!(name.as_str(), "npm"|"pnpm"|"yarn"|"bun") {
+            if args.iter().any(|a| build_word(a)) { return true; }
+            let mut rest=args.iter().filter(|a| !a.starts_with('-'));
+            let first=rest.next().map(String::as_str).unwrap_or("");
+            let script=if matches!(first,"run"|"run-script") { rest.next().map(String::as_str).unwrap_or("") } else { first };
+            if matches!(script,"exec"|"dlx") {
+                if development_build(&rest.cloned().collect::<Vec<_>>().join(" "), &directory, depth+1) { return true; }
+            } else if !script.is_empty() {
+                if let Ok(bytes)=std::fs::read(directory.join("package.json")) {
+                    if let Ok(package)=serde_json::from_slice::<Value>(&bytes) {
+                        for key in [format!("pre{script}"),script.to_string(),format!("post{script}")] {
+                            if package["scripts"][&key].as_str().is_some_and(|s| development_build(s,&directory,depth+1)) { return true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod development_checks_tests {
+    use super::*;
+    #[test]
+    fn permits_checks_but_blocks_builds_and_wrappers() {
+        let root=std::env::temp_dir().join(format!("development-policy-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        for cmd in ["npm run lint", "pnpm format", "npx prettier --check .", "npx eslint .", "tsc --noEmit", "npm test", "echo npm run build"] { assert!(!blocks_development_build(cmd,&root),"{cmd}"); }
+        for cmd in ["npm run build", "pnpm build:prod", "yarn workspace web build", "npx next build", "npm exec vite build", "npm run lint && npm run build", "bash -lc 'npm run build'", "tsc -b", "tsc", "cargo build", "swift build"] { assert!(blocks_development_build(cmd,&root),"{cmd}"); }
+        std::fs::write(root.join("package.json"),r#"{"scripts":{"lint":"eslint .","prelint":"npm run build","build":"vite build"}}"#).unwrap();
+        assert!(blocks_development_build("npm run lint",&root));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -47,6 +47,27 @@ fn workspace() -> String {
 }
 
 #[tokio::test]
+async fn preview_mcp_config_is_scoped_to_new_and_resumed_sessions() {
+    let (agent, server) = mock(|r| match r["method"].as_str().unwrap_or("") {
+        "account/read" => vec![response(&r,account())],
+        "thread/start" | "thread/resume" => {
+            let servers=&r["params"]["config"]["mcp_servers"];
+            assert_eq!(servers["webuildfy_preview"]["url"],"http://127.0.0.1:12345/capability");
+            assert_eq!(r["params"]["approvalPolicy"],"on-request");
+            assert_eq!(r["params"]["sandbox"],"workspace-write");
+            vec![response(&r,json!({"thread":{"id":"preview-thread","cwd":workspace()}}))]
+        }
+        "thread/read" => vec![response(&r,json!({"thread":{"id":"preview-thread","cwd":workspace()}}))],
+        method => panic!("Unexpected method {method}"),
+    });
+    let servers=json!({"webuildfy_preview":{"url":"http://127.0.0.1:12345/capability","required":true}});
+    let session=agent.create_session_with_mcp(workspace(),&[],&servers).await.unwrap();
+    let resumed=agent.resume_session_with_mcp(session.id(),workspace(),&[],&servers).await.unwrap();
+    assert_eq!(session.id(),resumed.id());
+    server.abort();
+}
+
+#[tokio::test]
 async fn model_catalog_loads_all_pages_and_excludes_hidden_models() {
     let (agent, server) = mock(|r| {
         assert_eq!(r["method"], "model/list");

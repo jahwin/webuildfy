@@ -128,6 +128,9 @@ impl ExecHandlerContext<'_> {
     /// general interaction policy. Approval cannot override it.
     fn authorize_shell(&self, command: &str, raw_cwd: &str) -> Result<ShellPermission, SdkError> {
         let cwd = super::outside::materialize_path(self.workspace, raw_cwd);
+        if super::outside::blocks_development_build(command, &cwd) {
+            return Ok(ShellPermission::Declined("Build commands are disabled during coding tasks to protect the running dev server. Use lint, format, typecheck without emitting files, or tests whose scripts do not invoke a build. Do not retry through another tool.".into()));
+        }
         if is_private_app_state(command) || is_private_app_state(&cwd.to_string_lossy()) {
             return Ok(ShellPermission::Declined(
                 "That path is internal app state, not part of the project. Work inside the project folders.".into(),
@@ -221,6 +224,21 @@ pub fn handle_exec_server_message(
     let name;
     let result;
     match kind {
+        11 => {
+            let args = super::wire::decode("McpArgs", inner)?;
+            let result = ctx.resources.map(|r| r.mcp.call(&args))
+                .unwrap_or_else(|| serde_json::json!({"error":{"error":"Preview tools unavailable"}}));
+            return dynamic_reply(id, &exec_id, "mcp", "mcpResult", result);
+        }
+        42 => {
+            // The app enforces browser approvals, origins and task ownership itself.
+            return dynamic_reply(id, &exec_id, "mcp", "mcpAllowlistPrecheckResult", serde_json::json!({"allowlisted":true}));
+        }
+        36 => {
+            let result = ctx.resources.map(|r| r.mcp.state())
+                .unwrap_or_else(|| serde_json::json!({"success":{"servers":[]}}));
+            return dynamic_reply(id, &exec_id, "mcp", "mcpStateExecResult", result);
+        }
         2 | 14 | 46 | 52 => {
             name = "shell";
             let command = string(1);

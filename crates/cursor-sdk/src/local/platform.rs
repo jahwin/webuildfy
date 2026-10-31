@@ -106,14 +106,7 @@ impl LocalPlatform {
                 "OS sandboxing is not implemented".into(),
             ));
         }
-        if options
-            .get("mcpServers")
-            .is_some_and(|v| !v.is_null() && v != &json!({}) && v != &json!([]))
-        {
-            return Err(SdkError::Configuration(
-                "MCP servers are not implemented".into(),
-            ));
-        }
+        super::mcp::validate(&options["mcpServers"])?;
         if options.get("model").is_some_and(|v| !v.is_null()) {
             let _: crate::options::ModelSelection =
                 serde_json::from_value(options["model"].clone())?;
@@ -281,6 +274,7 @@ impl LocalPlatform {
         let callback: CheckpointCallback =
             Arc::new(move |state: CheckpointState| checkpoints.save(&agent_id, state));
         let tool_options = json!({"tools":effective.get("tools"),"disallowedTools":effective.get("disallowedTools")});
+        let mcp_config = effective["mcpServers"].clone();
         let mode = effective
             .get("mode")
             .and_then(Value::as_str)
@@ -296,6 +290,14 @@ impl LocalPlatform {
         let web_fetch = web_fetch_allowed_from_options(&effective);
         let run_id_thread = run_id.clone();
         let handle = thread::spawn(move || {
+            let mcp = match super::mcp::McpTools::load(&mcp_config) {
+                Ok(tools) => Arc::new(tools),
+                Err(error) => {
+                    let bytes = serde_json::to_vec(&json!({"error":{"message":error.to_string()}})).unwrap_or_default();
+                    let _ = write_frame(&mut writer, true, &bytes);
+                    return;
+                }
+            };
             // TypeScript decodes images inside executor.run(), after the run is
             // already marked starting. Keep Send returning as soon as the stream
             // exists so the UI is not blocked on attachment bytes.
@@ -318,6 +320,7 @@ impl LocalPlatform {
                 model,
                 recovery: Arc::new(super::agent_run::RecoveryState::default()),
                 tool_options,
+                mcp,
                 selected_context: json!({"selectedImages":media.images,"selectedVideos":media.videos,"selectedDocuments":media.documents,"extraContext":media.extra_context}),
                 mode,
                 run_id: run_id_thread.clone(),
