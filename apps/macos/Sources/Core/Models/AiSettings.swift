@@ -3,12 +3,14 @@ import Foundation
 enum CursorRuntime: String, CaseIterable, Identifiable, Hashable {
     case rust
     case bridge
+    case codex
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .rust: "Rust SDK"
         case .bridge: "Official Cursor bridge"
+        case .codex: "OpenAI Codex"
         }
     }
 
@@ -151,6 +153,11 @@ enum AiSettingsCredentialKeys {
     static let cursorInteractionPolicy = "cursorInteractionPolicy"
     static let cursorWebFetch = "cursorWebFetch"
     static let cursorOutsideCommands = "cursorOutsideCommands"
+    static let codexExecutable = "codexExecutable"
+    static let codexModel = "codexModel"
+    static let codexEffort = "codexEffort"
+    static let codexSandbox = "codexSandbox"
+    static let codexTimeoutSeconds = "codexTimeoutSeconds"
 }
 
 struct AiCredentialField: Identifiable {
@@ -259,6 +266,34 @@ enum AiSettingsSchema {
         AiCredentialField(id: "cursorAgentModel", key: "cursorAgentModel", label: "Cursor Agent Model", placeholder: "composer-2.5", isSecure: false, help: nil),
         AiCredentialField(id: "cursorAgentModelParameters", key: "cursorAgentModelParameters", label: "Model parameters", placeholder: "[]", isSecure: false, help: "Optional model settings as id/value pairs, for example [{\"id\":\"fast\",\"value\":\"true\"}]."),
     ]
+
+    static let codexFields: [AiCredentialField] = [
+        AiCredentialField(id: "codexExecutable", key: "codexExecutable", label: "Codex executable", placeholder: "Automatic (bundled or installed codex)", isSecure: false, help: "Optional absolute path to the official Codex executable. Install Codex if it is not bundled with this app."),
+        AiCredentialField(id: "codexModel", key: "codexModel", label: "Codex model", placeholder: "Codex default", isSecure: false, help: "Leave blank to use Codex’s default model. Access depends on your ChatGPT account."),
+        AiCredentialField(id: "codexTimeoutSeconds", key: "codexTimeoutSeconds", label: "Task timeout (seconds)", placeholder: "1800", isSecure: false, help: "Between 30 and 86400 seconds. A timed-out task is interrupted."),
+    ]
+
+    static func codingCredentials(_ coding: [String: String], text: [String: String] = [:]) -> [String: String] {
+        let runtime = CursorRuntime.normalized(coding[AiSettingsCredentialKeys.cursorRuntime])
+        let outside = coding[AiSettingsCredentialKeys.cursorOutsideCommands]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return [
+            "runtime": runtime.rawValue,
+            "apiKey": runtime == .codex ? "" : (coding["cursorApiKey"] ?? ""),
+            "model": coding["cursorAgentModel"] ?? "",
+            "modelParameters": coding["cursorAgentModelParameters"] ?? "",
+            "interactionPolicy": runtime == .rust ? normalizedCursorInteractionPolicy(coding[AiSettingsCredentialKeys.cursorInteractionPolicy]).rawValue : "approve",
+            "webFetch": runtime == .rust ? normalizedCursorWebFetch(coding[AiSettingsCredentialKeys.cursorWebFetch]).rawValue : "allow",
+            "outsideCommands": runtime == .rust ? (outside.isEmpty ? "rm, mkdir" : outside) : "",
+            "codexExecutable": coding[AiSettingsCredentialKeys.codexExecutable] ?? "",
+            "codexModel": coding[AiSettingsCredentialKeys.codexModel] ?? "",
+            "codexEffort": coding[AiSettingsCredentialKeys.codexEffort] ?? "",
+            "codexSandbox": coding[AiSettingsCredentialKeys.codexSandbox] ?? "workspace-write",
+            "codexTimeoutSeconds": coding[AiSettingsCredentialKeys.codexTimeoutSeconds] ?? "",
+            "textApiKey": text["openaiTextApiKey"] ?? "",
+            "textBaseUrl": text["openaiTextBaseUrl"] ?? "",
+            "textModel": text["openaiTextModel"] ?? "",
+        ]
+    }
 
     static func voiceCredentialFields(mode: VoiceApiMode) -> [AiCredentialField] {
         switch mode {

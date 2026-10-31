@@ -7,6 +7,7 @@ struct CodingAgentInteraction: Identifiable {
         let prompt: String
         let options: [Option]
         let allowMultiple: Bool
+        let isSecret: Bool
     }
     let id: String
     let runId: String
@@ -23,7 +24,7 @@ struct CodingAgentInteraction: Identifiable {
                 guard let id = option["id"] as? String, let label = option["label"] as? String else { return nil }
                 return .init(id: id, label: label)
             }
-            return Question(id: id, prompt: item["prompt"] as? String ?? "", options: options, allowMultiple: item["allowMultiple"] as? Bool ?? false)
+            return Question(id: id, prompt: item["prompt"] as? String ?? "", options: options, allowMultiple: item["allowMultiple"] as? Bool ?? false, isSecret: item["isSecret"] as? Bool ?? false)
         }
         func describe(_ value: Any, depth: Int = 0) -> [String] {
             guard depth < 5 else { return [] }
@@ -72,8 +73,13 @@ struct CodingAgentInteractionCard: View {
                         else { choices[question.id, default: []].remove(option.id) }
                     })).toggleStyle(.checkbox).font(.system(size: 11))
                 }
-                TextField("Your answer", text: Binding(get: { answers[question.id] ?? "" }, set: { answers[question.id] = $0 }))
-                    .textFieldStyle(.roundedBorder)
+                if question.isSecret {
+                    SecureField("Your answer", text: Binding(get: { answers[question.id] ?? "" }, set: { answers[question.id] = $0 }))
+                        .textFieldStyle(.roundedBorder)
+                } else {
+                    TextField("Your answer", text: Binding(get: { answers[question.id] ?? "" }, set: { answers[question.id] = $0 }))
+                        .textFieldStyle(.roundedBorder)
+                }
             }
                 }}.frame(maxHeight: 240)
             }

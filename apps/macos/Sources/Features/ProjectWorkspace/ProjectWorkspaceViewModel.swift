@@ -149,6 +149,7 @@ final class ProjectWorkspaceViewModel {
     var codingTaskCount = 0
     var agentContextItems: [WorkspaceAgentContextItem] = []
     var codingRuns: [CodingAgentRunState] = []
+    private var previewRefreshedCodingRunIds: Set<String> = []
     var selectedCodingRunId: String?
     var codingRuntime: CursorRuntime = .rust
     var contextUsage = CodingAgentContextUsage.empty
@@ -2369,12 +2370,12 @@ final class ProjectWorkspaceViewModel {
         }
     }
 
-    /// Connect Cursor as soon as the project is open, so a task only has to be sent.
+    /// Prepare the selected coding engine as soon as the project opens.
     private func prepareCodingAgent() async {
         guard let payload = codingProjectPayload() else { return }
         let credentials = codingCredentials()
         let apiKey = credentials["apiKey"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !apiKey.isEmpty else { return }
+        guard credentials["runtime"] == "codex" || !apiKey.isEmpty else { return }
         let prepared = await CodingAgentClient.shared.prepare(project: payload, credentials: credentials)
         codingAgentPrepared = prepared.ok
     }
@@ -2387,27 +2388,7 @@ final class ProjectWorkspaceViewModel {
         }
         let coding = display.settings.credentials[AiSettingsCredentialKeys.coding] ?? [:]
         let text = display.settings.credentials[AiSettingsCredentialKeys.openAiText] ?? [:]
-        let runtime = CursorRuntime.normalized(coding[AiSettingsCredentialKeys.cursorRuntime])
-        let interaction = AiSettingsSchema.normalizedCursorInteractionPolicy(
-            coding[AiSettingsCredentialKeys.cursorInteractionPolicy]
-        )
-        let webFetch = AiSettingsSchema.normalizedCursorWebFetch(
-            coding[AiSettingsCredentialKeys.cursorWebFetch]
-        )
-        let outsideCommands = coding[AiSettingsCredentialKeys.cursorOutsideCommands]?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return [
-            "runtime": runtime.rawValue,
-            "apiKey": coding["cursorApiKey"] ?? "",
-            "model": coding["cursorAgentModel"] ?? "",
-            "modelParameters": coding["cursorAgentModelParameters"] ?? "",
-            "interactionPolicy": runtime == .rust ? interaction.rawValue : "approve",
-            "webFetch": runtime == .rust ? webFetch.rawValue : "allow",
-            "outsideCommands": runtime == .rust ? (outsideCommands.isEmpty ? "rm, mkdir" : outsideCommands) : "",
-            "textApiKey": text["openaiTextApiKey"] ?? "",
-            "textBaseUrl": text["openaiTextBaseUrl"] ?? "",
-            "textModel": text["openaiTextModel"] ?? "",
-        ]
+        return AiSettingsSchema.codingCredentials(coding, text: text)
     }
 
     private func codingProjectPayload() -> [String: Any]? {
@@ -2706,6 +2687,10 @@ final class ProjectWorkspaceViewModel {
 
     private func applyCodingAgentEvent(_ payload: [String: Any]) {
         let type = payload["type"] as? String ?? ""
+        if type == "webuildfy-interaction-resolved" {
+            if let id = payload["requestId"] as? String { codingInteractions.removeAll { $0.id == id } }
+            return
+        }
         if type == "webuildfy-interaction" {
             if let raw = payload["request"] as? [String: Any], let request = CodingAgentInteraction.parse(raw, runId: payload["runId"] as? String ?? "") {
                 codingInteractions.removeAll { $0.id == request.id }
@@ -2872,6 +2857,11 @@ final class ProjectWorkspaceViewModel {
         var runs = codingRuns.filter { $0.runId != runId }
         runs.append(next)
         codingRuns = pruneRuns(runs)
+        previewRefreshedCodingRunIds.formIntersection(Set(codingRuns.map(\.runId)))
+        if status == "idle", event["lastCommandSummaryStatus"] as? String == "done",
+           previewRefreshedCodingRunIds.insert(runId).inserted, activeTab?.url != nil {
+            reloadActiveTab()
+        }
         selectedCodingRunId = pickSelectedRunId(incoming: runId, preferIncoming: isNewWorking)
         if let selected = selectedCodingRun, selected.contextUsage.hasData {
             contextUsage = selected.contextUsage

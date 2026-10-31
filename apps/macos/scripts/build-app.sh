@@ -36,6 +36,8 @@ for helper in webuildfy-agent webuildfy-actions cursor-shell-supervisor webuildf
   chmod +x "$SWIFT_BIN/$helper"
 done
 
+bash "$RUST_ROOT/scripts/bundle-codex.sh" "$SWIFT_BIN"
+
 echo "==> Embedded helpers in $SWIFT_BIN"
 
 APP_NAME="Webuildfy"
@@ -53,6 +55,13 @@ cp "$SWIFT_BIN/webuildfy-actions" "$MACOS_EXE/"
 cp "$SWIFT_BIN/cursor-shell-supervisor" "$MACOS_EXE/"
 cp "$SWIFT_BIN/webuildfy-transcribe" "$MACOS_EXE/"
 cp "$SWIFT_BIN/webuildfy-media" "$MACOS_EXE/"
+if [[ -n "${WEBUILDFY_CODEX_BIN:-}" ]]; then
+  cp "$SWIFT_BIN/codex" "$MACOS_EXE/codex"
+  chmod +x "$MACOS_EXE/codex"
+  codesign --force --sign - "$MACOS_EXE/codex"
+  mkdir -p "$RES_DIR/CodexNotices"
+  cp "$RUST_ROOT/assets/codex/LICENSE" "$RUST_ROOT/assets/codex/NOTICE" "$RES_DIR/CodexNotices/"
+fi
 chmod +x "$MACOS_EXE/Webuildfy" "$MACOS_EXE/webuildfy-agent" "$MACOS_EXE/webuildfy-actions" "$MACOS_EXE/cursor-shell-supervisor"
 
 BUNDLE_ID="com.webuildfy.macos"

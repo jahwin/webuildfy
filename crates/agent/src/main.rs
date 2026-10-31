@@ -1,4 +1,5 @@
 mod checkpoints;
+mod codex;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -38,9 +39,16 @@ struct RunRecord {
     status: String,
     started_at: u64,
     input_tokens: i64,
+    context_window: i64,
 }
 
 struct State {
+    codex_selected: bool,
+    codex_config: Option<webuildfy_codex_sdk::CodexConfig>,
+    codex_client: Option<webuildfy_codex_sdk::CodexAgent>,
+    codex_sessions: HashMap<i64, webuildfy_codex_sdk::CodexSession>,
+    codex_runs: HashMap<String, webuildfy_codex_sdk::CodexSession>,
+    codex_pending: HashMap<String, (i64, String, webuildfy_codex_sdk::ApprovalRequest)>,
     api_key: String,
     backend: RuntimeBackend,
     model: String,
@@ -65,6 +73,12 @@ type Shared = Arc<Mutex<State>>;
 impl Default for State {
     fn default() -> Self {
         Self {
+            codex_selected: false,
+            codex_config: None,
+            codex_client: None,
+            codex_sessions: HashMap::new(),
+            codex_runs: HashMap::new(),
+            codex_pending: HashMap::new(),
             api_key: String::new(),
             backend: RuntimeBackend::Rust,
             model: "composer-2.5".into(),
@@ -114,6 +128,28 @@ fn main() {
 fn handle_message(state: &Shared, message: Value) {
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     let cmd = message.get("cmd").and_then(Value::as_str).unwrap_or("");
+    if cmd == "cursorModels" {
+        std::thread::spawn(move || {
+            let key = text_field(&message["credentials"], "apiKey");
+            if key.is_empty() {
+                reply(&id, false, Value::Null, Some("Enter your Cursor API key, then refresh models.".into()));
+                return;
+            }
+            match cursor_sdk::Cursor::list_models(&key) {
+                Ok(models) => reply(&id, true, json!({"items":models.items}), None),
+                Err(error) => reply(&id, false, Value::Null, Some(error.to_string())),
+            }
+        });
+        return;
+    }
+    if cmd.starts_with("codex") {
+        let state = Arc::clone(state);
+        std::thread::spawn(move || match codex::account_command(&state, &message) {
+            Ok(data) => reply(&id, true, data, None),
+            Err(error) => reply(&id, false, Value::Null, Some(error)),
+        });
+        return;
+    }
     if cmd == "steer" || cmd == "run" || cmd == "prepare" {
         let state = Arc::clone(state);
         let is_steer = cmd == "steer";
@@ -164,6 +200,9 @@ fn configure(state: &Shared, message: &Value) -> Result<Value, String> {
 }
 
 fn configure_session(state: &Shared, message: &Value) -> Result<Value, String> {
+    if message.pointer("/credentials/runtime").and_then(Value::as_str) == Some("codex") {
+        return codex::configure(state, message);
+    }
     let _agents = agent_gate();
     let project = parse_project(message.get("project").ok_or("Project folder path is not configured.")?)?;
     let credentials = message.get("credentials").cloned().unwrap_or(Value::Null);
@@ -183,6 +222,7 @@ fn configure_session(state: &Shared, message: &Value) -> Result<Value, String> {
         return Err("The official Cursor bridge cannot enforce Rust permission rules. Select Rust SDK to retain them, or select the bridge's native permissions in Settings.".into());
     }
     let project_id = project_id_of(message.get("project"))?;
+    codex::select_cursor(state)?;
     let previous = {
         let mut guard = state.lock().expect("coding agent state");
         let changed = guard.backend != backend || guard.api_key != api_key;
@@ -226,6 +266,7 @@ fn configure_session(state: &Shared, message: &Value) -> Result<Value, String> {
 fn prepare_session(state: &Shared, message: &Value) -> Result<Value, String> {
     let _configuration = configuration_gate();
     configure_session(state, message)?;
+    if codex::is_selected(state) { return codex::prepare(state, message); }
     let project_id = project_id_of(message.get("project"))?;
     let api_key = state.lock().expect("coding agent state").api_key.clone();
     if api_key.trim().is_empty() {
@@ -259,6 +300,7 @@ const START_HANDOFF: Duration = Duration::from_millis(300);
 
 fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
     let _configuration = configuration_gate();
+    if codex::is_selected(state) { return codex::run(state, message); }
     let handoff_started = Instant::now();
     let project_id = number_id(message.get("projectId"));
     let task = message.get("task").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -298,6 +340,7 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
             status: "working".into(),
             started_at,
             input_tokens: 0,
+            context_window: CONTEXT_WINDOW,
         });
         prune_runs(&mut guard, project_id);
     }
@@ -616,6 +659,7 @@ fn drive_run(
 }
 
 fn stop_task(state: &Shared, message: &Value) -> Result<Value, String> {
+    if codex::is_selected(state) { return codex::stop(state, message); }
     let project_id = number_id(message.get("projectId"));
     let requested = message.get("runId").and_then(Value::as_str).unwrap_or("");
     let stop_all = message.get("all").and_then(Value::as_bool).unwrap_or(false);
@@ -700,6 +744,7 @@ fn stop_task(state: &Shared, message: &Value) -> Result<Value, String> {
 
 fn reset_agent(state: &Shared, message: &Value) -> Result<Value, String> {
     let _configuration = configuration_gate();
+    if codex::is_selected(state) { return codex::reset(state, message); }
     let project_id = number_id(message.get("projectId"));
     if working_count(state, project_id) > 0 {
         return Err("Stop running coding tasks before resetting the agent.".into());
@@ -746,7 +791,7 @@ fn info(state: &Shared, project_id: i64) -> Value {
     let agent_id = guard.agents.get(&project_id).map(|slot| slot.agent_id.clone());
     json!({
         "hasAgent": agent_id.is_some(),
-        "runtime": guard.backend.as_str(),
+        "runtime": codex::runtime_name(&guard),
         "agentId": agent_id,
         "contextUsage": context_usage(&guard, project_id),
         "runs": run_values(&guard, project_id)
@@ -754,6 +799,7 @@ fn info(state: &Shared, project_id: i64) -> Value {
 }
 
 fn release(state: &Shared, project_id: i64) -> Result<Value, String> {
+    if codex::is_selected(state) { return codex::release(state, project_id); }
     let (bridge, agent_id) = {
         let mut guard = state.lock().expect("coding agent state");
         guard.warm_generation = guard.warm_generation.wrapping_add(1);
@@ -1295,14 +1341,20 @@ fn ensure_bridge(state: &Shared, project_id: i64, project: &Project, api_key: &s
 
 fn runtime_info(state: &Shared) -> Result<Value, String> {
     let client = state.lock().expect("coding state").bridge.clone();
-    let running = match client {
-        Some(client) if client.backend() == RuntimeBackend::Bridge => {
-            let version = client.post_json("SdkBridgeControlService", "GetVersion", json!({}))
-                .map_err(|error| error.to_string())?;
-            json!({"engine":"bridge", "version":version["bridgeVersion"], "protocol":version["protocolVersion"]})
+    let running = if codex::is_selected(state) {
+        let guard = state.lock().expect("coding state");
+        guard.codex_client.as_ref().filter(|c| c.is_alive()).map(|c| json!({"engine":"codex", "version":c.version(), "protocol":"App Server v2 / stdio"})).unwrap_or(Value::Null)
+    } else {
+        match client {
+            Some(client) if client.backend() == RuntimeBackend::Bridge => {
+                let version = client
+                    .post_json("SdkBridgeControlService", "GetVersion", json!({}))
+                    .map_err(|error| error.to_string())?;
+                json!({"engine":"bridge", "version":version["bridgeVersion"], "protocol":version["protocolVersion"]})
+            }
+            Some(_) => json!({"engine":"rust", "version":cursor_sdk::runtime::RUST_SDK_VERSION}),
+            None => Value::Null,
         }
-        Some(_) => json!({"engine":"rust", "version":cursor_sdk::runtime::RUST_SDK_VERSION}),
-        None => Value::Null,
     };
     Ok(json!({
         "hostVersion": env!("CARGO_PKG_VERSION"),
@@ -1388,6 +1440,7 @@ fn send_body(state: &Shared, agent_id: &str, text: &str, images: &Value, force: 
 }
 
 fn interaction_respond(state:&Shared,message:&Value)->Result<Value,String>{
+    if codex::is_selected(state) { return codex::respond(state, message); }
     let id=message["requestId"].as_str().ok_or("requestId is required")?;
     let project=number_id(message.get("projectId"));
     let bridge={let guard=state.lock().expect("coding state");if guard.pending_interactions.get(id)!=Some(&project){return Err("This request is no longer pending for this project".into());}guard.bridge.clone().ok_or("Coding agent is unavailable")?};
@@ -1395,6 +1448,7 @@ fn interaction_respond(state:&Shared,message:&Value)->Result<Value,String>{
     state.lock().expect("coding state").pending_interactions.remove(id);Ok(response)
 }
 fn steer_task(state:&Shared,message:&Value)->Result<Value,String>{
+    if codex::is_selected(state) { return codex::steer(state, message); }
     let project=number_id(message.get("projectId"));let requested=message["runId"].as_str().unwrap_or("");
     let (bridge,run)={let guard=state.lock().expect("coding state");let active=guard.runs.get(&project).and_then(|runs|runs.iter().rev().find(|r|r.status=="working"&&(requested.is_empty()||r.run_id==requested))).ok_or("This task has finished. Send the instruction as a new task.")?;
         (guard.bridge.clone().ok_or("Coding agent is unavailable")?,active.sdk_run_id.clone().ok_or("The task is still starting. Try steering again in a moment.")?)};
@@ -1815,7 +1869,7 @@ fn publish_ui(
     })).collect();
     let usage = {
         let guard = state.lock().expect("coding agent state");
-        usage_payload(run_tokens(&guard, project_id, run_id))
+        run_usage(&guard, project_id, run_id)
     };
     emit(&json!({
         "kind": "event",
@@ -1843,7 +1897,7 @@ fn publish_info(state: &Shared, project_id: i64) {
         "payload": {
             "type": "webuildfy-coding-agent-info",
             "hasAgent": agent_id.is_some(),
-            "runtime": guard.backend.as_str(),
+            "runtime": codex::runtime_name(&guard),
             "agentId": agent_id,
             "contextUsage": context_usage(&guard, project_id),
             "runs": run_values(&guard, project_id)
@@ -1928,52 +1982,57 @@ fn publish_checkpoints(project_id: i64, update: &Value) {
 }
 
 fn context_usage(state: &State, project_id: i64) -> Value {
-    let tokens = state
-        .runs
-        .get(&project_id)
-        .and_then(|runs| {
-            runs.iter()
-                .rev()
-                .find(|run| run.status == "working" && run.input_tokens > 0)
-                .or_else(|| runs.iter().max_by_key(|run| run.input_tokens))
-        })
-        .map(|run| run.input_tokens)
-        .unwrap_or(state.input_tokens);
-    usage_payload(tokens)
+    let selected = state.runs.get(&project_id).and_then(|runs| {
+        runs.iter()
+            .rev()
+            .find(|run| run.status == "working" && run.input_tokens > 0)
+            .or_else(|| runs.iter().max_by_key(|run| run.input_tokens))
+    });
+    selected
+        .map(|run| usage_payload_with_window(run.input_tokens, run.context_window))
+        .unwrap_or_else(|| usage_payload(state.input_tokens))
 }
 
 fn usage_payload(tokens: i64) -> Value {
+    usage_payload_with_window(tokens, CONTEXT_WINDOW)
+}
+
+fn usage_payload_with_window(tokens: i64, window: i64) -> Value {
     let tokens = tokens.max(0);
-    let percent = ((tokens as f64 / CONTEXT_WINDOW as f64) * 100.0).round() as i64;
+    let percent = ((tokens as f64 / window.max(1) as f64) * 100.0).round() as i64;
     json!({
         "inputTokens": tokens,
-        "contextWindow": CONTEXT_WINDOW,
+        "contextWindow": window.max(1),
         "percent": percent.clamp(0, 100),
-        "hasData": tokens > 0,
+        "hasData": tokens > 0 && window > 0,
         "agentId": Value::Null
     })
 }
 
-fn run_tokens(state: &State, project_id: i64, run_id: &str) -> i64 {
+fn run_usage(state: &State, project_id: i64, run_id: &str) -> Value {
     state
         .runs
         .get(&project_id)
         .and_then(|runs| runs.iter().find(|run| run.run_id == run_id))
-        .map(|run| run.input_tokens)
-        .unwrap_or(0)
+        .map(|run| usage_payload_with_window(run.input_tokens, run.context_window))
+        .unwrap_or_else(|| usage_payload(0))
 }
 
 fn run_values(state: &State, project_id: i64) -> Vec<Value> {
-    state.runs.get(&project_id).map(|runs| {
-        runs.iter().map(|run| json!({
+    state
+        .runs
+        .get(&project_id)
+        .map(|runs| {
+            runs.iter().map(|run| json!({
             "runId": run.run_id,
             "task": run.task,
             "status": run.status,
             "source": "chat",
             "startedAt": run.started_at,
-            "contextUsage": usage_payload(run.input_tokens)
+            "contextUsage": usage_payload_with_window(run.input_tokens, run.context_window)
         })).collect()
-    }).unwrap_or_default()
+        })
+        .unwrap_or_default()
 }
 
 fn serialize_runs(state: &Shared, project_id: i64) -> Vec<Value> {
@@ -2028,6 +2087,7 @@ fn start_keepalive(state: &Shared, project_id: i64) {
 
 fn restore_session(state: &Shared, project_id: i64) {
     let _configuration = configuration_gate();
+    if codex::is_selected(state) { return; }
     let (project, api_key, model) = {
         let guard = state.lock().expect("coding agent state");
         let Some(project) = guard.projects.get(&project_id).map(|project| project.clone_project()) else {
@@ -2165,6 +2225,7 @@ fn is_internal_state_path(path: &str) -> bool {
 }
 
 fn shutdown_bridge(state: &Shared) {
+    codex::shutdown(state);
     let bridge = {
         let mut guard = state.lock().expect("coding agent state");
         guard.warm_generation = guard.warm_generation.wrapping_add(1);
@@ -2306,7 +2367,7 @@ mod tests {
     fn engines_have_isolated_sessions_and_cannot_switch_during_a_run() {
         assert_ne!(store_path("/tmp/project", RuntimeBackend::Rust), store_path("/tmp/project", RuntimeBackend::Bridge));
         let state = Arc::new(Mutex::new(State::default()));
-        state.lock().unwrap().runs.insert(1, vec![RunRecord { run_id:"test".into(), sdk_run_id:None, agent_id:"a".into(), ephemeral:false, task:"test".into(),status:"working".into(),started_at:0,input_tokens:0 }]);
+        state.lock().unwrap().runs.insert(1, vec![RunRecord { run_id:"test".into(), sdk_run_id:None, agent_id:"a".into(), ephemeral:false, task:"test".into(),status:"working".into(),started_at:0,input_tokens:0,context_window:CONTEXT_WINDOW }]);
         let request = json!({"project":{"projectId":1,"primaryProjectPath":"/tmp/project"},"credentials":{"runtime":"bridge"}});
         assert!(configure(&state, &request).unwrap_err().contains("Stop running"));
         assert_eq!(state.lock().unwrap().backend, RuntimeBackend::Rust);

@@ -38,6 +38,9 @@ struct CodingAgentCommandResult: Sendable {
     var diff: CodingCheckpointDiff?
     var runtimeInfo: CodingRuntimeInfo? = nil
     var outcome: String? = nil
+    var codexAccount: CodexAccountSnapshot? = nil
+    var codexLogin: CodexLogin? = nil
+    var models: [CodingModelOption] = []
 }
 
 struct CodingAgentStep: Identifiable, Equatable, Sendable {
@@ -105,6 +108,9 @@ struct CodingRuntimeInfo: Equatable, Sendable {
     }
 
     func label(for runtime: CursorRuntime) -> String {
+        if runtime == .codex {
+            return runningEngine == "codex" ? "\(runningVersion ?? "Codex") · App Server v2" : "Codex · Not running"
+        }
         let configured = runtime == .bridge
             ? "Configured bridge release: \(bridgeVersion)"
             : "Rust SDK: \(rustVersion) · Cursor schema: \(rustSchemaVersion)"
@@ -171,6 +177,7 @@ final class CodingAgentClient {
     static let shared = CodingAgentClient()
 
     var onEvent: ((Int, [String: Any]) -> Void)?
+    var onCodexAccountEvent: (([String: Any]) -> Void)?
 
     private var process: Process?
     private var stdinHandle: FileHandle?
@@ -245,6 +252,12 @@ final class CodingAgentClient {
 
     func runtimeInfo() async -> CodingAgentCommandResult {
         await send(["cmd": "runtimeInfo"])
+    }
+
+    func codexAccountCommand(_ command: String, credentials: [String: String], deviceCode: Bool = false, loginId: String? = nil) async -> CodingAgentCommandResult {
+        var payload: [String: Any] = ["cmd": command, "credentials": credentials, "deviceCode": deviceCode]
+        if let loginId { payload["loginId"] = loginId }
+        return await send(payload)
     }
 
     func info(projectId: Int) async -> CodingAgentCommandResult {
@@ -456,7 +469,10 @@ final class CodingAgentClient {
                         pendingCount: listed.pendingCount,
                         diff: Self.parseCheckpointDiff(data),
                         runtimeInfo: data.flatMap { $0["hostVersion"] == nil ? nil : CodingRuntimeInfo($0) },
-                        outcome: data?["outcome"] as? String
+                        outcome: data?["outcome"] as? String,
+                        codexAccount: data.flatMap(CodexAccountSnapshot.init),
+                        codexLogin: (data?["login"] as? [String: Any]).flatMap(CodexLogin.init),
+                        models: CodingModelOption.parse(data)
                     )
                 )
             }
@@ -465,6 +481,8 @@ final class CodingAgentClient {
             if let projectId, let payload = object["payload"] as? [String: Any] {
                 onEvent?(projectId, payload)
             }
+        case "codexAccountEvent":
+            if let payload = object["payload"] as? [String: Any] { onCodexAccountEvent?(payload) }
         default:
             break
         }
@@ -477,6 +495,7 @@ final class CodingAgentClient {
         startTask = nil
         failStartup(CodingAgentLaunchError.failed("Coding agent stopped."))
         failPending("Coding agent stopped.")
+        onCodexAccountEvent?(["method": "transport/disconnected"])
     }
 
     private func failStartup(_ error: Error) {

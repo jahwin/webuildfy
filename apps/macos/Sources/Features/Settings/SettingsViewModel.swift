@@ -37,7 +37,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .previewAutomation:
             "Configure the model that interacts with your live project preview."
         case .codingAgent:
-            "Connect the coding assistant to Cursor."
+            "Connect the coding assistant to Cursor or OpenAI Codex."
         case .previewWelcome:
             "Choose the photo shown when a project preview has no page open."
         case .previewSizes:

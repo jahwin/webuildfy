@@ -4,6 +4,7 @@ members = [
     "crates/db",
     "crates/ffi",
     "crates/cursor-sdk",
+    "crates/codex-sdk",
     "crates/agent",
     "crates/actions",
 ]

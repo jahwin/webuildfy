@@ -8,7 +8,7 @@ SwiftUI macOS app scaffold modeled after the RustWinBridge (`/Applications/www/o
 - Xcode Command Line Tools (`xcode-select --install`)
 - [Rust](https://rustup.rs) (builds `webuildfy-agent`, `webuildfy-actions`, optional DB FFI)
 - [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) recommended — local grep/glob tools in the coding agent use it
-- **Cursor API key** in the app: **Settings → Coding Agent** (or `CURSOR_API_KEY` for CLI agent debugging)
+- A **Cursor API key**, or the official native **Codex CLI + ChatGPT sign-in**, configured in **Settings → Coding Agent**
 
 ## Run the app (recommended)
 
@@ -52,7 +52,7 @@ Everything (Rust + release `.app`):
 ```
 
 Choose **Settings → Coding Agent → Coding engine** to use **Rust SDK** or
-**Official Cursor bridge**. Existing settings keep Rust until you switch. The
+**Official Cursor bridge**, or **OpenAI Codex**. Existing settings keep Rust until you switch. The
 bridge downloads the official, checksum-verified **v1.0.39** standalone release
 on first use; no separate Node installation is needed. Stop active tasks before
 switching. Conversations are stored separately for each engine.
@@ -65,6 +65,12 @@ the existing task UI, project context, image/media preparation and checkpoints.
 The Rust Cursor runtime is a partial port of `@cursor/sdk` 1.0.38. See
 [its support matrix and verification instructions](crates/cursor-sdk/README.md)
 for supported features and current limits.
+
+Codex uses the official local App Server with managed ChatGPT browser/device-code
+sign-in, sandboxed tools, usage limits, and separate persistent conversations.
+It shares the existing task, approval, steering, and checkpoint workflow. See the
+[Codex integration guide](crates/codex-sdk/README.md) for installation, optional
+native bundling, the Rust API, tests, and limitations.
 
 ## SwiftPM without bundling (advanced)
 

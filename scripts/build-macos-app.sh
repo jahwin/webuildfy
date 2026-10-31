@@ -30,6 +30,9 @@ fi
 codesign --force --sign - "$APP/Contents/MacOS/Webuildfy"
 codesign --force --sign - "$APP/Contents/MacOS/webuildfy-agent"
 codesign --force --sign - "$APP/Contents/MacOS/webuildfy-actions"
+if [[ -f "$APP/Contents/MacOS/codex" ]]; then
+  codesign --force --sign - "$APP/Contents/MacOS/codex"
+fi
 codesign --force --deep --sign - "$APP"
 
 echo "Built $APP"

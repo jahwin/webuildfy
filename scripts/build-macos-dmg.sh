@@ -21,6 +21,9 @@ sign_app_adhoc() {
   codesign --force --sign "$SIGN_ID" "$macos/Webuildfy"
   codesign --force --sign "$SIGN_ID" "$macos/webuildfy-agent"
   codesign --force --sign "$SIGN_ID" "$macos/webuildfy-actions"
+  if [[ -f "$macos/codex" ]]; then
+    codesign --force --sign "$SIGN_ID" "$macos/codex"
+  fi
   codesign --force --deep --sign "$SIGN_ID" "$app"
 }
 

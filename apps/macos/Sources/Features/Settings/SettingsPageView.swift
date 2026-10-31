@@ -337,7 +337,7 @@ struct SettingsPageView: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .frame(maxWidth: 320, alignment: .leading)
-                    Text("Stop active tasks before switching. Each engine keeps its own conversation; switching back restores it. The official bridge downloads automatically on first use.")
+                    Text("Stop active tasks before switching. Each engine keeps its own conversation; switching back restores it. Save your choice to use it in the workspace.")
                         .font(.system(size: 11))
                         .foregroundStyle(Color.white.opacity(0.55))
                     if codingRuntime == .bridge {
@@ -364,10 +364,36 @@ struct SettingsPageView: View {
                 }
                 .task(id: codingRuntime) { await refreshRuntimeInfo() }
             }
-            credentialFieldsSection(
-                bucket: AiSettingsCredentialKeys.coding,
-                fields: AiSettingsSchema.codingAgentFields
-            )
+            if codingRuntime == .codex {
+                SettingsCodexAccountSection(credentials: AiSettingsSchema.codingCredentials(viewModel.credentialBucket(AiSettingsCredentialKeys.coding)))
+                codingModelPicker
+                credentialFieldsSection(bucket: AiSettingsCredentialKeys.coding, fields: AiSettingsSchema.codexFields.filter { $0.key != AiSettingsCredentialKeys.codexModel })
+                SettingsFieldRow(label: "Reasoning effort") {
+                    Picker("", selection: credentialBinding(bucket: AiSettingsCredentialKeys.coding, field: AiSettingsCredentialKeys.codexEffort)) {
+                        Text("Codex default").tag("")
+                        Text("Low").tag("low")
+                        Text("Medium").tag("medium")
+                        Text("High").tag("high")
+                        Text("Extra high").tag("xhigh")
+                    }.labelsHidden().pickerStyle(.menu).frame(maxWidth: 320, alignment: .leading)
+                }
+                SettingsFieldRow(label: "Sandbox") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("", selection: Binding(
+                            get: { viewModel.credentialBucket(AiSettingsCredentialKeys.coding)[AiSettingsCredentialKeys.codexSandbox] ?? "workspace-write" },
+                            set: { viewModel.updateCredential(bucket: AiSettingsCredentialKeys.coding, field: AiSettingsCredentialKeys.codexSandbox, value: $0) }
+                        )) {
+                            Text("Write within workspace").tag("workspace-write")
+                            Text("Read only").tag("read-only")
+                        }.labelsHidden().pickerStyle(.menu).frame(maxWidth: 320, alignment: .leading)
+                        Text("Codex requests approval for additional access through the task’s existing approval cards. Network access is restricted by default.")
+                            .font(.system(size: 11)).foregroundStyle(Color.white.opacity(0.55))
+                    }
+                }
+            } else {
+                credentialFieldsSection(bucket: AiSettingsCredentialKeys.coding, fields: AiSettingsSchema.codingAgentFields.filter { $0.key != "cursorAgentModel" })
+                codingModelPicker
+            }
             if codingRuntime == .rust {
                 SettingsFieldRow(label: "Interaction prompts") {
                     VStack(alignment: .leading, spacing: 4) {
@@ -442,6 +468,14 @@ struct SettingsPageView: View {
                 }
             }
         }
+    }
+
+    private var codingModelPicker: some View {
+        SettingsCodingModelPicker(runtime: codingRuntime,
+            credentials: AiSettingsSchema.codingCredentials(viewModel.credentialBucket(AiSettingsCredentialKeys.coding)),
+            selection: credentialBinding(bucket: AiSettingsCredentialKeys.coding,
+                field: codingRuntime == .codex ? AiSettingsCredentialKeys.codexModel : "cursorAgentModel"))
+            .id(codingRuntime)
     }
 
     private func credentialFieldsSection(bucket: String, fields: [AiCredentialField]) -> some View {
