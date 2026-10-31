@@ -118,7 +118,7 @@ enum GitCommitMessageService {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func generateText(
+    static func generateText(
         credentials: GitTextCredentials,
         instructions: String,
         input: String,
@@ -137,6 +137,7 @@ enum GitCommitMessageService {
             if !cleaned.isEmpty { return cleaned }
             throw GitManagementError(message: "OpenAI returned an empty response after removing model reasoning.")
         } catch {
+            try Task.checkCancellation()
             do {
                 let text = try await generateViaChat(
                     credentials: credentials,

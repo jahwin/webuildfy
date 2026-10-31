@@ -17,7 +17,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .general: "General"
         case .voice: "Voice AI"
-        case .commitMessages: "Commit Messages"
+        case .commitMessages: "Commit & Summary"
         case .previewAutomation: "Preview Automation"
         case .codingAgent: "Coding Agent"
         case .previewWelcome: "Preview Welcome"
@@ -33,7 +33,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .voice:
             "Configure the voice model, credentials, and the personality prompt the agent speaks with."
         case .commitMessages:
-            "Configure the model used to write commit messages and task summaries."
+            "Configure the model used to write commit messages, task summaries, and plain-language approval explanations."
         case .previewAutomation:
             "Configure the model that interacts with your live project preview."
         case .codingAgent:

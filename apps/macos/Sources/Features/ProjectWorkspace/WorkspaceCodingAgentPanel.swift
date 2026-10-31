@@ -434,10 +434,14 @@ struct WorkspaceCodingAgentPanel: View {
                     .padding(.horizontal, 12)
                     .padding(.top, 6)
             }
-            ForEach(viewModel.codingInteractions) { request in
-                CodingAgentInteractionCard(request: request) { approved, answers in
+            ForEach(viewModel.codingInteractions, id: \.key) { request in
+                CodingAgentInteractionCard(request: request, retrySummary: {
+                    viewModel.retryCodingApprovalSummary(request)
+                }) { approved, answers in
                     await viewModel.respondToCodingInteraction(request, approved: approved, answers: answers)
-                }.padding(10)
+                }
+                .id(request.summaryRevision)
+                .padding(10)
             }
             steps
             pendingSection

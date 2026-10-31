@@ -237,7 +237,7 @@ enum AiSettingsSchema {
             label: "Model",
             placeholder: "gpt-4.1-mini",
             isSecure: false,
-            help: "Used for generated commit messages and short task summaries."
+            help: "Used for commit messages, task summaries, and approval explanations."
         ),
     ]
 

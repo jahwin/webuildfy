@@ -12,6 +12,7 @@ final class VoiceAgentController {
     private var awarenessTask: Task<Void, Never>?
     private var lastAwareness = ""
     private var codingNarration = CodingVoiceNarration()
+    private var approvalNarration = CodingApprovalNarration()
     private var heldFinishCues: [CodingVoiceCue] = []
     private var askedAboutTerminal = false
 
@@ -76,6 +77,7 @@ final class VoiceAgentController {
         transport = nil
         backendEditingSettings = nil
         codingNarration.reset()
+        approvalNarration = CodingApprovalNarration()
         heldFinishCues = []
         askedAboutTerminal = false
         workspace?.voiceEditorTurn = nil
@@ -148,6 +150,14 @@ final class VoiceAgentController {
 
     private func refreshAwareness() {
         guard isReady, let workspace else { return }
+        let approvals = approvalNarration.collect(
+            workspace.codingInteractions,
+            canSpeak: !workspace.isUserSpeaking && !workspace.isAgentSpeaking && !workspace.isAgentMuted
+        )
+        if !approvals.isEmpty {
+            speak(CodingApprovalNarration.prompt(summaries: approvals))
+            return
+        }
         // Idle awareness can wait for a typing pause. Speech-end capture still reads the live buffer.
         deliverCodingCues(codingNarration.collectDue(now: Date().timeIntervalSince1970))
         guard !workspace.isFilesOpen || !workspace.fileExplorer.isEditorActivelyTyping else { return }

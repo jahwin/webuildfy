@@ -100,6 +100,10 @@ final class ProjectWorkspaceViewModel {
     var isLastCommandOpen = false
     var codingChatDraft = ""
     var codingInteractions: [CodingAgentInteraction] = []
+    @ObservationIgnored var approvalSummaryGenerator: (URL?, CodingAgentInteraction) async throws -> String = {
+        try await CodingApprovalSummaryService.summarize(databaseURL: $0, request: $1)
+    }
+    @ObservationIgnored private var approvalSummaryTasks: [CodingAgentInteraction.Key: Task<Void, Never>] = [:]
     var voiceEditorTurn: WorkspaceVoiceEditorTarget?
     var previewComputerUse: PreviewComputerUseOverlayState?
     var computerUseHideTask: Task<Void, Never>?
@@ -1432,6 +1436,13 @@ final class ProjectWorkspaceViewModel {
         }
     }
 
+    private func presentAgentContext() {
+        if !voiceAgentStarted {
+            isCodingChatVisible = true
+        }
+        isProgressPanelVisible = true
+    }
+
     func removeAgentContext(_ id: String) {
         guard let item = agentContextItems.first(where: { $0.id == id }) else { return }
         agentContextItems.removeAll { $0.id == id }
@@ -1504,8 +1515,7 @@ final class ProjectWorkspaceViewModel {
                     sourceJPEG: jpeg
                 )
             )
-            isCodingChatVisible = true
-            isProgressPanelVisible = true
+            presentAgentContext()
         } catch {
             codingAgentError = error.localizedDescription
             isProgressPanelVisible = true
@@ -1569,8 +1579,7 @@ final class ProjectWorkspaceViewModel {
                 text: trimmed
             )
         )
-        isCodingChatVisible = true
-        isProgressPanelVisible = true
+        presentAgentContext()
     }
 
     func pickAgentContextFiles() {
@@ -1743,8 +1752,7 @@ final class ProjectWorkspaceViewModel {
                         sourceJPEG: imageSourceForAttachment(at: jpegURL)
                     )
                 )
-                isCodingChatVisible = true
-                isProgressPanelVisible = true
+                presentAgentContext()
             }
             return
         } else {
@@ -1757,8 +1765,7 @@ final class ProjectWorkspaceViewModel {
                 )
             )
         }
-        isCodingChatVisible = true
-        isProgressPanelVisible = true
+        presentAgentContext()
     }
 
     private func imageSourceForAttachment(at url: URL) -> Data? {
@@ -1916,8 +1923,7 @@ final class ProjectWorkspaceViewModel {
 
     func addAgentContext(_ entry: WorkspaceFileEntry) {
         if agentContextItems.contains(where: { $0.path == entry.path }) {
-            isCodingChatVisible = true
-            isProgressPanelVisible = true
+            presentAgentContext()
             return
         }
         if !entry.isDirectory, WorkspacePreviewCapture.isRasterImageFile(URL(fileURLWithPath: entry.path)) {
@@ -1942,8 +1948,7 @@ final class ProjectWorkspaceViewModel {
                 if !agentContextItems.contains(where: { $0.path == item.path }) {
                     agentContextItems.append(item)
                 }
-                isCodingChatVisible = true
-                isProgressPanelVisible = true
+                presentAgentContext()
             }
             return
         }
@@ -1954,8 +1959,7 @@ final class ProjectWorkspaceViewModel {
                 isDirectory: entry.isDirectory
             )
         )
-        isCodingChatVisible = true
-        isProgressPanelVisible = true
+        presentAgentContext()
     }
 
     /// Keep the workspace open until its close actions have finished successfully.
@@ -1997,6 +2001,7 @@ final class ProjectWorkspaceViewModel {
     }
 
     private func closeCodingAgent() async {
+        removeCodingInteractions { _ in true }
         if codingRuns.contains(where: { $0.status == "working" }) {
             _ = await requestCodingStop(runId: nil, all: true, reason: "Session ended")
         }
@@ -2679,23 +2684,70 @@ final class ProjectWorkspaceViewModel {
     }
 
     func respondToCodingInteraction(_ request: CodingAgentInteraction, approved: Bool, answers: [[String: Any]]) async {
+        guard let current = codingInteractions.first(where: { $0.key == request.key }),
+              current.summaryRevision == request.summaryRevision,
+              !approved || current.canApprove else { return }
         guard let project else { return }
         let result = await CodingAgentClient.shared.respondToInteraction(projectId: project.id, requestId: request.id, response: ["approved": approved, "answers": answers])
-        if result.ok { codingInteractions.removeAll { $0.id == request.id } }
+        if result.ok { removeCodingInteractions { $0.key == request.key && $0.summaryRevision == request.summaryRevision } }
         else { codingAgentError = result.error ?? "Could not send your answer." }
+    }
+
+    func receiveCodingInteraction(_ request: CodingAgentInteraction) {
+        if let existing = codingInteractions.first(where: { $0.key == request.key }),
+           existing.approvalContext == request.approvalContext, existing.title == request.title,
+           existing.details == request.details { return }
+        removeCodingInteractions { $0.key == request.key }
+        codingInteractions.append(request)
+        isProgressPanelVisible = true
+        if request.isApproval { startCodingApprovalSummary(request) }
+    }
+
+    func retryCodingApprovalSummary(_ request: CodingAgentInteraction) {
+        guard let index = codingInteractions.firstIndex(where: { $0.key == request.key }),
+              codingInteractions[index].approvalSummary == .unavailable else { return }
+        codingInteractions[index].approvalSummary = .loading
+        codingInteractions[index].summaryRevision = UUID()
+        startCodingApprovalSummary(codingInteractions[index])
+    }
+
+    private func startCodingApprovalSummary(_ request: CodingAgentInteraction) {
+        approvalSummaryTasks[request.key]?.cancel()
+        approvalSummaryTasks[request.key] = Task { [weak self, generate = approvalSummaryGenerator, databaseURL] in
+            let result: CodingAgentInteraction.ApprovalSummary
+            do {
+                result = .ready(try await generate(databaseURL, request))
+            } catch {
+                result = .unavailable
+            }
+            guard !Task.isCancelled, let self,
+                  let index = self.codingInteractions.firstIndex(where: {
+                      $0.key == request.key && $0.summaryRevision == request.summaryRevision
+                  }) else { return }
+            self.codingInteractions[index].approvalSummary = result
+            self.approvalSummaryTasks[request.key] = nil
+        }
+    }
+
+    private func removeCodingInteractions(where predicate: (CodingAgentInteraction) -> Bool) {
+        for request in codingInteractions where predicate(request) {
+            approvalSummaryTasks.removeValue(forKey: request.key)?.cancel()
+        }
+        codingInteractions.removeAll(where: predicate)
     }
 
     private func applyCodingAgentEvent(_ payload: [String: Any]) {
         let type = payload["type"] as? String ?? ""
         if type == "webuildfy-interaction-resolved" {
-            if let id = payload["requestId"] as? String { codingInteractions.removeAll { $0.id == id } }
+            if let id = payload["requestId"] as? String {
+                let runId = payload["runId"] as? String
+                removeCodingInteractions { $0.id == id && (runId == nil || $0.runId == runId) }
+            }
             return
         }
         if type == "webuildfy-interaction" {
             if let raw = payload["request"] as? [String: Any], let request = CodingAgentInteraction.parse(raw, runId: payload["runId"] as? String ?? "") {
-                codingInteractions.removeAll { $0.id == request.id }
-                codingInteractions.append(request)
-                isProgressPanelVisible = true
+                receiveCodingInteraction(request)
             }
             return
         }
@@ -2835,7 +2887,7 @@ final class ProjectWorkspaceViewModel {
             knownWorkingRunIds.insert(runId)
         } else {
             knownWorkingRunIds.remove(runId)
-            codingInteractions.removeAll { $0.runId == runId }
+            removeCodingInteractions { $0.runId == runId }
         }
 
         let existing = codingRuns.first { $0.runId == runId }
