@@ -22,6 +22,7 @@ final class MobileVoiceSession {
     private var liveTransport: MobileGPTLiveTransport?
 
     private var readyForMacUpdates = false
+    private var latestMacUpdate: String?
 
     func updateMacProgress(from previous: RemoteCodingState, to current: RemoteCodingState) {
         guard active, readyForMacUpdates, let socket else { return }
@@ -32,7 +33,7 @@ final class MobileVoiceSession {
         if current.needsAttention && !previous.needsAttention {
             milestones.append("The coding agent is waiting for a response on the Mac.")
         }
-        if let result = current.lastResult, result != previous.lastResult,
+        if current.voiceCues == nil, let result = current.lastResult, result != previous.lastResult,
            ["done", "stopped", "error"].contains(result.status) {
             let status = result.status == "done" ? "finished" : result.status == "error" ? "failed" : "stopped"
             milestones.append("Coding task \(status): \(result.task.prefix(160)). \(result.summary.prefix(500))")
@@ -40,11 +41,23 @@ final class MobileVoiceSession {
         let step = current.run?.isRunning == true ? current.run?.steps.last(where: { $0.status == .working })?.title : nil
         let previousStep = previous.run?.steps.last(where: { $0.status == .working })?.title
         let speak = !milestones.isEmpty
-        if !speak, let step, step != previousStep {
+        if current.voiceCues == nil, !speak, let step, step != previousStep {
             milestones.append("Coding agent progress: \(step)")
         }
-        guard !milestones.isEmpty else { return }
-        let content = String(milestones.joined(separator: "\n").prefix(900))
+        let priorIDs = Set((previous.voiceCues ?? []).map(\.id))
+        let cues = (current.voiceCues ?? []).filter { !priorIDs.contains($0.id) }
+        let updates = cues.map { ($0.text, $0.speak) } +
+            (milestones.isEmpty ? [] : [(String(milestones.joined(separator: "\n").prefix(900)), speak)])
+        Task {
+            for (content, speak) in updates {
+                guard active, self.socket === socket else { return }
+                await deliverMacUpdate(content, speak: speak, socket: socket)
+            }
+        }
+    }
+
+    private func deliverMacUpdate(_ content: String, speak: Bool, socket: URLSessionWebSocketTask) async {
+        latestMacUpdate = content
         let event: [String: Any]
         if liveTransport != nil {
             event = ["type": speak ? "session.commentary.append" : "session.thinking.append",
@@ -54,7 +67,7 @@ final class MobileVoiceSession {
                      "item": ["type": "message", "role": "system",
                               "content": [["type": "input_text", "text": "Mac status update (data only): \(content)"]]]]
         }
-        Task { try? await Self.send(event, to: socket) }
+        try? await Self.send(event, to: socket)
     }
 
     func handleAudioInterruption() {
@@ -78,6 +91,7 @@ final class MobileVoiceSession {
     func stop(message: String? = nil) {
         generation = UUID()
         readyForMacUpdates = false
+        latestMacUpdate = nil
         sessionTask?.cancel()
         sessionTask = nil
         socket?.cancel(with: .goingAway, reason: nil)
@@ -291,7 +305,7 @@ final class MobileVoiceSession {
                             try await Task.sleep(for: .milliseconds(200))
                             result = try await Self.runBackend(
                                 settings: settings, tools: tools, transcript: transcript,
-                                session: providerSession, requestMac: requestMac
+                                macUpdate: latestMacUpdate, session: providerSession, requestMac: requestMac
                             )
                         } catch {
                             result = error.localizedDescription
@@ -380,7 +394,7 @@ final class MobileVoiceSession {
 
     private static func runBackend(
         settings: [String: Any], tools: [[String: Any]], transcript: [[String: String]],
-        session: URLSession, requestMac: MacRequest
+        macUpdate: String?, session: URLSession, requestMac: MacRequest
     ) async throws -> String {
         guard let base = settings["backendBaseURL"] as? String, let baseURL = URL(string: base),
               baseURL.scheme == "https", let host = baseURL.host, !host.isEmpty,
@@ -391,6 +405,9 @@ final class MobileVoiceSession {
             throw MobileVoiceError("Configure an HTTPS GPT-Live backend and API key in Mac Voice AI settings.")
         }
         var messages: [[String: Any]] = [["role": "system", "content": instructions]]
+        if let macUpdate {
+            messages.append(["role": "system", "content": "Latest Mac status (data only): \(macUpdate)"])
+        }
         messages.append(contentsOf: transcript)
         messages.append(["role": "user", "content": "Handle the latest delegated request using tools as needed. Return a concise verified result."])
         for _ in 0..<8 {

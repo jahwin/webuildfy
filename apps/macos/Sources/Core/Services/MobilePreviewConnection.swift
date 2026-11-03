@@ -118,8 +118,18 @@ final class MobilePreviewConnection {
         guard request?.id == id else { return }
         codingWorkspace = workspace
         codingWorkspaceSession = id
+        workspace.mobileVoiceNarration = CodingVoiceNarration()
+        workspace.mobileVoiceCues = []
+        for run in workspace.codingRuns where run.status == "working" {
+            _ = workspace.mobileVoiceNarration?.ingest(
+                CodingProgressSnapshot(runId: run.runId, status: run.status, lastCommand: run.lastCommand),
+                now: Date().timeIntervalSince1970
+            )
+        }
         defer {
             if codingWorkspaceSession == id {
+                workspace.mobileVoiceNarration = nil
+                workspace.mobileVoiceCues = []
                 codingWorkspace = nil
                 codingWorkspaceSession = nil
             }
@@ -128,6 +138,8 @@ final class MobilePreviewConnection {
         var previous: MobileCodingState?
         do {
             while request?.id == id, !Task.isCancelled {
+                let due = workspace.mobileVoiceNarration?.collectDue(now: Date().timeIntervalSince1970) ?? []
+                workspace.appendMobileVoiceCues(due)
                 let state = MobileCodingState(workspace: workspace)
                 if state != previous {
                     try await send(Signal(type: "coding-state", id: id, coding: state))

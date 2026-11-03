@@ -4,6 +4,7 @@ import Observation
 @Observable
 @MainActor
 final class AppState {
+    static let mobilePairingTokenKey = "mobile_catalog_pairing_token"
     enum DatabaseStatus: Equatable {
         case bootstrapping
         case ready(path: String)

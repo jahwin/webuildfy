@@ -2966,8 +2966,26 @@ final class ProjectWorkspaceViewModel {
         if let summary, !summary.isEmpty, summaryStatus == "error" {
             codingAgentError = summary
         }
+        if mobileVoiceNarration != nil {
+            let cues = mobileVoiceNarration?.ingest(CodingProgressSnapshot(event: event), now: Date().timeIntervalSince1970) ?? []
+            appendMobileVoiceCues(cues)
+        }
         voiceAgent.noteCodingProgress(event)
         releaseFinishedCaptureFiles()
+    }
+
+    var mobileVoiceNarration: CodingVoiceNarration?
+    var mobileVoiceCues: [MobileCodingState.VoiceCue] = []
+
+    func appendMobileVoiceCues(_ cues: [CodingVoiceCue]) {
+        guard !cues.isEmpty else { return }
+        mobileVoiceCues.append(contentsOf: cues.map { cue in
+            switch cue {
+            case .thinking(let text): .init(id: UUID(), text: String(text.prefix(900)), speak: false)
+            case .finished(let text): .init(id: UUID(), text: String(text.prefix(900)), speak: true)
+            }
+        })
+        mobileVoiceCues = Array(mobileVoiceCues.suffix(12))
     }
 
     var mobileActionFeedback: MobileCodingState.ActionFeedback?

@@ -25,6 +25,13 @@ struct MobileCodingState: Codable, Equatable {
         let text: String
     }
 
+    struct VoiceCue: Codable, Equatable {
+        let id: UUID
+        let text: String
+        let speak: Bool
+    }
+
+    let voiceCues: [VoiceCue]
     let actionFeedback: ActionFeedback?
     let canSend: Bool
     let canStop: Bool
@@ -34,6 +41,7 @@ struct MobileCodingState: Codable, Equatable {
 
     @MainActor
     init(workspace: ProjectWorkspaceViewModel) {
+        voiceCues = workspace.mobileVoiceCues
         actionFeedback = workspace.mobileActionFeedback
         canSend = Self.canSend(workspace)
         let active = workspace.codingRuns.last { $0.status == "working" }

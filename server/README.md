@@ -57,9 +57,10 @@ connections. The catalog contains IDs, names, space membership, and compact
 space cover and project icon thumbnails when available. It stays in
 memory and is cleared when the Mac disconnects. The iPhone saves its server URL
 and pairing in Keychain and reconnects when reopened. Use **Forget Connection**
-to pair it again. The Mac remembers the URL and keeps the token for the current
-app session. After restarting the Mac app, enter the same token to preserve the
-iPhone pairing.
+to pair it again. The Mac remembers the URL and stores the pairing token in its
+local settings database. The saved token is available after a restart or
+reinstall that preserves app data. Click **Share Catalog** once to enable
+automatic reconnection when the Mac app opens. **Disconnect** turns it off.
 
 ## Watch a Mac preview
 

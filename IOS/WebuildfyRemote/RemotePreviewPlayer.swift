@@ -14,6 +14,13 @@ struct RemoteCodingState: Decodable {
         let text: String
     }
 
+    struct VoiceCue: Decodable {
+        let id: UUID
+        let text: String
+        let speak: Bool
+    }
+
+    let voiceCues: [VoiceCue]?
     let actionFeedback: ActionFeedback?
     let canSend: Bool
     let canStop: Bool

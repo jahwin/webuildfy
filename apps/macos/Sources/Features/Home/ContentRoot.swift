@@ -2,6 +2,8 @@ import SwiftUI
 
 struct ContentRoot: View {
     @State private var appState = AppState()
+    @AppStorage("mobileCatalogAddress") private var mobileCatalogAddress = "ws://127.0.0.1:3000"
+    @AppStorage("mobileCatalogSharingEnabled") private var mobileCatalogSharingEnabled = false
 
     var body: some View {
         GeometryReader { geometry in
@@ -45,6 +47,20 @@ struct ContentRoot: View {
         }
         .task {
             DatabaseBootstrap.run(into: appState)
+            guard mobileCatalogSharingEnabled, case .ready(let path) = appState.databaseStatus else { return }
+            do {
+                if let token = try SettingsKeyValueStore.readValue(
+                    databaseURL: URL(fileURLWithPath: path), key: AppState.mobilePairingTokenKey
+                ), let connection = MobileCatalogConnection(address: mobileCatalogAddress, token: token) {
+                    appState.mobileCatalogPairingToken = token
+                    appState.mobileCatalogStatus = "Connecting…"
+                    appState.mobileCatalogConnection = connection
+                } else {
+                    appState.mobileCatalogStatus = "Check your server URL and saved pairing token to resume sharing."
+                }
+            } catch {
+                appState.mobileCatalogStatus = "Couldn’t load the saved pairing token."
+            }
         }
     }
 
