@@ -9,6 +9,12 @@ struct RemotePreviewConnection: Equatable {
 }
 
 struct RemoteCodingState: Decodable {
+    struct ActionFeedback: Decodable {
+        let id: UUID
+        let text: String
+    }
+
+    let actionFeedback: ActionFeedback?
     let canSend: Bool
     let canStop: Bool
     let run: AgentRun?
@@ -137,6 +143,9 @@ final class RemotePreviewPlayer {
                         canRetry = true
                     case "coding-state":
                         if let coding = message.coding {
+                            if let previous = codingState, codingConnected {
+                                voice.updateMacProgress(from: previous, to: coding)
+                            }
                             codingState = coding
                             codingConnected = true
                         }

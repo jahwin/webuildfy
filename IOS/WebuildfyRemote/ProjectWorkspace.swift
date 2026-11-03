@@ -35,9 +35,11 @@ struct ProjectWorkspace: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 12) {
+        GeometryReader { geometry in
+            VStack(spacing: 8) {
+                let width = max(0, geometry.size.width - 24)
                 preview
+                    .frame(height: min(width * 9 / 16 + 45, geometry.size.height * 0.48))
                 AgentProgress(
                     run: player.codingState?.run ?? project.sampleAgentRun,
                     lastResult: player.codingState?.lastResult ?? project.lastCodingResult,
@@ -49,10 +51,11 @@ struct ProjectWorkspace: View {
                         Task { await player.stopTask(run.id) }
                     }
                 )
+                Spacer(minLength: 0)
             }
-            .padding(16)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
-        .scrollDismissesKeyboard(.interactively)
         .background(RemoteTheme.background)
         .workspaceRibbon(project.name)
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -82,7 +85,7 @@ struct ProjectWorkspace: View {
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
             if notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue,
                player.voice.active {
-                player.voice.stop(message: "Voice was interrupted. Tap Start Voice to reconnect.")
+                player.voice.handleAudioInterruption()
             }
         }
         .task(id: previewTask) {
@@ -141,7 +144,7 @@ struct ProjectWorkspace: View {
                 if showsFullscreenPreview { Color.black }
                 else { previewSurface }
             }
-            .aspectRatio(16 / 9, contentMode: .fit)
+            .frame(maxHeight: .infinity)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .remotePanel()

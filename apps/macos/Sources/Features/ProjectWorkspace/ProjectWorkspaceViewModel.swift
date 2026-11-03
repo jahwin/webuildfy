@@ -2970,7 +2970,10 @@ final class ProjectWorkspaceViewModel {
         releaseFinishedCaptureFiles()
     }
 
+    var mobileActionFeedback: MobileCodingState.ActionFeedback?
+
     private func narrateProjectAction(_ action: ProjectAction, success: Bool, detail: String) {
+        mobileActionFeedback = .init(id: UUID(), text: String("\(action.name): \(detail)".prefix(500)))
         guard voiceAgentStarted else { return }
         let status = success ? "It finished." : "It did not finish."
         voiceAgent.speak(

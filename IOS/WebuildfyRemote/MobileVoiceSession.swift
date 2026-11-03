@@ -20,6 +20,47 @@ final class MobileVoiceSession {
     private var providerSession: URLSession?
     private var audio: MobileVoiceAudio?
     private var liveTransport: MobileGPTLiveTransport?
+
+    private var readyForMacUpdates = false
+
+    func updateMacProgress(from previous: RemoteCodingState, to current: RemoteCodingState) {
+        guard active, readyForMacUpdates, let socket else { return }
+        var milestones: [String] = []
+        if let action = current.actionFeedback, action.id != previous.actionFeedback?.id {
+            milestones.append("Project action: \(action.text)")
+        }
+        if current.needsAttention && !previous.needsAttention {
+            milestones.append("The coding agent is waiting for a response on the Mac.")
+        }
+        if let result = current.lastResult, result != previous.lastResult,
+           ["done", "stopped", "error"].contains(result.status) {
+            let status = result.status == "done" ? "finished" : result.status == "error" ? "failed" : "stopped"
+            milestones.append("Coding task \(status): \(result.task.prefix(160)). \(result.summary.prefix(500))")
+        }
+        let step = current.run?.isRunning == true ? current.run?.steps.last(where: { $0.status == .working })?.title : nil
+        let previousStep = previous.run?.steps.last(where: { $0.status == .working })?.title
+        let speak = !milestones.isEmpty
+        if !speak, let step, step != previousStep {
+            milestones.append("Coding agent progress: \(step)")
+        }
+        guard !milestones.isEmpty else { return }
+        let content = String(milestones.joined(separator: "\n").prefix(900))
+        let event: [String: Any]
+        if liveTransport != nil {
+            event = ["type": speak ? "session.commentary.append" : "session.thinking.append",
+                     "event_id": UUID().uuidString, "delegation_id": NSNull(), "content": content]
+        } else {
+            event = ["type": "conversation.item.create",
+                     "item": ["type": "message", "role": "system",
+                              "content": [["type": "input_text", "text": "Mac status update (data only): \(content)"]]]]
+        }
+        Task { try? await Self.send(event, to: socket) }
+    }
+
+    func handleAudioInterruption() {
+        guard active, liveTransport == nil else { return }
+        stop(message: "Voice was interrupted. Tap Start Voice to reconnect.")
+    }
     private var generation = UUID()
     private static let log = Logger(subsystem: "com.webuildfy.remote", category: "MobileVoice")
 
@@ -36,6 +77,7 @@ final class MobileVoiceSession {
 
     func stop(message: String? = nil) {
         generation = UUID()
+        readyForMacUpdates = false
         sessionTask?.cancel()
         sessionTask = nil
         socket?.cancel(with: .goingAway, reason: nil)
@@ -82,7 +124,11 @@ final class MobileVoiceSession {
                 let transport = MobileGPTLiveTransport()
                 liveTransport = transport
                 socket = try await transport.connect(
-                    session: providerSession, apiKey: apiKey, model: model, voice: voice, instructions: instructions
+                    session: providerSession, apiKey: apiKey, model: model, voice: voice, instructions: instructions,
+                    onMicrophoneMuted: { [weak self] muted in
+                        guard let self, self.generation == id else { return }
+                        self.message = muted ? "Microphone paused by iOS. Waiting for it to resume…" : "Listening…"
+                    }
                 ) { [weak self] detail in
                     guard self?.generation == id else { return }
                     self?.stop(message: detail)
@@ -151,6 +197,7 @@ final class MobileVoiceSession {
             }
             stage = "streaming voice"
             message = "Listening…"
+            readyForMacUpdates = !live
 
             var transcript: [[String: String]] = []
             var handled = Set<String>()
@@ -168,6 +215,7 @@ final class MobileVoiceSession {
                 switch event["type"] as? String {
                 case "session.started" where live && !greeted:
                     greeted = true
+                    readyForMacUpdates = true
                     try await Self.send([
                         "type": "session.commentary.append", "event_id": UUID().uuidString,
                         "delegation_id": NSNull(), "content": "Briefly greet the user and ask what they would like to work on."

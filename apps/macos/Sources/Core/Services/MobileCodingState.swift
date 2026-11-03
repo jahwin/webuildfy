@@ -20,6 +20,12 @@ struct MobileCodingState: Codable, Equatable {
         let status: String
     }
 
+    struct ActionFeedback: Codable, Equatable {
+        let id: UUID
+        let text: String
+    }
+
+    let actionFeedback: ActionFeedback?
     let canSend: Bool
     let canStop: Bool
     let run: Run?
@@ -28,6 +34,7 @@ struct MobileCodingState: Codable, Equatable {
 
     @MainActor
     init(workspace: ProjectWorkspaceViewModel) {
+        actionFeedback = workspace.mobileActionFeedback
         canSend = Self.canSend(workspace)
         let active = workspace.codingRuns.last { $0.status == "working" }
         let finished = workspace.codingRuns.last { $0.status != "working" }

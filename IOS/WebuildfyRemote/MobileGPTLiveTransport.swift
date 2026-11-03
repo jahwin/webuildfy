@@ -6,18 +6,17 @@ import WebKit
 final class MobileGPTLiveTransport: NSObject, WKUIDelegate, WKScriptMessageHandler {
     private static let origin = URL(string: "https://webuildfy.local")!
     private var webView: WKWebView?
-    private var audioActive = false
+    private var onMicrophoneMuted: ((Bool) -> Void)?
     private var onFailure: ((String) -> Void)?
 
     func connect(
         session: URLSession, apiKey: String, model: String, voice: String, instructions: String,
+        onMicrophoneMuted: @escaping (Bool) -> Void,
         onFailure: @escaping (String) -> Void
     ) async throws -> URLSessionWebSocketTask {
         self.onFailure = onFailure
-        let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
-        try audioSession.setActive(true)
-        audioActive = true
+        // WebKit owns the audio session for this WebRTC call.
+        self.onMicrophoneMuted = onMicrophoneMuted
 
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -59,6 +58,7 @@ final class MobileGPTLiveTransport: NSObject, WKUIDelegate, WKScriptMessageHandl
 
     func stop() {
         onFailure = nil
+        onMicrophoneMuted = nil
         if let webView {
             webView.setMicrophoneCaptureState(.none, completionHandler: nil)
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "voiceTransport")
@@ -72,10 +72,7 @@ final class MobileGPTLiveTransport: NSObject, WKUIDelegate, WKScriptMessageHandl
                 webView.removeFromSuperview()
             }
         }
-        if audioActive {
-            audioActive = false
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
+
     }
 
     private func makeOffer(_ webView: WKWebView) async throws -> String {
@@ -144,6 +141,8 @@ final class MobileGPTLiveTransport: NSObject, WKUIDelegate, WKScriptMessageHandl
         guard message.frameInfo.isMainFrame, message.webView === webView, message.name == "voiceTransport",
               let event = message.body as? String else { return }
         switch event {
+        case "mic-muted": onMicrophoneMuted?(true)
+        case "mic-unmuted": onMicrophoneMuted?(false)
         case "failed": onFailure?("GPT-Live audio disconnected. Tap Start Voice to reconnect.")
         case "closed": onFailure?("The voice provider ended GPT-Live. Tap Start Voice to reconnect.")
         case "playback": onFailure?("iPhone couldn’t play GPT-Live audio. Check the speaker route and try again.")
@@ -162,12 +161,16 @@ final class MobileGPTLiveTransport: NSObject, WKUIDelegate, WKScriptMessageHandl
     }
 
     async function makeVoiceOffer() {
-      const capture = navigator.mediaDevices.getUserMedia({audio: true});
+      const capture = navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1}});
       capture.then(stream => { if (stopped) stream.getTracks().forEach(track => track.stop()); }, () => {});
       mic = await Promise.race([capture, timeout(10000, 'Microphone did not start')]);
       if (stopped) throw new Error('Voice was stopped');
       peer = new RTCPeerConnection();
-      mic.getAudioTracks().forEach(track => peer.addTrack(track, mic));
+      mic.getAudioTracks().forEach(track => {
+        peer.addTrack(track, mic);
+        track.addEventListener('mute', () => fail('mic-muted'));
+        track.addEventListener('unmute', () => fail('mic-unmuted'));
+      });
       channel = peer.createDataChannel('oai-events');
       channel.addEventListener('message', event => {
         if (JSON.parse(event.data).type === 'session.closed') fail('closed');

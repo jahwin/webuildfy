@@ -84,7 +84,21 @@ struct AgentProgress: View {
             }
             if expanded {
                 if let run {
-                    timeline(run)
+                    Divider()
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                timeline(run)
+                                Color.clear.frame(height: 1).id("progress-end")
+                            }
+                        }
+                        .scrollDismissesKeyboard(.interactively)
+                        .defaultScrollAnchor(.bottom)
+                        .onChange(of: run, initial: true) { previous, current in
+                            guard current.isRunning || previous.isRunning else { return }
+                            reader.scrollTo("progress-end", anchor: .bottom)
+                        }
+                    }
                 } else {
                     Text(emptyMessage)
                         .font(.subheadline)
@@ -93,8 +107,9 @@ struct AgentProgress: View {
                 }
             }
         }
-        .padding(12)
-        .remotePanel()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .remotePanel(radius: 12)
         .sheet(isPresented: $showsLastResult) {
             LastCodingResultSheet(result: lastResult)
         }
@@ -129,11 +144,7 @@ struct AgentProgress: View {
     }
 
     private func timeline(_ run: AgentRun) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Divider()
-            Text(run.task)
-                .font(.subheadline.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
+        LazyVStack(alignment: .leading, spacing: 8) {
             if needsAttention {
                 Label("The agent is waiting for your response on the Mac.", systemImage: "exclamationmark.circle")
                     .font(.caption)
@@ -163,6 +174,6 @@ struct AgentProgress: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 8)
+        .padding(.vertical, 8)
     }
 }
