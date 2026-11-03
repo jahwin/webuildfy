@@ -25,7 +25,10 @@ RUN bunx pnpm@11.28.5 install --frozen-lockfile --prod \
     && rm -rf /root/.local/share/pnpm /root/.cache /tmp/*
 
 COPY --from=build /app/dist ./dist
-RUN chown -R bun:bun /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && chown -R bun:bun /app
 
 USER bun
 EXPOSE 3000
