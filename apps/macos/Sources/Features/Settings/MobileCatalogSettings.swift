@@ -5,6 +5,7 @@ struct MobileCatalogSettings: View {
     @Environment(AppState.self) private var appState
     @AppStorage("mobileCatalogAddress") private var address = "ws://127.0.0.1:3000"
     @AppStorage("mobileCatalogSharingEnabled") private var sharingEnabled = false
+    @AppStorage("mobileCatalogKeepAwake") private var keepAwake = false
     @State private var copied = false
     @State private var storageError: String?
     @State private var iceJSON = "[]"
@@ -66,6 +67,9 @@ struct MobileCatalogSettings: View {
             if let storageError {
                 Text(storageError).font(.caption).foregroundStyle(.red)
             }
+            Toggle("Keep Mac awake for remote access", isOn: $keepAwake)
+            Text("While catalog sharing is on, your Mac stays available to your iPhone even when locked. The display can still turn off.")
+                .foregroundStyle(.secondary)
             Divider().padding(.vertical, 4)
             SettingsSubsectionHeader(title: "Preview STUN and TURN")
             Text("Enter a JSON list of ICE servers. Save [] to use a direct connection. Changes apply the next time a preview opens.")

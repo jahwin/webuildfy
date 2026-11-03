@@ -1,9 +1,13 @@
+import IOKit.pwr_mgt
 import SwiftUI
 
 struct ContentRoot: View {
     @State private var appState = AppState()
     @AppStorage("mobileCatalogAddress") private var mobileCatalogAddress = "ws://127.0.0.1:3000"
     @AppStorage("mobileCatalogSharingEnabled") private var mobileCatalogSharingEnabled = false
+
+    @AppStorage("mobileCatalogKeepAwake") private var mobileCatalogKeepAwake = false
+    @State private var idleSleepAssertion: IOPMAssertionID?
 
     var body: some View {
         GeometryReader { geometry in
@@ -39,6 +43,10 @@ struct ContentRoot: View {
                 appState: appState
             )
         }
+        .onChange(of: shouldKeepMacAwake, initial: true) { _, enabled in
+            updateIdleSleepAssertion(enabled: enabled)
+        }
+        .onDisappear { updateIdleSleepAssertion(enabled: false) }
         .onChange(of: appState.route) { previous, current in
             guard let request = appState.mobilePreview.request,
                   previous == .projectTalk(projectId: request.projectId),
@@ -61,6 +69,29 @@ struct ContentRoot: View {
             } catch {
                 appState.mobileCatalogStatus = "Couldn’t load the saved pairing token."
             }
+        }
+    }
+
+    private var shouldKeepMacAwake: Bool {
+        mobileCatalogKeepAwake && appState.mobileCatalogConnection != nil
+    }
+
+    private func updateIdleSleepAssertion(enabled: Bool) {
+        if enabled {
+            guard idleSleepAssertion == nil else { return }
+            var assertionID: IOPMAssertionID = 0
+            let result = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "Webuildfy iPhone remote access" as CFString,
+                &assertionID
+            )
+            if result == kIOReturnSuccess {
+                idleSleepAssertion = assertionID
+            }
+        } else if let assertionID = idleSleepAssertion {
+            IOPMAssertionRelease(assertionID)
+            idleSleepAssertion = nil
         }
     }
 
