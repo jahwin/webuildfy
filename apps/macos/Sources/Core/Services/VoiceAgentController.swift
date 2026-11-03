@@ -97,8 +97,19 @@ final class VoiceAgentController {
         transport?.speak(text)
     }
 
-    func editOpenFile(instruction: String, target: VoiceBackendEditTarget, context: WorkspaceVoiceEditorContext) async -> String {
-        guard let settings = backendEditingSettings, let workspace else { return "The voice backend is not ready." }
+    func editOpenFile(instruction: String, target: VoiceBackendEditTarget, context: WorkspaceVoiceEditorContext,
+                      remoteWorkspace: ProjectWorkspaceViewModel? = nil) async -> String {
+        guard let workspace = remoteWorkspace ?? workspace else { return "The voice backend is not ready." }
+        let settings: VoiceRuntimeSettings
+        do {
+            if remoteWorkspace != nil {
+                settings = try Self.loadSettings(databaseURL: workspace.workspaceDatabaseURL)
+            } else if let backendEditingSettings {
+                settings = backendEditingSettings
+            } else {
+                return "The voice backend is not ready."
+            }
+        } catch { return error.localizedDescription }
         let function = target == .function ? await workspace.fileExplorer.resolvedVoiceFunction(context) : nil
         guard let ranges = target.ranges(in: context, function: function) else {
             switch target {
@@ -222,7 +233,7 @@ final class VoiceAgentController {
         }
     }
 
-    fileprivate static func loadSettings(databaseURL: URL?) throws -> VoiceRuntimeSettings {
+    static func loadSettings(databaseURL: URL?) throws -> VoiceRuntimeSettings {
         guard let databaseURL else {
             throw VoiceAgentError("Settings are not ready yet.")
         }

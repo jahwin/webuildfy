@@ -94,6 +94,7 @@ struct SettingsPageView: View {
         switch viewModel.activeSection {
         case .general:
             generalSection
+            MobileCatalogSettings()
         case .voice:
             voiceSection
         case .commitMessages:

@@ -2,6 +2,8 @@
 
 SwiftUI macOS app scaffold modeled after the RustWinBridge (`/Applications/www/os`) repo layout: **`apps/`** for deliverables, **`scripts/`** for builds, **`dist/`** for output.
 
+The [Webuildfy iPhone app](IOS/README.md) lives in `IOS/` and runs independently in the iPhone simulator.
+
 ## Requirements
 
 - macOS 14+

@@ -1,7 +1,8 @@
 import Foundation
 
 extension ProjectWorkspaceViewModel {
-    func executeVoiceTool(name: String, arguments: [String: Any], editorTarget: WorkspaceVoiceEditorTarget? = nil) async -> String {
+    func executeVoiceTool(name: String, arguments: [String: Any], editorTarget: WorkspaceVoiceEditorTarget? = nil,
+                          isRemote: Bool = false) async -> String {
         let target = editorTarget ?? voiceEditorTurn ?? captureVoiceEditorTarget()
         switch name {
         case "getEditorContext":
@@ -13,7 +14,8 @@ extension ProjectWorkspaceViewModel {
             guard let scope = VoiceBackendEditTarget(rawValue: stringArg(arguments, "target")) else {
                 return "Choose the selected text, cursor, function, or whole file as the edit target."
             }
-            return await voiceAgent.editOpenFile(instruction: instruction, target: scope, context: context)
+            return await voiceAgent.editOpenFile(instruction: instruction, target: scope, context: context,
+                                                remoteWorkspace: isRemote ? self : nil)
         case "inspectPreviewAndRunCodingTask":
             return await inspectPreviewAndRun(arguments)
         case "runCodingTask":

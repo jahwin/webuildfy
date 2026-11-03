@@ -1047,6 +1047,13 @@ final class ProjectWorkspaceViewModel {
         _ = await requestCodingStop(runId: runId, all: false, reason: "Stopped from UI")
     }
 
+    func stopMobileCodingRun(_ runId: String) async -> CodingAgentCommandResult {
+        guard codingRuns.contains(where: { $0.runId == runId && $0.status == "working" }) else {
+            return CodingAgentCommandResult(ok: false, error: "That coding task is no longer running.")
+        }
+        return await requestCodingStop(runId: runId, all: false, reason: "Stopped from iPhone")
+    }
+
     func stopVoiceCodingWork() async -> String {
         guard codingRuns.contains(where: { $0.status == "working" }) else {
             return "No coding task is running."

@@ -19,9 +19,42 @@ struct ContentRoot: View {
         }
         .ignoresSafeArea()
         .environment(appState)
+        .task(id: mobileCatalogTask) {
+            guard let connection = mobileCatalogTask.connection,
+                  case .ready(let path) = mobileCatalogTask.database else { return }
+            await connection.publish(databaseURL: URL(fileURLWithPath: path)) { status in
+                if appState.mobileCatalogConnection == connection {
+                    appState.mobileCatalogStatus = status
+                }
+            }
+        }
+        .task(id: mobileCatalogTask) {
+            guard let connection = mobileCatalogTask.connection,
+                  case .ready(let path) = mobileCatalogTask.database else { return }
+            await appState.mobilePreview.listen(
+                connection: connection,
+                databaseURL: URL(fileURLWithPath: path),
+                appState: appState
+            )
+        }
+        .onChange(of: appState.route) { previous, current in
+            guard let request = appState.mobilePreview.request,
+                  previous == .projectTalk(projectId: request.projectId),
+                  current != previous else { return }
+            Task { await appState.mobilePreview.end(id: request.id, detail: "The project closed on the Mac.") }
+        }
         .task {
             DatabaseBootstrap.run(into: appState)
         }
+    }
+
+    private struct MobileCatalogTask: Equatable {
+        let connection: MobileCatalogConnection?
+        let database: AppState.DatabaseStatus
+    }
+
+    private var mobileCatalogTask: MobileCatalogTask {
+        MobileCatalogTask(connection: appState.mobileCatalogConnection, database: appState.databaseStatus)
     }
 
     @ViewBuilder
@@ -37,7 +70,7 @@ struct ContentRoot: View {
             case .settings:
                 SettingsPageView()
             case .projectTalk(let projectId):
-                ProjectWorkspacePageView(projectId: projectId)
+                ProjectWorkspacePageView(projectId: projectId).id(projectId)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

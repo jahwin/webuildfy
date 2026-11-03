@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 
 struct ProjectWorkspacePageView: View {
     @Environment(AppState.self) private var appState
@@ -8,6 +9,7 @@ struct ProjectWorkspacePageView: View {
     @AppStorage("workspace.tabsSidebarExpanded") private var isTabSidebarExpanded = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var mobileEncoder: MobilePreviewEncoder?
     @State private var previewSize = CGSize(width: 1280, height: 800)
 
     init(projectId: Int) {
@@ -31,6 +33,24 @@ struct ProjectWorkspacePageView: View {
         .task(id: appState.databaseStatus) {
             await syncDatabaseAndRefresh()
         }
+        .task(id: appState.mobilePreview.request?.id) {
+            await switchToRequestedMobileProject()
+        }
+        .task(id: appState.mobilePreview.request) {
+            await streamPreviewToMobile()
+        }
+        .task(id: appState.mobilePreview.request?.id) {
+            guard let request = appState.mobilePreview.request, request.projectId == projectId else { return }
+            await appState.mobilePreview.shareCodingState(viewModel, id: request.id)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if let mobileEncoder {
+                MobilePreviewEncoderHost(webView: mobileEncoder.webView)
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .onDisappear {
             viewModel.persistPreviewSessionOnExit()
         }
@@ -53,6 +73,84 @@ struct ProjectWorkspacePageView: View {
         .overlay {
             if viewModel.isEndingSession {
                 endingSessionOverlay
+            }
+        }
+    }
+
+    @MainActor
+    private func switchToRequestedMobileProject() async {
+        guard let request = appState.mobilePreview.request,
+              request.projectId != projectId else { return }
+        guard !viewModel.isLoading, !viewModel.isEndingSession,
+              let databaseURL = viewModel.workspaceDatabaseURL else {
+            await appState.mobilePreview.end(id: request.id, detail: "The Mac workspace is busy. Try again shortly.")
+            return
+        }
+        guard !viewModel.voiceAgentStarted, !viewModel.isVoiceConnecting,
+              !viewModel.codingRuns.contains(where: { $0.status == "working" }) else {
+            await appState.mobilePreview.end(id: request.id, detail: "Finish the active agent session on the Mac before switching projects.")
+            return
+        }
+        guard await viewModel.prepareEndSession() else {
+            await appState.mobilePreview.end(id: request.id, detail: "The Mac could not close the current project.")
+            return
+        }
+        if appState.mobilePreview.request?.id == request.id {
+            appState.mobilePreview.openProject(request.projectId, databaseURL: databaseURL, appState: appState)
+        } else if let spaceId = viewModel.endSessionSpaceId() {
+            appState.navigate(to: .projects(spaceId: spaceId))
+        } else {
+            appState.navigate(to: .starter)
+        }
+    }
+
+    @MainActor
+    private func streamPreviewToMobile() async {
+        guard let request = appState.mobilePreview.request, request.projectId == projectId,
+              let offer = request.offer else { return }
+        let encoder = MobilePreviewEncoder()
+        mobileEncoder = encoder
+        defer {
+            encoder.stop()
+            if mobileEncoder === encoder { mobileEncoder = nil }
+        }
+
+        do {
+            let answer = try await encoder.answer(offer: offer, ice: request.ice)
+            try Task.checkCancellation()
+            try await appState.mobilePreview.answer(id: request.id, sdp: answer)
+            var waitingForPage = false
+            var hasFrame = false
+            while !Task.isCancelled {
+                var captured = false
+                if let tab = viewModel.activeTab, tab.url != nil,
+                   let webView = viewModel.webHost.existingWebView(for: tab.id),
+                   webView.window != nil, webView.bounds.width > 1, webView.bounds.height > 1 {
+                    let config = WKSnapshotConfiguration()
+                    config.snapshotWidth = 640
+                    config.afterScreenUpdates = false
+                    if let snapshot = try? await webView.takeSnapshot(configuration: config),
+                       viewModel.activeTabId == tab.id {
+                        try Task.checkCancellation()
+                        try await encoder.draw(snapshot: snapshot)
+                        if !hasFrame {
+                            try await appState.mobilePreview.frameAvailable(id: request.id)
+                        }
+                        hasFrame = true
+                        captured = true
+                        waitingForPage = false
+                    }
+                }
+                if !captured, !waitingForPage {
+                    waitingForPage = true
+                    hasFrame = false
+                    try await appState.mobilePreview.status(id: request.id, detail: "Open a page in the Mac preview to start the video.")
+                }
+                try await Task.sleep(for: .milliseconds(125))
+            }
+        } catch {
+            if !Task.isCancelled {
+                await appState.mobilePreview.videoError(id: request.id)
             }
         }
     }
@@ -431,3 +529,10 @@ private struct WorkspaceSettingsOverlay: View {
     }
 }
 
+
+private struct MobilePreviewEncoderHost: NSViewRepresentable {
+    let webView: WKWebView
+
+    func makeNSView(context: Context) -> WKWebView { webView }
+    func updateNSView(_ view: WKWebView, context: Context) {}
+}

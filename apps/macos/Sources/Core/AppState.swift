@@ -20,6 +20,10 @@ final class AppState {
 
     var databaseStatus: DatabaseStatus
     var route: Route
+    let mobilePreview = MobilePreviewConnection()
+    var mobileCatalogConnection: MobileCatalogConnection?
+    var mobileCatalogPairingToken = ""
+    var mobileCatalogStatus = "Not connected"
     /// Bumped when spaces or project assignments change so other screens can reload.
     var spacesDataVersion = 0
     var projectsDataVersion = 0
