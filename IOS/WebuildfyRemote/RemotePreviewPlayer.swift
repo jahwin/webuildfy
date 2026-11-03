@@ -116,7 +116,7 @@ final class RemotePreviewPlayer {
                     case "ready":
                         workspaceOpened = true
                         do {
-                            let offer = try await makeOffer(id: id, ice: message.ice)
+                            let offer = try await makeOffer(id: id, ice: message.iceServers ?? message.ice.map { [$0] } ?? [])
                             try Task.checkCancellation()
                             try await send(Signal(type: "offer", id: id, sdp: offer), over: socket)
                         } catch {
@@ -289,13 +289,13 @@ final class RemotePreviewPlayer {
         return false
     }
 
-    private func makeOffer(id: String, ice: ICEServer?) async throws -> String {
+    private func makeOffer(id: String, ice: [ICEServer]) async throws -> String {
         for _ in 0..<50 {
             try Task.checkCancellation()
             if (try? await webView.evaluateJavaScript("typeof offerPreview === 'function'")) as? Bool == true {
                 let result = try await webView.callAsyncJavaScript(
                     "return await offerPreview(id, ice);",
-                    arguments: ["id": id, "ice": ice.map { [$0.arguments] } ?? []],
+                    arguments: ["id": id, "ice": ice.map(\.arguments)],
                     in: nil, contentWorld: .page
                 )
                 if let sdp = result as? String { return sdp }
@@ -344,6 +344,7 @@ final class RemotePreviewPlayer {
         var sdp: String? = nil
         var detail: String? = nil
         var ice: ICEServer? = nil
+        var iceServers: [ICEServer]? = nil
         var commandId: String? = nil
         var prompt: String? = nil
         var runId: String? = nil

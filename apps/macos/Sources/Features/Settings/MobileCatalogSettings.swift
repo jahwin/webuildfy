@@ -7,6 +7,10 @@ struct MobileCatalogSettings: View {
     @AppStorage("mobileCatalogSharingEnabled") private var sharingEnabled = false
     @State private var copied = false
     @State private var storageError: String?
+    @State private var iceJSON = "[]"
+    @State private var iceStatus: String?
+    @State private var showICE = false
+    @State private var iceLoaded = false
 
     private var databaseURL: URL? {
         guard case .ready(let path) = appState.databaseStatus else { return nil }
@@ -62,11 +66,29 @@ struct MobileCatalogSettings: View {
             if let storageError {
                 Text(storageError).font(.caption).foregroundStyle(.red)
             }
+            Divider().padding(.vertical, 4)
+            SettingsSubsectionHeader(title: "Preview STUN and TURN")
+            Text("Enter a JSON list of ICE servers. Save [] to use a direct connection. Changes apply the next time a preview opens.")
+                .foregroundStyle(.secondary)
+            if showICE {
+                TextEditor(text: $iceJSON)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(minHeight: 100, maxHeight: 180)
+                    .accessibilityLabel("ICE server JSON")
+            }
+            HStack {
+                Button(showICE ? "Hide Configuration" : "Edit Configuration") { showICE.toggle() }
+                Button("Save Preview Servers", action: saveICE)
+                    .disabled(!showICE || !iceLoaded)
+            }
+            if let iceStatus { Text(iceStatus).font(.caption).foregroundStyle(.secondary) }
         }
         .padding(.top, 16)
         .onChange(of: token) { _, _ in copied = false }
         .task(id: databaseURL) {
-            guard let databaseURL, token.isEmpty else { return }
+            guard let databaseURL else { return }
+            loadICE(databaseURL)
+            guard token.isEmpty else { return }
             do {
                 appState.mobileCatalogPairingToken = try SettingsKeyValueStore.readValue(
                     databaseURL: databaseURL, key: AppState.mobilePairingTokenKey
@@ -75,6 +97,45 @@ struct MobileCatalogSettings: View {
             } catch {
                 storageError = "Couldn’t load the saved pairing token."
             }
+        }
+    }
+
+    private func loadICE(_ databaseURL: URL) {
+        iceLoaded = false
+        do {
+            if let saved = try MobilePreviewICEServer.savedJSON(databaseURL: databaseURL) {
+                iceJSON = saved
+            } else {
+                let servers = MobilePreviewICEServer.configuredServers(databaseURL: databaseURL)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                iceJSON = String(decoding: try encoder.encode(servers), as: UTF8.self)
+                if !servers.isEmpty {
+                    try SettingsKeyValueStore.writeValue(
+                        databaseURL: databaseURL, key: MobilePreviewICEServer.settingsKey, value: iceJSON
+                    )
+                }
+            }
+            iceLoaded = true
+            iceStatus = nil
+        } catch {
+            iceStatus = "Couldn’t load or import the preview servers."
+        }
+    }
+
+    private func saveICE() {
+        guard let databaseURL else { return }
+        guard MobilePreviewICEServer.parseList(iceJSON) != nil else {
+            iceStatus = "Enter up to eight valid STUN or TURN servers. TURN requires a username and credential."
+            return
+        }
+        do {
+            try SettingsKeyValueStore.writeValue(
+                databaseURL: databaseURL, key: MobilePreviewICEServer.settingsKey, value: iceJSON
+            )
+            iceStatus = "Saved. Reopen the preview on iPhone to use the new servers."
+        } catch {
+            iceStatus = "Couldn’t save the preview servers."
         }
     }
 

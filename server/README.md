@@ -76,6 +76,12 @@ are on different networks or a firewall blocks direct media, configure a TURN
 server. Set these variables when launching the Mac app. The Mac shares the ICE
 configuration with the paired phone through the signaling connection.
 
+Manage the list in **Mac Settings → General → Preview STUN and TURN**. The
+settings database takes precedence, including an explicitly saved empty list.
+On first opening the settings, the Mac imports existing configuration from
+`STUDIO_WEBRTC_ICE_SERVERS`, `preview-ice.json`, or the single-server variables
+below. Use secure signaling for remote connections.
+
 ```sh
 WEBUILDFY_PREVIEW_ICE_URL='turns:turn.example.com:5349?transport=tcp' \
 WEBUILDFY_PREVIEW_ICE_USERNAME='<TURN username>' \

@@ -16,13 +16,13 @@ final class MobilePreviewEncoder {
         webView.loadHTMLString(Self.page, baseURL: URL(string: "http://localhost"))
     }
 
-    func answer(offer: String, ice: MobilePreviewICEServer?) async throws -> String {
+    func answer(offer: String, ice: [MobilePreviewICEServer]) async throws -> String {
         for _ in 0..<50 {
             try Task.checkCancellation()
             if (try? await webView.evaluateJavaScript("typeof answerPreview === 'function'")) as? Bool == true {
                 let result = try await webView.callAsyncJavaScript(
                     "return await answerPreview(offer, ice);",
-                    arguments: ["offer": offer, "ice": ice.map { [$0.webKitArguments] } ?? []],
+                    arguments: ["offer": offer, "ice": ice.map(\.webKitArguments)],
                     in: nil, contentWorld: .page
                 )
                 if let sdp = result as? String {

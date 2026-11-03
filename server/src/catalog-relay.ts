@@ -203,8 +203,19 @@ export class CatalogRelay implements BeforeApplicationShutdown {
     if (session?.id !== id) return;
     if (role === 'preview-mac' && type === 'ready' && !session.ready) {
       const ice = this.previewIceServer(message.ice);
+      let iceServers: object[] | undefined;
+      if (message.iceServers !== undefined) {
+        if (!Array.isArray(message.iceServers) || message.iceServers.length > 8) {
+          throw new Error('Invalid ICE server list');
+        }
+        iceServers = message.iceServers.map(value => {
+          const server = this.previewIceServer(value);
+          if (!server) throw new Error('Invalid ICE server');
+          return server;
+        });
+      }
       session.ready = true;
-      this.sendSignal(room.previewPhone, { type, id, ice });
+      this.sendSignal(room.previewPhone, { type, id, ice, iceServers });
     } else if (role === 'preview-iphone' && type === 'offer' && session.ready && !session.offerSent &&
         typeof sdp === 'string' && sdp.startsWith('v=0')) {
       session.offerSent = true;

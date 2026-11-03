@@ -7,7 +7,7 @@ final class MobilePreviewConnection {
     struct Request: Equatable {
         let id: String
         let projectId: Int
-        let ice: MobilePreviewICEServer?
+        let ice: [MobilePreviewICEServer]
         var offer: String?
     }
 
@@ -42,8 +42,8 @@ final class MobilePreviewConnection {
                                 try await send(Signal(type: "ended", id: signal.id, detail: "This project is unavailable on the Mac."))
                                 continue
                             }
-                            let ice = MobilePreviewICEServer.fromEnvironment()
-                            try await send(Signal(type: "ready", id: signal.id, ice: ice))
+                            let ice = MobilePreviewICEServer.configuredServers(databaseURL: databaseURL)
+                            try await send(Signal(type: "ready", id: signal.id, ice: ice.first, iceServers: ice))
                             try Task.checkCancellation()
                             handledCommands.removeAll()
                             request = Request(id: signal.id, projectId: projectId, ice: ice)
@@ -228,6 +228,7 @@ final class MobilePreviewConnection {
         var sdp: String? = nil
         var detail: String? = nil
         var ice: MobilePreviewICEServer? = nil
+        var iceServers: [MobilePreviewICEServer]? = nil
         var commandId: String? = nil
         var prompt: String? = nil
         var runId: String? = nil
@@ -241,6 +242,41 @@ struct MobilePreviewICEServer: Codable, Equatable {
     let urls: String
     var username: String?
     var credential: String?
+
+    static let settingsKey = "mobile_preview_ice_servers"
+
+    static func parseList(_ json: String) -> [Self]? {
+        guard let servers = try? JSONDecoder().decode([Self].self, from: Data(json.utf8)),
+              servers.count <= 8, servers.allSatisfy({ $0.isValid }) else { return nil }
+        return servers
+    }
+
+    static func savedJSON(databaseURL: URL) throws -> String? {
+        try SettingsKeyValueStore.readValue(databaseURL: databaseURL, key: settingsKey)
+    }
+
+    static func configuredServers(databaseURL: URL) -> [Self] {
+        if let saved = try? savedJSON(databaseURL: databaseURL), let servers = parseList(saved) {
+            return servers
+        }
+        let environment = ProcessInfo.processInfo.environment
+        let file = DatabasePaths.applicationSupportDirectory.appendingPathComponent("preview-ice.json")
+        if let json = environment["STUDIO_WEBRTC_ICE_SERVERS"] ?? (try? String(contentsOf: file, encoding: .utf8)),
+           let servers = parseList(json) {
+            return servers
+        }
+        return fromEnvironment().map { [$0] } ?? []
+    }
+
+    private var isValid: Bool {
+        guard urls.utf8.count <= 512,
+              urls.range(of: #"^(stuns?|turns?):\S+$"#, options: .regularExpression) != nil else { return false }
+        if urls.hasPrefix("turn") {
+            guard let username, let credential else { return false }
+            return (1...256).contains(username.utf8.count) && (1...512).contains(credential.utf8.count)
+        }
+        return true
+    }
 
     static func fromEnvironment() -> Self? {
         let environment = ProcessInfo.processInfo.environment
