@@ -309,6 +309,10 @@ struct SettingsPageView: View {
         }
     }
 
+    private var codingFullAccess: Bool {
+        viewModel.credentialBucket(AiSettingsCredentialKeys.coding)[AiSettingsCredentialKeys.codingFullAccess] == "true"
+    }
+
     private var codingRuntime: CursorRuntime {
         CursorRuntime.normalized(viewModel.credentials[AiSettingsCredentialKeys.coding]?[AiSettingsCredentialKeys.cursorRuntime])
     }
@@ -386,8 +390,8 @@ struct SettingsPageView: View {
                         )) {
                             Text("Write within workspace").tag("workspace-write")
                             Text("Read only").tag("read-only")
-                        }.labelsHidden().pickerStyle(.menu).frame(maxWidth: 320, alignment: .leading)
-                        Text("Codex requests approval for additional access through the task’s existing approval cards. Network access is restricted by default.")
+                        }.disabled(codingFullAccess).labelsHidden().pickerStyle(.menu).frame(maxWidth: 320, alignment: .leading)
+                        Text("With Full Access off, Codex requests approval for additional access through the task’s existing approval cards. Network access is restricted by default.")
                             .font(.system(size: 11)).foregroundStyle(Color.white.opacity(0.55))
                     }
                 }
@@ -395,7 +399,21 @@ struct SettingsPageView: View {
                 credentialFieldsSection(bucket: AiSettingsCredentialKeys.coding, fields: AiSettingsSchema.codingAgentFields.filter { $0.key != "cursorAgentModel" })
                 codingModelPicker
             }
-            if codingRuntime == .rust {
+            SettingsFieldRow(label: "Permissions") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Enable Full Access", isOn: Binding(
+                        get: { codingFullAccess },
+                        set: {
+                            viewModel.updateCredential(bucket: AiSettingsCredentialKeys.coding,
+                                                       field: AiSettingsCredentialKeys.codingFullAccess,
+                                                       value: $0 ? "true" : "false")
+                        }
+                    ))
+                    Text("Coding tasks can run commands, access files and the network, and use preview tools without approval. This applies to tasks started from your Mac or paired iPhone.")
+                        .font(.system(size: 11)).foregroundStyle(Color.white.opacity(0.55))
+                }
+            }
+            if codingRuntime == .rust && !codingFullAccess {
                 SettingsFieldRow(label: "Interaction prompts") {
                     VStack(alignment: .leading, spacing: 4) {
                         Picker("", selection: Binding(

@@ -13,9 +13,10 @@ pub enum SandboxMode {
     #[default]
     #[serde(rename = "workspace-write")]
     WorkspaceWrite,
+    #[serde(rename = "danger-full-access")]
+    FullAccess,
 }
 
-/// Deliberately exposes only sandboxed execution with user approvals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexConfig {
     pub executable: PathBuf,
@@ -67,11 +68,18 @@ impl CodexConfig {
         Ok(())
     }
 
+    pub(crate) fn approval_policy(&self) -> &'static str {
+        match self.sandbox {
+            SandboxMode::FullAccess => "never",
+            SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite => "on-request",
+        }
+    }
+
     pub(crate) fn thread_params(&self, workspace: &str, roots: &[String]) -> Value {
         let mut params = json!({
             "cwd": workspace,
-            "approvalPolicy": "on-request",
-            "sandbox": match self.sandbox { SandboxMode::ReadOnly => "read-only", SandboxMode::WorkspaceWrite => "workspace-write" },
+            "approvalPolicy": self.approval_policy(),
+            "sandbox": match self.sandbox { SandboxMode::ReadOnly => "read-only", SandboxMode::WorkspaceWrite => "workspace-write", SandboxMode::FullAccess => "danger-full-access" },
             "config": {
                 "sandbox_workspace_write.writable_roots": roots,
                 "sandbox_workspace_write.network_access": false,
@@ -87,6 +95,7 @@ impl CodexConfig {
 
     pub(crate) fn sandbox_policy(&self, roots: &[String]) -> Value {
         match self.sandbox {
+            SandboxMode::FullAccess => json!({"type":"dangerFullAccess"}),
             SandboxMode::ReadOnly => json!({"type":"readOnly", "networkAccess":false}),
             SandboxMode::WorkspaceWrite => json!({"type":"workspaceWrite", "writableRoots":roots,
                 "networkAccess":false, "excludeTmpdirEnvVar":true, "excludeSlashTmp":true}),
@@ -107,4 +116,21 @@ fn locate_executable() -> PathBuf {
         }
     }
     PathBuf::from("codex")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_access_disables_approval_and_sandbox_at_thread_and_turn_scope() {
+        let config = CodexConfig {
+            sandbox: SandboxMode::FullAccess,
+            ..CodexConfig::default()
+        };
+        let thread = config.thread_params("/workspace", &[]);
+        assert_eq!(thread["sandbox"], "danger-full-access");
+        assert_eq!(thread["approvalPolicy"], "never");
+        assert_eq!(config.sandbox_policy(&[]), json!({"type":"dangerFullAccess"}));
+    }
 }

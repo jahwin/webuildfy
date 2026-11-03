@@ -229,14 +229,17 @@ export class CatalogRelay implements BeforeApplicationShutdown {
     } else if (role === 'preview-mac' && type === 'frame' && session.answerSent) {
       this.sendSignal(room.previewPhone, { type, id });
     } else if (role === 'preview-iphone' && session.ready &&
-        (type === 'coding-send' || type === 'coding-stop' || type === 'project-close')) {
-      const { commandId, prompt, runId } = message;
+        (type === 'coding-send' || type === 'coding-stop' || type === 'coding-approval' || type === 'project-close')) {
+      const { commandId, prompt, runId, approvalId, decision } = message;
       if (!this.isCommandId(commandId)) throw new Error('Invalid coding command ID');
       if (type === 'coding-send' && typeof prompt === 'string' && prompt.trim() &&
           Buffer.byteLength(prompt) <= 16 * 1024) {
         this.sendSignal(room.previewMac, { type, id, commandId, prompt });
       } else if (type === 'coding-stop' && typeof runId === 'string' && runId.length > 0 && runId.length <= 256) {
         this.sendSignal(room.previewMac, { type, id, commandId, runId });
+      } else if (type === 'coding-approval' && this.isCommandId(approvalId) &&
+          (decision === 'approve' || decision === 'decline')) {
+        this.sendSignal(room.previewMac, { type, id, commandId, approvalId, decision });
       } else if (type === 'project-close') {
         this.sendSignal(room.previewMac, { type, id, commandId });
       } else {

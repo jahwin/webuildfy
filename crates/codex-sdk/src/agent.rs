@@ -331,7 +331,7 @@ impl CodexSession {
                 .map(|path| json!({"type":"localImage", "path":path})),
         );
         let mut params = json!({"threadId":self.id(), "input":input, "cwd":self.workspace(),
-            "approvalPolicy":"on-request", "sandboxPolicy":config.sandbox_policy(&self.inner.roots)});
+            "approvalPolicy":config.approval_policy(), "sandboxPolicy":config.sandbox_policy(&self.inner.roots)});
         if let Some(model) = &config.model {
             params["model"] = json!(model);
         }

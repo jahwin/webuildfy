@@ -31,6 +31,14 @@ struct MobileCodingState: Codable, Equatable {
         let speak: Bool
     }
 
+    struct Approval: Codable, Equatable {
+        let id: UUID
+        let summary: String?
+        let canApprove: Bool
+        let summaryUnavailable: Bool
+    }
+
+    let approvals: [Approval]
     let voiceCues: [VoiceCue]
     let actionFeedback: ActionFeedback?
     let canSend: Bool
@@ -41,6 +49,16 @@ struct MobileCodingState: Codable, Equatable {
 
     @MainActor
     init(workspace: ProjectWorkspaceViewModel) {
+        approvals = workspace.codingInteractions.filter(\.isApproval).prefix(8).map { request in
+            let summary: String?
+            if case .ready(let text) = request.approvalSummary {
+                summary = Self.bounded(text, bytes: 1024)
+            } else {
+                summary = nil
+            }
+            return Approval(id: request.summaryRevision, summary: summary, canApprove: request.canApprove,
+                            summaryUnavailable: request.approvalSummary == .unavailable)
+        }
         voiceCues = workspace.mobileVoiceCues
         actionFeedback = workspace.mobileActionFeedback
         canSend = Self.canSend(workspace)

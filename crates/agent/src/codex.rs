@@ -41,7 +41,8 @@ fn configuration(credentials: &Value) -> Result<CodexConfig, String> {
     config.sandbox = match text_field(credentials, "codexSandbox").as_str() {
         "" | "workspace-write" => SandboxMode::WorkspaceWrite,
         "read-only" => SandboxMode::ReadOnly,
-        _ => return Err("Choose read-only or workspace-write for the Codex sandbox.".into()),
+        "danger-full-access" if text_field(credentials, "fullAccess") == "true" => SandboxMode::FullAccess,
+        _ => return Err("Choose read-only, workspace-write, or explicitly enable Full Access.".into()),
     };
     let timeout = text_field(credentials, "codexTimeoutSeconds");
     if !timeout.is_empty() {

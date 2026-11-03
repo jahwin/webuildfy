@@ -58,7 +58,7 @@ final class MobilePreviewConnection {
                             }
                         case "ended":
                             if request?.id == signal.id { request = nil }
-                        case "coding-send", "coding-stop", "project-close", "voice-request":
+                        case "coding-send", "coding-stop", "coding-approval", "project-close", "voice-request":
                             guard request?.id == signal.id, let commandId = signal.commandId,
                                   handledCommands.count < 512, handledCommands.insert(commandId).inserted else { continue }
                             Task {
@@ -192,6 +192,12 @@ final class MobilePreviewConnection {
                 } else {
                     reply.detail = "The coding agent is busy. Wait for the current task to finish or stop it."
                 }
+            case "coding-approval":
+                if let approvalId = signal.approvalId, let decision = signal.decision,
+                   decision == "approve" || decision == "decline" {
+                    reply.ok = await workspace.decideCodingApproval(revision: approvalId, approved: decision == "approve")
+                }
+                if reply.ok != true { reply.detail = "This approval is no longer available or could not be answered." }
             case "coding-stop":
                 if let runId = signal.runId {
                     let result = await workspace.stopMobileCodingRun(runId)
@@ -232,6 +238,8 @@ final class MobilePreviewConnection {
         var commandId: String? = nil
         var prompt: String? = nil
         var runId: String? = nil
+        var approvalId: UUID? = nil
+        var decision: String? = nil
         var ok: Bool? = nil
         var coding: MobileCodingState? = nil
         var box: String? = nil

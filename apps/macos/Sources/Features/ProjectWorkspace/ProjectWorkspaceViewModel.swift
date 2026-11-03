@@ -2700,19 +2700,32 @@ final class ProjectWorkspaceViewModel {
         }
     }
 
-    func respondToCodingInteraction(_ request: CodingAgentInteraction, approved: Bool, answers: [[String: Any]]) async {
+    private var respondingToCodingInteractions: Set<CodingAgentInteraction.Key> = []
+
+    func decideCodingApproval(revision: UUID, approved: Bool) async -> Bool {
+        guard let request = codingInteractions.first(where: { $0.isApproval && $0.summaryRevision == revision }) else {
+            return false
+        }
+        return await respondToCodingInteraction(request, approved: approved, answers: [])
+    }
+
+    @discardableResult
+    func respondToCodingInteraction(_ request: CodingAgentInteraction, approved: Bool, answers: [[String: Any]]) async -> Bool {
         guard let current = codingInteractions.first(where: { $0.key == request.key }),
               current.summaryRevision == request.summaryRevision,
-              !approved || current.canApprove else { return }
+              !approved || current.canApprove,
+              respondingToCodingInteractions.insert(request.key).inserted else { return false }
+        defer { respondingToCodingInteractions.remove(request.key) }
         if let continuation = previewApprovals.removeValue(forKey: request.key) {
             removeCodingInteractions { $0.key == request.key }
             continuation.resume(returning: approved)
-            return
+            return true
         }
-        guard let project else { return }
+        guard let project else { return false }
         let result = await CodingAgentClient.shared.respondToInteraction(projectId: project.id, requestId: request.id, response: ["approved": approved, "answers": answers])
         if result.ok { removeCodingInteractions { $0.key == request.key && $0.summaryRevision == request.summaryRevision } }
         else { codingAgentError = result.error ?? "Could not send your answer." }
+        return result.ok
     }
 
     func receiveCodingInteraction(_ request: CodingAgentInteraction) {
@@ -2765,6 +2778,7 @@ final class ProjectWorkspaceViewModel {
         let raw: [String: Any] = ["id": "preview-\(UUID().uuidString)", "kind": "tool", "payload": details]
         guard let request = CodingAgentInteraction.parse(raw, runId: runId),
               codingRuns.contains(where: { $0.runId == runId && $0.status == "working" }), !isEndingSession else { return false }
+        if codingCredentials()["fullAccess"] == "true" { return true }
         return await withCheckedContinuation { continuation in
             previewApprovals[request.key] = continuation
             receiveCodingInteraction(request)

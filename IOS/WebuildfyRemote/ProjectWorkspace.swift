@@ -21,6 +21,7 @@ struct ProjectWorkspace: View {
         return PreviewTask(connection: previewConnection, projectId: project.id, retry: previewRetry)
     }
 
+    @State private var showsApprovals = false
     @State private var draft = ""
     @State private var confirmsClose = false
     @State private var showsFullscreenPreview = false
@@ -40,6 +41,16 @@ struct ProjectWorkspace: View {
                 let width = max(0, geometry.size.width - 24)
                 preview
                     .frame(height: min(width * 9 / 16 + 45, geometry.size.height * 0.48))
+                if player.codingConnected, let approvals = player.codingState?.approvals, !approvals.isEmpty {
+                    Button {
+                        showsApprovals = true
+                    } label: {
+                        Label("Review coding approvals (\(approvals.count))", systemImage: "exclamationmark.shield")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                }
                 AgentProgress(
                     run: player.codingState?.run ?? project.sampleAgentRun,
                     lastResult: player.codingState?.lastResult ?? project.lastCodingResult,
@@ -70,6 +81,41 @@ struct ProjectWorkspace: View {
                 }
                 .accessibilityLabel("Close Project")
                 .disabled(!player.codingConnected || player.commandPending)
+            }
+        }
+        .sheet(isPresented: $showsApprovals) {
+            NavigationStack {
+                List {
+                    let approvals = player.codingConnected ? (player.codingState?.approvals ?? []) : []
+                    if approvals.isEmpty {
+                        Text(player.codingConnected ? "No pending approvals." : "Waiting for the Mac to reconnect.")
+                    }
+                    ForEach(approvals) { approval in
+                        Section("Coding request") {
+                            Text(approval.summary ?? (approval.summaryUnavailable
+                                 ? "The Mac couldn’t explain this request. You can decline it or retry the explanation on the Mac."
+                                 : "The Mac is preparing an explanation."))
+                            HStack {
+                                Button("Decline", role: .destructive) {
+                                    Task { await player.decideApproval(approval, decision: "decline") }
+                                }
+                                Spacer()
+                                Button("Approve") {
+                                    Task { await player.decideApproval(approval, decision: "approve") }
+                                }
+                                .disabled(!approval.canApprove)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(player.commandPending)
+                        }
+                    }
+                    if let error = player.commandError {
+                        Text(error).foregroundStyle(.secondary)
+                    }
+                }
+                .navigationTitle("Coding Approvals")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("Done") { showsApprovals = false } }
             }
         }
         .confirmationDialog("Close project on the Mac?", isPresented: $confirmsClose, titleVisibility: .visible) {

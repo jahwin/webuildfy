@@ -30,7 +30,12 @@ final class MobileVoiceSession {
         if let action = current.actionFeedback, action.id != previous.actionFeedback?.id {
             milestones.append("Project action: \(action.text)")
         }
-        if current.needsAttention && !previous.needsAttention {
+        let previousApprovals = Set((previous.approvals ?? []).filter(\.canApprove).map(\.id))
+        let newApprovals = (current.approvals ?? []).filter { $0.canApprove && !previousApprovals.contains($0.id) }
+        if !newApprovals.isEmpty {
+            milestones.append("Coding work is waiting for a decision. Explain the pending approval data and ask whether to approve or decline. Pending summaries: " +
+                newApprovals.compactMap(\.summary).joined(separator: " "))
+        } else if current.needsAttention && !previous.needsAttention && (current.approvals ?? []).isEmpty {
             milestones.append("The coding agent is waiting for a response on the Mac.")
         }
         if current.voiceCues == nil, let result = current.lastResult, result != previous.lastResult,

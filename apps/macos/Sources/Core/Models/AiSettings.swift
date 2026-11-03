@@ -156,6 +156,7 @@ enum AiSettingsCredentialKeys {
     static let codexExecutable = "codexExecutable"
     static let codexModel = "codexModel"
     static let codexEffort = "codexEffort"
+    static let codingFullAccess = "codingFullAccess"
     static let codexSandbox = "codexSandbox"
     static let codexTimeoutSeconds = "codexTimeoutSeconds"
 }
@@ -275,19 +276,23 @@ enum AiSettingsSchema {
 
     static func codingCredentials(_ coding: [String: String], text: [String: String] = [:]) -> [String: String] {
         let runtime = CursorRuntime.normalized(coding[AiSettingsCredentialKeys.cursorRuntime])
+        let fullAccess = coding[AiSettingsCredentialKeys.codingFullAccess] == "true"
         let outside = coding[AiSettingsCredentialKeys.cursorOutsideCommands]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // The Cursor SDK uses the default blocklist for a blank value. A comma represents an empty list.
+        let outsideCommands = fullAccess ? "," : (outside.isEmpty ? "rm, mkdir" : outside)
         return [
             "runtime": runtime.rawValue,
             "apiKey": runtime == .codex ? "" : (coding["cursorApiKey"] ?? ""),
             "model": coding["cursorAgentModel"] ?? "",
             "modelParameters": coding["cursorAgentModelParameters"] ?? "",
-            "interactionPolicy": runtime == .rust ? normalizedCursorInteractionPolicy(coding[AiSettingsCredentialKeys.cursorInteractionPolicy]).rawValue : "approve",
-            "webFetch": runtime == .rust ? normalizedCursorWebFetch(coding[AiSettingsCredentialKeys.cursorWebFetch]).rawValue : "allow",
-            "outsideCommands": runtime == .rust ? (outside.isEmpty ? "rm, mkdir" : outside) : "",
+            "fullAccess": fullAccess ? "true" : "false",
+            "interactionPolicy": runtime == .rust && !fullAccess ? normalizedCursorInteractionPolicy(coding[AiSettingsCredentialKeys.cursorInteractionPolicy]).rawValue : "approve",
+            "webFetch": runtime == .rust && !fullAccess ? normalizedCursorWebFetch(coding[AiSettingsCredentialKeys.cursorWebFetch]).rawValue : "allow",
+            "outsideCommands": runtime == .rust ? outsideCommands : "",
             "codexExecutable": coding[AiSettingsCredentialKeys.codexExecutable] ?? "",
             "codexModel": coding[AiSettingsCredentialKeys.codexModel] ?? "",
             "codexEffort": coding[AiSettingsCredentialKeys.codexEffort] ?? "",
-            "codexSandbox": coding[AiSettingsCredentialKeys.codexSandbox] ?? "workspace-write",
+            "codexSandbox": fullAccess ? "danger-full-access" : (coding[AiSettingsCredentialKeys.codexSandbox] ?? "workspace-write"),
             "codexTimeoutSeconds": coding[AiSettingsCredentialKeys.codexTimeoutSeconds] ?? "",
             "textApiKey": text["openaiTextApiKey"] ?? "",
             "textBaseUrl": text["openaiTextBaseUrl"] ?? "",

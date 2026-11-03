@@ -20,6 +20,14 @@ struct RemoteCodingState: Decodable {
         let speak: Bool
     }
 
+    struct Approval: Decodable, Identifiable, Equatable {
+        let id: UUID
+        let summary: String?
+        let canApprove: Bool
+        let summaryUnavailable: Bool
+    }
+
+    let approvals: [Approval]?
     let voiceCues: [VoiceCue]?
     let actionFeedback: ActionFeedback?
     let canSend: Bool
@@ -255,8 +263,13 @@ final class RemotePreviewPlayer {
         throw MobileVoiceError("The Mac didn’t confirm the voice request. Check its connection and pairing.")
     }
 
+    func decideApproval(_ approval: RemoteCodingState.Approval, decision: String) async {
+        _ = await sendCodingCommand(type: "coding-approval", approvalId: approval.id, decision: decision)
+    }
+
     private func sendCodingCommand(
-        type: String, prompt: String? = nil, runId: String? = nil, timeout: Duration = .seconds(30)
+        type: String, prompt: String? = nil, runId: String? = nil,
+        approvalId: UUID? = nil, decision: String? = nil, timeout: Duration = .seconds(30)
     ) async -> Bool {
         guard codingConnected, !commandPending, let id = sessionId, let socket = activeSocket else { return false }
         let commandId = UUID().uuidString
@@ -270,7 +283,8 @@ final class RemotePreviewPlayer {
             commandReply = nil
         }
         do {
-            try await send(Signal(type: type, id: id, commandId: commandId, prompt: prompt, runId: runId), over: socket)
+            try await send(Signal(type: type, id: id, commandId: commandId, prompt: prompt, runId: runId,
+                                  approvalId: approvalId, decision: decision), over: socket)
             let clock = ContinuousClock()
             let deadline = clock.now + timeout
             while clock.now < deadline {
@@ -313,6 +327,8 @@ final class RemotePreviewPlayer {
         message["commandId"] = signal.commandId
         message["prompt"] = signal.prompt
         message["runId"] = signal.runId
+        message["approvalId"] = signal.approvalId?.uuidString
+        message["decision"] = signal.decision
         message["box"] = signal.box
         let data = try JSONEncoder().encode(message)
         try await socket.send(.string(String(decoding: data, as: UTF8.self)))
@@ -348,6 +364,8 @@ final class RemotePreviewPlayer {
         var commandId: String? = nil
         var prompt: String? = nil
         var runId: String? = nil
+        var approvalId: UUID? = nil
+        var decision: String? = nil
         var ok: Bool? = nil
         var coding: RemoteCodingState? = nil
         var box: String? = nil
