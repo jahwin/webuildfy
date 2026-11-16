@@ -104,6 +104,28 @@ fn auth_status_distinguishes_signed_out_chatgpt_and_api_key() {
 }
 
 #[tokio::test]
+async fn custom_provider_starts_and_resumes_threads_without_chatgpt_auth() {
+    let (mut agent, server) = mock(|r| match r["method"].as_str().unwrap_or("") {
+        "thread/start" | "thread/resume" => {
+            assert_eq!(r["params"]["modelProvider"], "webuildfy_custom");
+            assert_eq!(r["params"]["model"], "provider-model");
+            vec![response(&r, json!({"thread":{"id":"custom-thread","cwd":workspace()}}))]
+        }
+        "thread/read" => vec![response(&r, json!({"thread":{"id":"custom-thread","cwd":workspace()}}))],
+        method => panic!("Unexpected method {method}"),
+    });
+    agent.config.model = Some("provider-model".into());
+    agent.config.custom_provider = Some(crate::CodexCustomProvider {
+        base_url: "https://provider.example/v1".into(),
+        api_key: "test-key".into(),
+    });
+    let session = agent.create_session(workspace(), &[]).await.unwrap();
+    let resumed = agent.resume_session(session.id(), workspace(), &[]).await.unwrap();
+    assert_eq!(resumed.id(), session.id());
+    server.abort();
+}
+
+#[tokio::test]
 async fn managed_login_notifications_logout_and_reauthentication() {
     let signed_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let state = signed_in.clone();

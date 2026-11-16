@@ -22,6 +22,7 @@ enum SQLiteDatabaseBootstrap {
         try exec(DatabaseMigrations.v7ProjectSkills, on: database)
         try applyV8ProjectIcons(on: database)
         try applyV9ProjectIconDeepScan(on: database)
+        try exec(DatabaseMigrations.v10ProjectMemory, on: database)
     }
 
     private static func applyV9ProjectIconDeepScan(on database: OpaquePointer?) throws {

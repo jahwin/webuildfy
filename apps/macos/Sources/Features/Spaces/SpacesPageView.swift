@@ -24,16 +24,7 @@ struct SpacesPageView: View {
     var body: some View {
         ZStack {
             HStack(alignment: .top, spacing: 0) {
-                AppSidebarView(activeItem: .spaces) { item in
-                    switch item {
-                    case .projects:
-                        appState.navigate(to: .starter)
-                    case .spaces:
-                        break
-                    case .settings:
-                        appState.navigate(to: .settings)
-                    }
-                } footer: {
+                AppSidebarView(activeItem: .spaces) {
                     SpacesSidebarCreateButton(isCreating: viewModel.isCreating) {
                         isCreateDialogOpen = true
                     }

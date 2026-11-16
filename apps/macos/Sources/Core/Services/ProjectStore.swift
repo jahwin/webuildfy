@@ -72,7 +72,7 @@ enum ProjectStore {
     }
 
     static func delete(databaseURL: URL, projectId: Int) throws {
-        try withTransaction(databaseURL) { database in
+        try withTransaction(databaseURL, foreignKeys: true) { database in
             try runUpdate(
                 database: database,
                 sql: "DELETE FROM projects WHERE id = ?;",
@@ -418,9 +418,13 @@ enum ProjectStore {
 
     private static func withTransaction<T>(
         _ databaseURL: URL,
+        foreignKeys: Bool = false,
         _ work: (OpaquePointer) throws -> T
     ) throws -> T {
         try withDatabase(databaseURL) { database in
+            if foreignKeys, sqlite3_exec(database, "PRAGMA foreign_keys = ON;", nil, nil, nil) != SQLITE_OK {
+                throw ProjectStoreError.queryFailed(SQLiteHelpers.message(for: database))
+            }
             guard sqlite3_exec(database, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
                 throw ProjectStoreError.queryFailed(SQLiteHelpers.message(for: database))
             }

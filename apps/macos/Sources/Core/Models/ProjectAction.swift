@@ -33,6 +33,14 @@ struct ProjectActionsCommandResult: Sendable {
     var logs: String?
     var logsRunning: Bool = false
     var stoppedCount: Int = 0
+    /// Per-action open/close hook failures reported by the actions host.
+    var hookFailures: [ProjectActionHookFailure] = []
+}
+
+struct ProjectActionHookFailure: Sendable, Equatable {
+    let actionId: Int?
+    let name: String
+    let message: String
 }
 
 enum ProjectActionsLaunchError: LocalizedError {

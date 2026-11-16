@@ -12,17 +12,8 @@ struct SettingsPageView: View {
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
             if showsAppSidebar {
-                AppSidebarView(activeItem: .settings) { item in
-                    switch item {
-                    case .projects:
-                        appState.navigate(to: .starter)
-                    case .spaces:
-                        appState.navigate(to: .spaces)
-                    case .settings:
-                        break
-                    }
-                } footer: {
-                    Color.clear.frame(height: 1)
+                AppSidebarView(activeItem: .settings) {
+                    EmptyView()
                 }
             }
 
@@ -317,6 +308,10 @@ struct SettingsPageView: View {
         CursorRuntime.normalized(viewModel.credentials[AiSettingsCredentialKeys.coding]?[AiSettingsCredentialKeys.cursorRuntime])
     }
 
+    private var usesCustomCodexProvider: Bool {
+        viewModel.credentialBucket(AiSettingsCredentialKeys.coding)[AiSettingsCredentialKeys.codexProvider] == "custom"
+    }
+
     @MainActor
     private func refreshRuntimeInfo() async {
         let result = await CodingAgentClient.shared.runtimeInfo()
@@ -370,8 +365,24 @@ struct SettingsPageView: View {
                 .task(id: codingRuntime) { await refreshRuntimeInfo() }
             }
             if codingRuntime == .codex {
-                SettingsCodexAccountSection(credentials: AiSettingsSchema.codingCredentials(viewModel.credentialBucket(AiSettingsCredentialKeys.coding)))
-                codingModelPicker
+                SettingsFieldRow(label: "Codex provider") {
+                    Picker("", selection: Binding(
+                        get: { usesCustomCodexProvider },
+                        set: {
+                            viewModel.updateCredential(bucket: AiSettingsCredentialKeys.coding,
+                                field: AiSettingsCredentialKeys.codexProvider, value: $0 ? "custom" : "chatgpt")
+                        }
+                    )) {
+                        Text("ChatGPT account").tag(false)
+                        Text("Custom API provider").tag(true)
+                    }.labelsHidden().pickerStyle(.menu).frame(maxWidth: 320, alignment: .leading)
+                }
+                if usesCustomCodexProvider {
+                    credentialFieldsSection(bucket: AiSettingsCredentialKeys.coding, fields: AiSettingsSchema.codexCustomFields)
+                } else {
+                    SettingsCodexAccountSection(credentials: AiSettingsSchema.codingCredentials(viewModel.credentialBucket(AiSettingsCredentialKeys.coding)))
+                    codingModelPicker
+                }
                 credentialFieldsSection(bucket: AiSettingsCredentialKeys.coding, fields: AiSettingsSchema.codexFields.filter { $0.key != AiSettingsCredentialKeys.codexModel })
                 SettingsFieldRow(label: "Reasoning effort") {
                     Picker("", selection: credentialBinding(bucket: AiSettingsCredentialKeys.coding, field: AiSettingsCredentialKeys.codexEffort)) {
@@ -507,6 +518,9 @@ struct SettingsPageView: View {
                             placeholder: field.placeholder ?? "",
                             isSecure: field.isSecure
                         )
+                        if field.key == AiSettingsCredentialKeys.codexCustomApiKey, viewModel.codexCustomKeyConfigured {
+                            Text("API key saved").font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
                         if let help = field.help {
                             Text(help)
                                 .font(.system(size: 11))

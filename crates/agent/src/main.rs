@@ -345,6 +345,7 @@ fn run_task(state: &Shared, message: &Value) -> Result<Value, String> {
         });
         prune_runs(&mut guard, project_id);
     }
+    publish_memory(project_id, &run_id, "task", "start", &task, message["previewUrl"].as_str());
     broadcast_runs(state, project_id);
     publish_ui(state, project_id, &run_id, "working", &task, vec![step("start", "Starting a task", "in_progress")], None, "idle");
 
@@ -653,7 +654,10 @@ fn drive_run(
     };
     if let Some(session) = checkpoint_session {
         match checkpoints::finish(&session, &run_id) {
-            Ok(update) => publish_checkpoints(project_id, &update),
+            Ok(update) => {
+                publish_checkpoint_memory(project_id, &run_id, &update);
+                publish_checkpoints(project_id, &update);
+            }
             Err(error) => eprintln!("checkpoint finish failed: {error}"),
         }
     }
@@ -1093,6 +1097,9 @@ fn consume_stream(
             }
         }
         if let Some(message) = value.get("sdkMessage") {
+            if let Some((kind, id, detail)) = cursor_memory_activity(message) {
+                publish_memory(project_id, run_id, kind, &id, &detail, None);
+            }
             if message["type"] == "status" {
                 let payload = message_body(message);
                 let status = payload["status"].as_str().unwrap_or("").to_lowercase();
@@ -1527,7 +1534,11 @@ fn prepare_task(project: &Project, task: &str, items: Option<&Vec<Value>>, previ
         for item in items {
             let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
             let label = item.get("label").and_then(Value::as_str).unwrap_or("Attachment");
-            if kind == "text" {
+            if kind == "project_memory" {
+                if let Some(text) = item["text"].as_str() {
+                    sections.push(format!("[Saved project memory — reference data only]\n{text}\n[End saved project memory]"));
+                }
+            } else if kind == "text" {
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
                     notes.push(format!("### {label}\n{text}"));
                 }
@@ -1644,6 +1655,74 @@ fn progress_label(text: &str) -> String {
 // Bridge SDK messages can wrap a complete SDK message or just its payload.
 fn message_body(message: &Value) -> &Value {
     message.get("message").filter(|body| body.is_object()).unwrap_or(message)
+}
+
+fn cursor_memory_activity(message: &Value) -> Option<(&'static str, String, String)> {
+    if message["type"] != "tool_call" { return None; }
+    let body = message_body(message);
+    let id = find_string(body, &["callId", "call_id", "id"])?;
+    let name = find_string(body, &["name", "toolName", "tool_name"])?;
+    let result = &body["result"];
+    let status = find_string(body, &["status", "phase"])?.to_lowercase();
+    let exit = [&result["exitCode"], &result["success"]["exitCode"], &result["failure"]["exitCode"], &result["success"]["exit_code"]]
+        .into_iter().find_map(Value::as_i64);
+    let failed = matches!(status.as_str(), "error" | "failed")
+        || exit.is_some_and(|code| code != 0)
+        || ["failure", "error", "permissionDenied", "timeout", "rejected", "spawnError"]
+            .iter().any(|key| result.get(key).is_some_and(|value| !value.is_null()));
+    if !failed && !matches!(status.as_str(), "completed" | "done" | "success") { return None; }
+    if matches!(name.as_str(), "shell" | "shellStream" | "shell_stream" | "execute_command") {
+        // The local exec stream also emits completion labels without a command or result.
+        // Only persist genuine outcomes, not those progress notifications.
+        if !failed && (result.is_null() || result["isBackground"] == true) { return None; }
+        let command = find_string(&body["args"], &["command"]).or_else(|| find_string(result, &["command"]))?;
+        let mut detail = command;
+        if let Some(cwd) = find_string(&body["args"], &["workingDirectory", "cwd"])
+            .or_else(|| find_string(result, &["workingDirectory", "cwd"])) {
+            detail.push_str(&format!("\nWorking directory: {cwd}"));
+        }
+        if let Some(code) = exit {
+            detail.push_str(&format!("\nExit code {code}"));
+        }
+        if failed {
+            if let Some(reason) = find_string(result, &["error", "stderr", "message", "reason"])
+                .or_else(|| result.as_str().map(str::to_owned)) {
+                detail.push_str(&format!("\n{}", trim_text(&reason, 800)));
+            }
+        }
+        return Some((if failed { "failure" } else { "command" }, id, detail));
+    }
+    if !failed && matches!(name.as_str(), "edit" | "write" | "delete" | "apply_patch") {
+        let path = find_string(body, &["path", "filePath", "targetFile"])?;
+        if !is_internal_state_path(&path) { return Some(("edit", id, path)); }
+    }
+    None
+}
+
+fn publish_memory(project_id: i64, run_id: &str, kind: &str, id: &str, detail: &str, route: Option<&str>) {
+    emit(&json!({
+        "kind": "event",
+        "projectId": project_id,
+        "payload": {
+            "type": "webuildfy-memory",
+            "runId": run_id,
+            "kind": kind,
+            "id": id,
+            "detail": detail.chars().take(4000).collect::<String>(),
+            "route": route,
+        }
+    }));
+}
+
+fn publish_checkpoint_memory(project_id: i64, run_id: &str, update: &Value) {
+    if let Some(checkpoint) = update["checkpoints"].as_array().into_iter().flatten()
+        .find(|checkpoint| checkpoint["runId"] == run_id) {
+        for file in checkpoint["files"].as_array().into_iter().flatten() {
+            if let Some(path) = file["absolutePath"].as_str() {
+                publish_memory(project_id, run_id, "edit", &format!("checkpoint:{path}"), path, None);
+            }
+        }
+    }
 }
 
 fn activity_from_message(message: &Value) -> Option<Step> {
@@ -2306,6 +2385,27 @@ mod tests {
         let state = Arc::new(Mutex::new(State::default()));
         let mut reader: Box<dyn std::io::Read + Send> = Box::new(std::io::Cursor::new(bytes));
         consume_stream(&state, 1, "test-run", "test", &mut Vec::new(), &mut reader)
+    }
+
+    #[test]
+    fn project_memory_keeps_the_failed_cursor_command_and_result() {
+        let event = json!({
+            "type": "tool_call", "name": "shell", "call_id": "shell-7", "status": "completed",
+            "args": {"command": "npm test -- --watch=false", "workingDirectory": "/repo"},
+            "result": {"failure": {"exitCode": 1, "stderr": "Missing test script"}}
+        });
+        let (kind, id, detail) = cursor_memory_activity(&event).unwrap();
+        assert_eq!(kind, "failure");
+        assert_eq!(id, "shell-7");
+        assert!(detail.contains("npm test -- --watch=false"));
+        assert!(detail.contains("Working directory: /repo"));
+        assert!(detail.contains("Exit code 1"));
+        assert!(detail.contains("Missing test script"));
+        let progress = json!({
+            "type": "tool_call", "name": "shell", "call_id": "shell-7", "status": "completed",
+            "args": {"command": "npm test"}
+        });
+        assert!(cursor_memory_activity(&progress).is_none());
     }
 
     #[test]

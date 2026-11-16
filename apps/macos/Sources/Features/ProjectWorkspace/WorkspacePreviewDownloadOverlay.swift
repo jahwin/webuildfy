@@ -167,7 +167,7 @@ struct WorkspacePreviewDownloadOverlay: View {
                         .strokeBorder(StarterTheme.purpleSoft.opacity(0.28), lineWidth: 1)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .disabled(!canSave)
             .opacity(canSave ? 1 : 0.45)
             .help("Attach this download to the coding agent")
@@ -283,7 +283,7 @@ struct WorkspacePreviewDownloadOverlay: View {
                     .strokeBorder(Color.white.opacity(0.07), lineWidth: 1)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(!canSave)
         .opacity(canSave ? 1 : 0.45)
     }
@@ -324,7 +324,7 @@ private struct DownloadOverlayIconButton: View {
                 .frame(width: 32, height: 32)
                 .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .help(help)
     }
 }
@@ -337,6 +337,7 @@ private struct DownloadOverlayPrimaryButtonStyle: ButtonStyle {
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
             .frame(maxWidth: .infinity)
+            .frame(minHeight: 34)
             .background {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(
@@ -348,6 +349,7 @@ private struct DownloadOverlayPrimaryButtonStyle: ButtonStyle {
                     )
                     .opacity(configuration.isPressed ? 0.82 : 1)
             }
+            .workspaceButtonFeedback(isPressed: configuration.isPressed, cornerRadius: 9)
     }
 }
 
@@ -358,6 +360,7 @@ private struct DownloadOverlaySecondaryButtonStyle: ButtonStyle {
             .foregroundStyle(Color.white.opacity(0.72))
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
+            .frame(minHeight: 34)
             .background {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(Color.white.opacity(configuration.isPressed ? 0.06 : 0.04))
@@ -366,6 +369,7 @@ private struct DownloadOverlaySecondaryButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
             }
+            .workspaceButtonFeedback(isPressed: configuration.isPressed, cornerRadius: 9)
     }
 }
 

@@ -58,14 +58,7 @@ struct ProjectsPageView: View {
     var body: some View {
         ZStack {
             HStack(alignment: .top, spacing: 0) {
-                AppSidebarView(activeItem: .projects) { item in
-                    switch item {
-                    case .projects: break
-                    case .spaces: appState.navigate(to: .spaces)
-                    case .settings:
-                        appState.navigate(to: .settings)
-                    }
-                } footer: {
+                AppSidebarView(activeItem: .projects) {
                     ProjectsSidebarAddButton(isAdding: viewModel.isAdding) {
                         Task { await handleAddProject(openAfterCreate: true) }
                     }
@@ -430,7 +423,8 @@ struct ProjectsPageView: View {
         case .ready(let path):
             viewModel.setDatabaseURL(URL(fileURLWithPath: path))
             await viewModel.refresh()
-            if viewModel.space == nil, viewModel.spaceError != nil {
+            if appState.route == .projects(spaceId: spaceId),
+               viewModel.space == nil, viewModel.spaceError != nil {
                 appState.navigate(to: .starter)
             }
         }

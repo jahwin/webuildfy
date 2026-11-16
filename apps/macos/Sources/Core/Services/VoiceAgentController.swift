@@ -80,6 +80,7 @@ final class VoiceAgentController {
         approvalNarration = CodingApprovalNarration()
         heldFinishCues = []
         askedAboutTerminal = false
+        workspace?.projectMemory.flushTranscript()
         workspace?.voiceEditorTurn = nil
         lastAwareness = ""
     }

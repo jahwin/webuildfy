@@ -8,6 +8,7 @@ struct StarterPageView: View {
     @State private var spaces: [Space] = []
     @State private var isLoading = true
     @State private var error: String?
+    @State private var isHoveringManageSpaces = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -15,10 +16,18 @@ struct StarterPageView: View {
             ZStack {
                 StarterPageBackground()
 
-                mainContent
-                    .opacity(isRevealed ? 1 : 0)
-                    .animation(motion ?? StarterTheme.contentFade, value: isRevealed)
-                    .allowsHitTesting(isRevealed)
+                VStack(spacing: 0) {
+                    mainContent
+
+                    manageSpacesButton
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 12)
+                        .padding(.bottom, 20)
+                }
+                .opacity(isRevealed ? 1 : 0)
+                .animation(motion ?? StarterTheme.contentFade, value: isRevealed)
+                .allowsHitTesting(isRevealed)
+                .accessibilityHidden(!isRevealed)
 
                 AppIconView(
                     size: isRevealed ? StarterTheme.brandLogoRevealedSize : StarterTheme.brandLogoIntroSize,
@@ -29,12 +38,14 @@ struct StarterPageView: View {
                     y: logoCenterY(in: proxy.size.height)
                 )
                 .animation(motion ?? StarterTheme.logoMove, value: isRevealed)
+                .allowsHitTesting(false)
 
                 brandCopy
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .padding(.top, StarterTheme.brandTopInset + StarterTheme.brandLogoRevealedSize + StarterTheme.brandGap)
                     .opacity(isRevealed ? 1 : 0)
                     .animation(motion ?? StarterTheme.textFade, value: isRevealed)
+                    .allowsHitTesting(false)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -109,14 +120,13 @@ struct StarterPageView: View {
                             }
                         }
                     }
-                    .padding(.bottom, 32)
                 } else {
                     emptyState
                 }
             }
             .padding(.top, 200)
             .padding(.horizontal, 24)
-            .padding(.bottom, 32)
+            .padding(.bottom, 24)
             .frame(maxWidth: 1088)
             .frame(maxWidth: .infinity)
         }
@@ -149,39 +159,6 @@ struct StarterPageView: View {
                 .lineSpacing(3)
                 .frame(maxWidth: 416)
                 .padding(.top, 7)
-                .padding(.bottom, 16)
-
-            Button {
-                appState.navigate(to: .spaces)
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "square.3.layers.3d")
-                        .font(.system(size: 14, weight: .semibold))
-                    Text("Manage spaces")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .foregroundStyle(Color(red: 250 / 255, green: 245 / 255, blue: 255 / 255))
-                .padding(.horizontal, 14)
-                .frame(minHeight: 36)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    StarterTheme.violet.opacity(0.92),
-                                    StarterTheme.indigo.opacity(0.88),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.35), lineWidth: 1)
-                        }
-                )
-            }
-            .buttonStyle(.plain)
         }
         .frame(maxWidth: .infinity)
         .frame(minHeight: 256)
@@ -194,6 +171,29 @@ struct StarterPageView: View {
                         .fill(StarterTheme.violet.opacity(0.035))
                 )
         )
+    }
+
+    private var manageSpacesButton: some View {
+        Button {
+            appState.navigate(to: .spaces)
+        } label: {
+            Label("Manage spaces", systemImage: "square.3.layers.3d")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(StarterTheme.foreground)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 40)
+                .background {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(StarterTheme.violet.opacity(isHoveringManageSpaces ? 0.34 : 0.22))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(StarterTheme.purpleSoft.opacity(isHoveringManageSpaces ? 0.58 : 0.35), lineWidth: 1)
+                        }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHoveringManageSpaces = $0 }
     }
 
     @MainActor

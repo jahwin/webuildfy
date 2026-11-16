@@ -13,8 +13,8 @@ enum WindowChromeMetrics {
     /// Electron `.project-talk-page.is-macos .project-talk-browser-chrome` uses `padding-left: 5rem`.
     static let projectWorkspaceChromeLeadingInset: CGFloat = 80
     /// Square controls in the browser toolbar that sits beside the traffic lights.
-    static let browserToolbarButtonSize: CGFloat = 30
-    static let browserToolbarTopPadding: CGFloat = 7
+    static let browserToolbarButtonSize: CGFloat = 36
+    static let browserToolbarTopPadding: CGFloat = 4
     /// Vertical center of those controls, measured from the top of the window content.
     static var browserToolbarButtonCenterFromTop: CGFloat {
         browserToolbarTopPadding + browserToolbarButtonSize / 2

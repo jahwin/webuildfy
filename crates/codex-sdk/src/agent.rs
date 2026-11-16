@@ -64,7 +64,19 @@ impl CodexAgent {
         self.transport.account_events.subscribe()
     }
 
+    pub fn custom_provider_base_url(&self) -> Option<&str> {
+        self.config.custom_provider.as_ref().map(|provider| provider.base_url.as_str())
+    }
+
     pub async fn auth_status(&self, refresh: bool) -> Result<AuthStatus> {
+        if self.config.custom_provider.is_some() {
+            // The provider checks its API key on the first model request.
+            return Ok(AuthStatus {
+                authenticated: true,
+                auth_mode: Some("custom".into()),
+                ..AuthStatus::default()
+            });
+        }
         self.transport
             .request("account/read", json!({"refreshToken":refresh}))
             .await

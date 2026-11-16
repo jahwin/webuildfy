@@ -94,7 +94,7 @@ struct WorkspaceCaptureEditor: View {
                     .frame(width: 28, height: 28)
                     .background(Color.white.opacity(0.06), in: Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .help("Close without saving")
         }
         .padding(.horizontal, 16)
@@ -126,7 +126,7 @@ struct WorkspaceCaptureEditor: View {
                         .padding(3)
                         .background(colorHex == hex ? Color.white.opacity(0.08) : Color.clear, in: Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .help("Ink color")
             }
 
@@ -210,7 +210,7 @@ struct WorkspaceCaptureEditor: View {
                         in: Capsule()
                     )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .help("Save the drawing and text onto the image the coding agent sees")
         }
         .padding(.horizontal, 16)
@@ -246,7 +246,7 @@ struct WorkspaceCaptureEditor: View {
                     .strokeBorder(selected ? StarterTheme.purpleSoft.opacity(0.5) : Color.white.opacity(0.1), lineWidth: 1)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
     }
 
     private func imageFrame(in size: CGSize) -> CGRect {
@@ -328,7 +328,7 @@ struct WorkspaceCaptureEditor: View {
                         .padding(3)
                         .background(dark ? Color.white.opacity(0.92) : Color.black.opacity(0.72), in: Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .offset(x: 4, y: -4)
             }
         }

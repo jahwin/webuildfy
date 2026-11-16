@@ -25,9 +25,14 @@ enum AppNavItem: String, CaseIterable, Identifiable {
 }
 
 struct AppSidebarView<Footer: View>: View {
+    @Environment(AppState.self) private var appState
     let activeItem: AppNavItem
-    let onSelect: (AppNavItem) -> Void
     @ViewBuilder var footer: () -> Footer
+
+    private var activeSpaceID: Int? {
+        guard case .projects(let spaceId) = appState.route else { return nil }
+        return spaceId
+    }
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -46,20 +51,51 @@ struct AppSidebarView<Footer: View>: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 16)
 
-                VStack(spacing: 4) {
-                    ForEach(AppNavItem.allCases) { item in
-                        AppSidebarNavLink(
-                            item: item,
-                            isActive: activeItem == item,
-                            isEnabled: true
-                        ) {
-                            onSelect(item)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        VStack(spacing: 4) {
+                            ForEach(AppNavItem.allCases) { item in
+                                AppSidebarNavLink(
+                                    label: item.label,
+                                    systemImage: item.systemImage,
+                                    isActive: activeItem == item
+                                ) {
+                                    switch item {
+                                    case .projects: appState.returnToProjects()
+                                    case .spaces: appState.navigate(to: .spaces)
+                                    case .settings: appState.navigate(to: .settings)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !appState.recentSpaces.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Divider().padding(.bottom, 8)
+
+                                Text("Recent spaces")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Color.white.opacity(0.55))
+                                    .padding(.horizontal, 12)
+                                    .accessibilityAddTraits(.isHeader)
+
+                                ForEach(appState.recentSpaces) { space in
+                                    AppSidebarNavLink(
+                                        label: space.name,
+                                        systemImage: AppNavItem.spaces.systemImage,
+                                        isActive: activeSpaceID == space.id
+                                    ) {
+                                        appState.navigate(to: .projects(spaceId: space.id))
+                                    }
+                                    .help(space.name)
+                                }
+                            }
+                            .padding(.top, 12)
                         }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
                 }
-                .padding(.horizontal, 12)
-
-                Spacer(minLength: 0)
 
                 footer()
                     .padding(.horizontal, 12)
@@ -98,9 +134,9 @@ private struct AppSidebarBrandView: View {
 }
 
 private struct AppSidebarNavLink: View {
-    let item: AppNavItem
+    let label: String
+    let systemImage: String
     let isActive: Bool
-    let isEnabled: Bool
     let action: () -> Void
 
     @State private var isHovering = false
@@ -108,16 +144,18 @@ private struct AppSidebarNavLink: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: item.systemImage)
+                Image(systemName: systemImage)
                     .font(.system(size: 13, weight: .medium))
                     .frame(width: 16)
-                Text(item.label)
+                Text(label)
                     .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
                 Spacer(minLength: 0)
             }
             .foregroundStyle(foregroundColor)
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
+            .contentShape(Rectangle())
             .background {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(backgroundColor)
@@ -130,8 +168,7 @@ private struct AppSidebarNavLink: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.45)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
         .onHover { isHovering = $0 }
     }
 
@@ -142,7 +179,7 @@ private struct AppSidebarNavLink: View {
     }
 
     private var backgroundColor: Color {
-        if isActive { return StarterTheme.violet.opacity(0.18) }
+        if isActive { return StarterTheme.violet.opacity(isHovering ? 0.28 : 0.18) }
         if isHovering { return Color.white.opacity(0.05) }
         return .clear
     }

@@ -246,10 +246,10 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
             return
         }
         if type == "session.output_transcript.delta", let delta = event["delta"] as? String {
-            workspace.appendVoiceTranscript(role: "assistant", text: delta)
+            workspace.appendVoiceTranscript(role: "assistant", text: delta, remember: false)
         }
         if type == "session.input_transcript.delta", let delta = event["delta"] as? String {
-            workspace.appendVoiceTranscript(role: "user", text: delta)
+            workspace.appendVoiceTranscript(role: "user", text: delta, remember: false)
         }
     }
 

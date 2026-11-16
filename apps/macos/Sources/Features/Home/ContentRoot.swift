@@ -111,7 +111,7 @@ struct ContentRoot: View {
             case .starter:
                 StarterPageView()
             case .projects(let spaceId):
-                ProjectsPageView(spaceId: spaceId)
+                ProjectsPageView(spaceId: spaceId).id(spaceId)
             case .spaces:
                 SpacesPageView()
             case .settings:

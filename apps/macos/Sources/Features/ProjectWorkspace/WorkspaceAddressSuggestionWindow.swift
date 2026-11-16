@@ -206,7 +206,7 @@ private final class SuggestionPanel: NSPanel {
 
 private struct SuggestionClickCatcher: NSViewRepresentable {
     var onClick: () -> Void
-    var onHover: (() -> Void)? = nil
+    var onHover: ((Bool) -> Void)? = nil
 
     func makeNSView(context: Context) -> ClickView {
         let view = ClickView()
@@ -222,10 +222,15 @@ private struct SuggestionClickCatcher: NSViewRepresentable {
 
     final class ClickView: NSView {
         var onClick: (() -> Void)?
-        var onHover: (() -> Void)?
+        var onHover: ((Bool) -> Void)?
         private var tracking: NSTrackingArea?
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            addCursorRect(visibleRect, cursor: .pointingHand)
+        }
 
         override func mouseDown(with event: NSEvent) {
             onClick?()
@@ -245,7 +250,11 @@ private struct SuggestionClickCatcher: NSViewRepresentable {
         }
 
         override func mouseEntered(with event: NSEvent) {
-            onHover?()
+            onHover?(true)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            onHover?(false)
         }
     }
 }
@@ -336,17 +345,17 @@ private struct AddressSuggestionMenu: View {
                 }
                 Spacer(minLength: 0)
             }
-            .contentShape(Rectangle())
-            .overlay(SuggestionClickCatcher(onClick: { model.onSelect(item.id) }, onHover: { model.onHighlight(item.id) }))
+            .frame(height: 40)
+            .overlay {
+                SuggestionClickCatcher(onClick: { model.onSelect(item.id) }) { hovering in
+                    if hovering { model.onHighlight(item.id) }
+                }
+            }
 
             if item.kind == .history {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(Color.white.opacity(0.55))
-                    .frame(width: 18, height: 18)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .overlay(SuggestionClickCatcher(onClick: { model.onRemove(item.id) }))
-                    .help("Remove from suggestions")
+                AddressSuggestionRemoveButton {
+                    model.onRemove(item.id)
+                }
             }
         }
         .padding(.horizontal, 6)
@@ -371,5 +380,23 @@ private struct AddressSuggestionMenu: View {
         case .history: Color(red: 253 / 255, green: 224 / 255, blue: 71 / 255)
         case .localhost: Color(red: 147 / 255, green: 197 / 255, blue: 253 / 255)
         }
+    }
+}
+
+private struct AddressSuggestionRemoveButton: View {
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Image(systemName: "xmark")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Color.white.opacity(isHovering ? 0.95 : 0.65))
+            .frame(width: 34, height: 34)
+            .background(Color.white.opacity(isHovering ? 0.16 : 0.06), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(SuggestionClickCatcher(onClick: action, onHover: { isHovering = $0 }))
+            .help("Remove from suggestions")
+            .accessibilityLabel("Remove from suggestions")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(.default, action)
     }
 }

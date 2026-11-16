@@ -63,6 +63,9 @@ struct WorkspaceProjectActionsDropdown: View {
     private var panel: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
+            if let error = viewModel.projectActionsError, !error.isEmpty {
+                errorBanner(error)
+            }
             if showingCreate || editingAction != nil {
                 formSection
             } else {
@@ -85,15 +88,48 @@ struct WorkspaceProjectActionsDropdown: View {
                 .foregroundStyle(.white)
             Spacer()
             Button {
+                Task { await viewModel.reloadProjectActions() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(WorkspaceButtonStyle())
+            .foregroundStyle(Color.white.opacity(0.8))
+            .help("Reload actions")
+            Button {
                 resetForm()
                 showingCreate = true
                 editingAction = nil
             } label: {
                 Image(systemName: "plus")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .foregroundStyle(Color.white.opacity(0.8))
+            .help("Add action")
         }
+    }
+
+    private func errorBanner(_ error: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .padding(.top, 1)
+            Text(error)
+                .font(.system(size: 11))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button {
+                viewModel.projectActionsError = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .buttonStyle(WorkspaceButtonStyle())
+            .help("Dismiss")
+        }
+        .foregroundStyle(Color(red: 252 / 255, green: 165 / 255, blue: 165 / 255))
+        .padding(8)
+        .background(Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255).opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var actionList: some View {
@@ -148,28 +184,32 @@ struct WorkspaceProjectActionsDropdown: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .help("View logs")
 
-            VStack(spacing: 8) {
+            HStack(spacing: 2) {
                 Button {
                     beginEdit(action)
                 } label: {
                     Image(systemName: "pencil")
                 }
                 .disabled(action.isRunning)
+                .opacity(action.isRunning ? 0.45 : 1)
+                .help("Edit action")
                 if action.isRunning {
                     Button {
                         Task { await viewModel.stopProjectAction(action) }
                     } label: {
                         Image(systemName: "stop.fill")
                     }
+                    .help("Stop action")
                 } else {
                     Button {
                         Task { await viewModel.runProjectAction(action) }
                     } label: {
                         Image(systemName: "play.fill")
                     }
+                    .help("Run action")
                 }
                 if !action.isRunning {
                     Button(role: .destructive) {
@@ -177,9 +217,10 @@ struct WorkspaceProjectActionsDropdown: View {
                     } label: {
                         Image(systemName: "trash")
                     }
+                    .help("Delete action")
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .foregroundStyle(Color.white.opacity(0.75))
             .font(.system(size: 12))
         }
@@ -191,8 +232,11 @@ struct WorkspaceProjectActionsDropdown: View {
     private var formSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             TextField("Action name", text: $formName)
+                .onSubmit(submitOnReturn)
             TextField("Command (e.g. pnpm dev)", text: $formCommand)
+                .onSubmit(submitOnReturn)
             TextField("Preview URL (optional)", text: $formPreviewURL)
+                .onSubmit(submitOnReturn)
             if viewModel.project?.isWorkspace == true {
                 Picker("Workspace folder", selection: $formWorkingDirectory) {
                     ForEach(workspaceFolders) { folder in
@@ -214,6 +258,7 @@ struct WorkspaceProjectActionsDropdown: View {
                     showingCreate = false
                     editingAction = nil
                 }
+                .workspaceButtonFeedback()
                 .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button {
@@ -227,9 +272,11 @@ struct WorkspaceProjectActionsDropdown: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .workspaceButtonFeedback()
                 .disabled(viewModel.isSavingProjectAction || formName.isEmpty || formCommand.isEmpty)
                 .keyboardShortcut(.defaultAction)
             }
+            .controlSize(.large)
         }
         .textFieldStyle(.roundedBorder)
         .font(.system(size: 12))
@@ -257,6 +304,13 @@ struct WorkspaceProjectActionsDropdown: View {
         formRunOnStartup = false
         formRunOnClose = false
         formIsLongRunning = true
+    }
+
+    @MainActor
+    private func submitOnReturn() {
+        guard !formName.isEmpty, !formCommand.isEmpty,
+              !viewModel.isSavingProjectAction else { return }
+        Task { await submitForm() }
     }
 
     private func submitForm() async {

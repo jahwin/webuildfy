@@ -147,3 +147,48 @@ private final class TrafficLightAligningView: NSView {
         MacWindowConfigurator.Coordinator.shared.alignTrafficLights(in: window)
     }
 }
+
+/// Hides the host window's traffic lights for the lifetime of an expanded editor.
+struct HiddenWindowTrafficLights: NSViewRepresentable {
+    func makeNSView(context: Context) -> VisibilityView { VisibilityView() }
+
+    func updateNSView(_ nsView: VisibilityView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: VisibilityView, coordinator: ()) {
+        nsView.restore()
+    }
+
+    final class VisibilityView: NSView {
+        private var originals: [NSButton: Bool] = [:]
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow !== window { restore() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            hideButtons()
+        }
+
+        override func layout() {
+            super.layout()
+            hideButtons()
+        }
+
+        private func hideButtons() {
+            for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                guard let button = window?.standardWindowButton(kind) else { continue }
+                if originals[button] == nil { originals[button] = button.isHidden }
+                if !button.isHidden { button.isHidden = true }
+            }
+        }
+
+        func restore() {
+            for (button, wasHidden) in originals {
+                button.isHidden = wasHidden
+            }
+            originals.removeAll()
+        }
+    }
+}

@@ -195,7 +195,7 @@ struct WorkspaceNetworkModal: View {
                         .frame(width: 28, height: 28)
                         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .help("Clear search filter")
             }
         }
@@ -303,7 +303,7 @@ struct WorkspaceNetworkModal: View {
                 Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .help(entry.url)
         .onHover { hovering in
             hoveredEntryId = hovering ? entry.id : (hoveredEntryId == entry.id ? nil : hoveredEntryId)
@@ -516,7 +516,7 @@ struct WorkspaceNetworkModal: View {
                 }
                 .opacity(sendEnabled ? 1 : 0.5)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .disabled(!sendEnabled)
         }
         .padding(.horizontal, 16)
@@ -567,7 +567,7 @@ struct WorkspaceNetworkModal: View {
                         .fill(Color.white.opacity(0.06))
                 }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(!isEnabled)
         .help(help)
     }

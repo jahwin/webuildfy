@@ -478,7 +478,13 @@ final class WorkspaceFileExplorerModel {
     var nameDialogError: String?
     var isNameSubmitting = false
 
-    var openFile: WorkspaceFileTarget?
+    var openFile: WorkspaceFileTarget? {
+        didSet {
+            if let path = openFile?.path, !editorTabPaths.contains(path) {
+                editorTabPaths.append(path)
+            }
+        }
+    }
     /// The open buffer. Ignored by SwiftUI so typing does not rebuild the editor on every character.
     @ObservationIgnored var editorContent = "" {
         didSet {
@@ -504,11 +510,14 @@ final class WorkspaceFileExplorerModel {
     var isEditorLoading = false
     var isEditorSaving = false
     var editorError: String?
+    private(set) var editorLoadError: String?
     var confirmDiscardEdits = false
+    private(set) var tabPendingDiscard: WorkspaceFileTarget?
 
     let editorNavigation = WorkspaceEditorNavigation()
     var editorHistory = WorkspaceNavigationHistory()
     var isEditorNavigating = false
+    private var editorTabPaths: [String] = []
     private var editorDrafts: [String: WorkspaceEditorDraft] = [:]
     private let symbolService = WorkspaceSymbolService()
     private var editorSession = UUID()
@@ -529,9 +538,13 @@ final class WorkspaceFileExplorerModel {
     }
 
     var visitedEditorFiles: [WorkspaceFileTarget] {
-        var files = editorDrafts.mapValues(\.target)
-        if let openFile { files[openFile.path] = openFile }
-        return files.values.sorted { $0.path < $1.path }
+        editorTabPaths.compactMap { path in
+            path == openFile?.path ? openFile : editorDrafts[path]?.target
+        }
+    }
+
+    var isEditorBusy: Bool {
+        isEditorLoading || isEditorSaving || isEditorNavigating || isNameSubmitting || isDeleting
     }
 
     func editorFileIsDirty(_ path: String) -> Bool {
@@ -539,6 +552,7 @@ final class WorkspaceFileExplorerModel {
     }
 
     func revisitEditorFile(_ target: WorkspaceFileTarget) async {
+        guard target.path != openFile?.path, editorDrafts[target.path] != nil else { return }
         let visit = editorDrafts[target.path].map { WorkspaceEditorVisit(path: target.path, position: $0.position) }
         await navigateEditor(path: target.path, destination: nil, visit: visit, direction: 0)
     }
@@ -548,6 +562,7 @@ final class WorkspaceFileExplorerModel {
     }
 
     var pendingDelete: WorkspaceFileEntry?
+    private(set) var isDeleting = false
 
     private var roots: [String] = []
     private var loadToken = 0
@@ -579,7 +594,7 @@ final class WorkspaceFileExplorerModel {
     }
 
     var presentsModal: Bool {
-        nameDialog != nil || openFile != nil || pendingDelete != nil
+        nameDialog != nil || pendingDelete != nil
     }
 
     func activate(_ project: Project) {
@@ -661,7 +676,9 @@ final class WorkspaceFileExplorerModel {
     }
 
     func requestCloseEditor() {
-        guard !isEditorSaving, !isEditorNavigating else { return }
+        guard !isEditorSaving, !isEditorNavigating, !isNameSubmitting, !isDeleting else { return }
+        pullLiveEditorText()
+        tabPendingDiscard = nil
         if hasUnsavedEditorChanges {
             confirmDiscardEdits = true
             return
@@ -669,9 +686,56 @@ final class WorkspaceFileExplorerModel {
         clearEditorSession()
     }
 
-    func discardEditor() {
+    func requestCloseEditorTab(_ target: WorkspaceFileTarget) async {
+        guard !isEditorBusy, editorTabPaths.contains(target.path) else { return }
+        pullLiveEditorText()
+        if editorFileIsDirty(target.path) {
+            tabPendingDiscard = target
+            confirmDiscardEdits = true
+        } else {
+            await closeEditorTabs([target.path])
+        }
+    }
+
+    func cancelDiscardEdits() {
         confirmDiscardEdits = false
+        tabPendingDiscard = nil
+    }
+
+    func confirmEditorDiscard() async {
+        let target = tabPendingDiscard
+        cancelDiscardEdits()
+        if let target {
+            guard !isEditorBusy else { return }
+            await closeEditorTabs([target.path])
+        } else {
+            discardEditor()
+        }
+    }
+
+    func discardEditor() {
+        cancelDiscardEdits()
         clearEditorSession()
+    }
+
+    private func closeEditorTabs(_ paths: Set<String>) async {
+        if let activePath = openFile?.path, paths.contains(activePath) {
+            let index = editorTabPaths.firstIndex(of: activePath) ?? 0
+            let next = editorTabPaths.dropFirst(index + 1).first { !paths.contains($0) }
+                ?? editorTabPaths.prefix(index).last { !paths.contains($0) }
+            guard let next, let draft = editorDrafts[next] else {
+                clearEditorSession()
+                return
+            }
+            await revisitEditorFile(draft.target)
+            guard openFile?.path != activePath else { return }
+        }
+        editorTabPaths.removeAll { paths.contains($0) }
+        for path in paths {
+            editorDrafts[path] = nil
+            voiceDiskChanges[path] = nil
+        }
+        editorHistory.updatePaths { paths.contains($0) ? nil : $0 }
     }
 
     private func clearEditorSession() {
@@ -682,6 +746,9 @@ final class WorkspaceFileExplorerModel {
         isEditorLoading = false
         isEditorSaving = false
         isEditorNavigating = false
+        editorLoadError = nil
+        editorError = nil
+        editorTabPaths.removeAll()
         editorDrafts.removeAll()
         editorHistory = WorkspaceNavigationHistory()
         scopeTask?.cancel()
@@ -743,8 +810,10 @@ final class WorkspaceFileExplorerModel {
         if isEditorDirty != dirty { isEditorDirty = dirty }
     }
 
+    @ObservationIgnored var onFileSaved: ((String) -> Void)?
+
     func saveEditor() async {
-        guard let openFile, !isEditorLoading, !isEditorSaving, !isEditorNavigating else { return }
+        guard let openFile, !isEditorBusy, editorLoadError == nil else { return }
         pullLiveEditorText()
         guard pendingVoiceDiskContent == nil else {
             editorError = "Review the agent's updated file before saving your newer edits."
@@ -770,6 +839,7 @@ final class WorkspaceFileExplorerModel {
         let result = await Self.perform {
             try ProjectFileExplorerService.writeFile(filePath: path, roots: roots, content: content)
         }
+        if case .success = result { onFileSaved?(path) }
         guard session == editorSession else { return }
         isEditorSaving = false
         switch result {
@@ -926,7 +996,7 @@ final class WorkspaceFileExplorerModel {
     }
 
     private func navigateEditor(path: String, destination: WorkspaceSymbolLocation?, visit: WorkspaceEditorVisit?, direction: Int) async {
-        guard let current = openFile, !isEditorLoading, !isEditorSaving, !isEditorNavigating else { return }
+        guard let current = openFile, !isEditorBusy else { return }
         pullLiveEditorText()
         guard ProjectFileExplorerService.isPath(path, within: roots) else {
             editorError = "This symbol is outside the project workspace."
@@ -935,10 +1005,10 @@ final class WorkspaceFileExplorerModel {
         isEditorNavigating = true
         let session = editorSession
         let position = editorNavigation.capture?() ?? WorkspaceEditorPosition()
-        let origin = WorkspaceEditorVisit(path: current.path, position: position)
-        editorDrafts[current.path] = WorkspaceEditorDraft(target: current, content: editorContent, savedContent: editorSavedContent, position: position)
         let draft: WorkspaceEditorDraft
-        if let existing = editorDrafts[path] { draft = existing }
+        if path == current.path {
+            draft = currentEditorDraft(target: current, position: position)
+        } else if let existing = editorDrafts[path] { draft = existing }
         else {
             let roots = roots
             let result = await Self.perform { try ProjectFileExplorerService.readFile(filePath: path, roots: roots) }
@@ -953,16 +1023,18 @@ final class WorkspaceFileExplorerModel {
             }
         }
         // Capture again after disk I/O so edits made while the destination loads are retained.
+        pullLiveEditorText()
         let latestPosition = editorNavigation.capture?() ?? position
-        editorDrafts[current.path] = WorkspaceEditorDraft(target: current, content: editorContent, savedContent: editorSavedContent, position: latestPosition)
-        let latestOrigin = WorkspaceEditorVisit(path: origin.path, position: latestPosition)
+        editorDrafts[current.path] = currentEditorDraft(target: current, position: latestPosition)
+        let latestOrigin = WorkspaceEditorVisit(path: current.path, position: latestPosition)
         if direction < 0 { editorHistory.goBack(from: latestOrigin) }
         else if direction > 0 { editorHistory.goForward(from: latestOrigin) }
         else { editorHistory.record(latestOrigin) }
-        let targetDraft = path == current.path ? editorDrafts[path]! : draft
+        let targetDraft = path == current.path ? currentEditorDraft(target: current, position: latestPosition) : draft
         openFile = targetDraft.target
         editorContent = targetDraft.content
         editorSavedContent = targetDraft.savedContent
+        editorLoadError = targetDraft.loadError
         var targetPosition = visit?.position ?? targetDraft.position
         if let destination {
             let start = destination.start.offset(in: editorContent)
@@ -970,9 +1042,13 @@ final class WorkspaceFileExplorerModel {
             targetPosition.selection = NSRange(location: start, length: max(0, end - start))
         }
         editorNavigation.capturePath = nil
-        editorNavigation.reveal = WorkspaceEditorReveal(path: path, position: targetPosition, restoreScroll: visit != nil)
+        editorNavigation.reveal = WorkspaceEditorReveal(path: targetDraft.target.path, position: targetPosition, restoreScroll: visit != nil)
         editorError = nil
         isEditorNavigating = false
+    }
+
+    private func currentEditorDraft(target: WorkspaceFileTarget, position: WorkspaceEditorPosition) -> WorkspaceEditorDraft {
+        WorkspaceEditorDraft(target: target, content: editorContent, savedContent: editorSavedContent, position: position, loadError: editorLoadError)
     }
 
     func beginRename(_ entry: WorkspaceFileEntry) {
@@ -997,7 +1073,7 @@ final class WorkspaceFileExplorerModel {
     }
 
     func submitName(_ rawName: String) async {
-        guard let dialog = nameDialog, !isNameSubmitting else { return }
+        guard let dialog = nameDialog, !isEditorBusy else { return }
         isNameSubmitting = true
         nameDialogError = nil
         let parent = currentPath
@@ -1009,8 +1085,8 @@ final class WorkspaceFileExplorerModel {
             result = await Self.perform {
                 try ProjectFileExplorerService.rename(entryPath: entry.path, newName: rawName, roots: roots)
             }
-            if case .success(let renamed) = result, openFile?.path == entry.path {
-                openFile = renamed
+            if case .success(let renamed) = result {
+                renameEditorPaths(entry, to: renamed)
             }
         case .createFile:
             result = await Self.perform {
@@ -1026,8 +1102,8 @@ final class WorkspaceFileExplorerModel {
         case .success(let created):
             nameDialog = nil
             nameDialogError = nil
-            isNameSubmitting = false
             await load(currentPath)
+            isNameSubmitting = false
             if case .createFile = dialog {
                 await loadEditor(created)
             }
@@ -1037,16 +1113,57 @@ final class WorkspaceFileExplorerModel {
         }
     }
 
+    private func renameEditorPaths(_ entry: WorkspaceFileEntry, to renamed: WorkspaceFileTarget) {
+        guard entry.path != renamed.path else { return }
+        func renamedPath(_ path: String) -> String {
+            guard entryContainsEditorPath(entry, path: path) else { return path }
+            return renamed.path + String(path.dropFirst(entry.path.count))
+        }
+        func renamedTarget(_ path: String) -> WorkspaceFileTarget {
+            WorkspaceFileTarget(path: path, name: (path as NSString).lastPathComponent)
+        }
+
+        pullLiveEditorText()
+        editorTabPaths = editorTabPaths.map(renamedPath)
+        for path in Array(editorDrafts.keys) {
+            let newPath = renamedPath(path)
+            guard newPath != path, var draft = editorDrafts.removeValue(forKey: path) else { continue }
+            draft.target = renamedTarget(newPath)
+            editorDrafts[newPath] = draft
+        }
+        for path in Array(voiceDiskChanges.keys) {
+            let newPath = renamedPath(path)
+            if newPath != path { voiceDiskChanges[newPath] = voiceDiskChanges.removeValue(forKey: path) }
+        }
+        editorHistory.updatePaths { renamedPath($0) }
+        if let file = openFile, renamedPath(file.path) != file.path {
+            let target = renamedTarget(renamedPath(file.path))
+            let position = editorNavigation.capture?() ?? .init()
+            openFile = target
+            editorNavigation.capturePath = nil
+            editorNavigation.reveal = .init(path: target.path, position: position, restoreScroll: true)
+        }
+    }
+
+    private func entryContainsEditorPath(_ entry: WorkspaceFileEntry, path: String) -> Bool {
+        path == entry.path || (entry.isDirectory && path.hasPrefix(entry.path + "/"))
+    }
+
+    func deleteDiscardsEditorChanges(_ entry: WorkspaceFileEntry) -> Bool {
+        editorTabPaths.contains { entryContainsEditorPath(entry, path: $0) && editorFileIsDirty($0) }
+    }
+
     func delete(_ entry: WorkspaceFileEntry) async {
+        guard !isEditorBusy else { return }
+        isDeleting = true
         let roots = roots
         let result = await Self.perform {
             try ProjectFileExplorerService.delete(entryPath: entry.path, roots: roots)
         }
+        isDeleting = false
         switch result {
         case .success:
-            if openFile?.path == entry.path {
-                requestCloseEditor()
-            }
+            await closeEditorTabs(Set(editorTabPaths.filter { entryContainsEditorPath(entry, path: $0) }))
             await load(currentPath)
         case .failure(let failure):
             error = failure.message
@@ -1089,14 +1206,20 @@ final class WorkspaceFileExplorerModel {
     }
 
     private func loadEditor(_ target: WorkspaceFileTarget) async {
-        if openFile != nil, !isEditorLoading {
-            await navigateEditor(path: target.path, destination: nil, visit: nil, direction: 0)
+        guard !isEditorBusy, target.path != openFile?.path else { return }
+        if openFile != nil {
+            if editorDrafts[target.path] != nil {
+                await revisitEditorFile(target)
+            } else {
+                await navigateEditor(path: target.path, destination: nil, visit: nil, direction: 0)
+            }
             return
         }
         let session = editorSession
         openFile = target
         isEditorLoading = true
         editorError = nil
+        editorLoadError = nil
         editorContent = ""
         editorSavedContent = ""
         let roots = roots
@@ -1111,8 +1234,9 @@ final class WorkspaceFileExplorerModel {
             editorContent = file.content
             editorSavedContent = file.content
             editorError = nil
+            editorNavigation.reveal = .init(path: file.target.path, position: .init(), restoreScroll: false)
         case .failure(let failure):
-            editorError = failure.message
+            editorLoadError = failure.message
             editorContent = ""
             editorSavedContent = ""
         }

@@ -131,6 +131,7 @@ struct AiSettingsRecord: Codable, Equatable {
 struct AiSettingsDisplayData: Equatable {
     var settings: AiSettingsRecord
     var backendKeyConfigured: Bool
+    var codexCustomKeyConfigured: Bool
 }
 
 enum AiSettingsDefaults {
@@ -155,6 +156,10 @@ enum AiSettingsCredentialKeys {
     static let cursorOutsideCommands = "cursorOutsideCommands"
     static let codexExecutable = "codexExecutable"
     static let codexModel = "codexModel"
+    static let codexProvider = "codexProvider"
+    static let codexCustomBaseUrl = "codexCustomBaseUrl"
+    static let codexCustomApiKey = "codexCustomApiKey"
+    static let codexCustomModel = "codexCustomModel"
     static let codexEffort = "codexEffort"
     static let codingFullAccess = "codingFullAccess"
     static let codexSandbox = "codexSandbox"
@@ -238,7 +243,7 @@ enum AiSettingsSchema {
             label: "Model",
             placeholder: "gpt-4.1-mini",
             isSecure: false,
-            help: "Used for commit messages, task summaries, and approval explanations."
+            help: "Used for commit messages, task summaries, approval explanations, and project memory."
         ),
     ]
 
@@ -274,8 +279,21 @@ enum AiSettingsSchema {
         AiCredentialField(id: "codexTimeoutSeconds", key: "codexTimeoutSeconds", label: "Task timeout (seconds)", placeholder: "1800", isSecure: false, help: "Between 30 and 86400 seconds. A timed-out task is interrupted."),
     ]
 
+    static let codexCustomFields: [AiCredentialField] = [
+        AiCredentialField(id: AiSettingsCredentialKeys.codexCustomBaseUrl, key: AiSettingsCredentialKeys.codexCustomBaseUrl,
+            label: "Base URL", placeholder: "https://api.deepseek.com", isSecure: false,
+            help: "Use the provider’s base URL for the Responses API."),
+        AiCredentialField(id: AiSettingsCredentialKeys.codexCustomApiKey, key: AiSettingsCredentialKeys.codexCustomApiKey,
+            label: "API key", placeholder: nil, isSecure: true,
+            help: "Leave blank to keep the saved key for this URL."),
+        AiCredentialField(id: AiSettingsCredentialKeys.codexCustomModel, key: AiSettingsCredentialKeys.codexCustomModel,
+            label: "Model ID", placeholder: "deepseek-flash", isSecure: false,
+            help: "Enter the model ID from your provider."),
+    ]
+
     static func codingCredentials(_ coding: [String: String], text: [String: String] = [:]) -> [String: String] {
         let runtime = CursorRuntime.normalized(coding[AiSettingsCredentialKeys.cursorRuntime])
+        let customCodex = runtime == .codex && coding[AiSettingsCredentialKeys.codexProvider] == "custom"
         let fullAccess = coding[AiSettingsCredentialKeys.codingFullAccess] == "true"
         let outside = coding[AiSettingsCredentialKeys.cursorOutsideCommands]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // The Cursor SDK uses the default blocklist for a blank value. A comma represents an empty list.
@@ -290,7 +308,10 @@ enum AiSettingsSchema {
             "webFetch": runtime == .rust && !fullAccess ? normalizedCursorWebFetch(coding[AiSettingsCredentialKeys.cursorWebFetch]).rawValue : "allow",
             "outsideCommands": runtime == .rust ? outsideCommands : "",
             "codexExecutable": coding[AiSettingsCredentialKeys.codexExecutable] ?? "",
-            "codexModel": coding[AiSettingsCredentialKeys.codexModel] ?? "",
+            "codexModel": coding[customCodex ? AiSettingsCredentialKeys.codexCustomModel : AiSettingsCredentialKeys.codexModel] ?? "",
+            "codexProvider": customCodex ? "custom" : "chatgpt",
+            "codexCustomBaseUrl": customCodex ? (coding[AiSettingsCredentialKeys.codexCustomBaseUrl] ?? "") : "",
+            "codexCustomApiKey": customCodex ? (coding[AiSettingsCredentialKeys.codexCustomApiKey] ?? "") : "",
             "codexEffort": coding[AiSettingsCredentialKeys.codexEffort] ?? "",
             "codexSandbox": fullAccess ? "danger-full-access" : (coding[AiSettingsCredentialKeys.codexSandbox] ?? "workspace-write"),
             "codexTimeoutSeconds": coding[AiSettingsCredentialKeys.codexTimeoutSeconds] ?? "",

@@ -17,7 +17,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .general: "General"
         case .voice: "Voice AI"
-        case .commitMessages: "Commit & Summary"
+        case .commitMessages: "Commit, Summary & Memory"
         case .previewAutomation: "Preview Automation"
         case .codingAgent: "Coding Agent"
         case .previewWelcome: "Preview Welcome"
@@ -33,7 +33,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .voice:
             "Configure the voice model, credentials, and the personality prompt the agent speaks with."
         case .commitMessages:
-            "Configure the model used to write commit messages, task summaries, and plain-language approval explanations."
+            "Configure the model for commits, summaries, approvals, and automatic project memory. Project activity is sent to this provider to learn where you left off."
         case .previewAutomation:
             "Configure the model that interacts with your live project preview."
         case .codingAgent:
@@ -85,6 +85,7 @@ final class SettingsViewModel {
     var voiceAgentPersonality = VoiceAgentPersonality.defaultPrompt(developerName: "")
     var credentials: [String: [String: String]] = [:]
     var backendKeyConfigured = false
+    var codexCustomKeyConfigured = false
 
     var previewDevices: [CustomPreviewDevice] = []
     var newPreviewLabel = ""
@@ -129,6 +130,7 @@ final class SettingsViewModel {
             voiceAgentPersonality = Self.displayedPersonality(display.settings)
             credentials = display.settings.credentials
             backendKeyConfigured = display.backendKeyConfigured
+            codexCustomKeyConfigured = display.codexCustomKeyConfigured
             previewDevices = try PreviewDevicesStore.load(databaseURL: databaseURL)
             previewWelcomeImagePath = try PreviewWelcomeBackgroundStore.load(databaseURL: databaseURL)
             uiSoundsMuted = UiSoundsPreferences.isMuted
@@ -217,6 +219,7 @@ final class SettingsViewModel {
             voiceAgentPersonality = Self.displayedPersonality(display.settings)
             credentials = display.settings.credentials
             backendKeyConfigured = display.backendKeyConfigured
+            codexCustomKeyConfigured = display.codexCustomKeyConfigured
             savedMessage = "Settings saved."
             isSaving = false
             return true

@@ -13,13 +13,22 @@ struct WorkspaceVisualHandoffState: Equatable {
     var total: Int
     var tabLabel: String
     var thumbnailJPEG: Data? = nil
+    var crop: CGRect? = nil
+    var sourceTabID: String? = nil
 }
 
-struct CodingAgentAnchorKey: PreferenceKey {
-    static var defaultValue: Anchor<CGRect>? = nil
+struct WorkspaceVisualHandoffAnchors: PreferenceKey {
+    struct Value {
+        var preview: Anchor<CGRect>?
+        var panel: Anchor<CGRect>?
+    }
 
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-        value = nextValue() ?? value
+    static let defaultValue = Value()
+
+    static func reduce(value: inout Value, nextValue: () -> Value) {
+        let next = nextValue()
+        value.preview = next.preview ?? value.preview
+        value.panel = next.panel ?? value.panel
     }
 }
 
@@ -28,21 +37,100 @@ struct WorkspaceVisualHandoffOverlay: View {
     var state: WorkspaceVisualHandoffState
     /// Panel bounds in this overlay's own top-left coordinate space.
     var targetFrame: CGRect
+    var previewFrame: CGRect
 
     var body: some View {
         GeometryReader { proxy in
             ZStack {
-                switch state.phase {
-                case .framing, .captured:
-                    VisualFramingLayer(state: state, size: proxy.size)
-                case .attaching:
-                    VisualAttachingLayer(state: state, size: proxy.size, targetFrame: targetFrame)
+                if let crop = state.crop {
+                    let selection = CGRect(
+                        x: previewFrame.minX + crop.minX * previewFrame.width,
+                        y: previewFrame.minY + crop.minY * previewFrame.height,
+                        width: crop.width * previewFrame.width,
+                        height: crop.height * previewFrame.height
+                    )
+                    VisualCropHandoff(state: state, selection: selection, targetFrame: targetFrame, size: proxy.size)
+                } else {
+                    switch state.phase {
+                    case .framing, .captured:
+                        VisualFramingLayer(state: state, size: proxy.size)
+                    case .attaching:
+                        VisualAttachingLayer(state: state, size: proxy.size, targetFrame: targetFrame)
+                    }
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct VisualCropHandoff: View {
+    let state: WorkspaceVisualHandoffState
+    let selection: CGRect
+    let targetFrame: CGRect
+    let size: CGSize
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if state.phase == .attaching, !reduceMotion,
+           let jpeg = state.thumbnailJPEG, let image = NSImage(data: jpeg) {
+            VisualCropFlight(image: image, selection: selection, targetFrame: targetFrame, size: size)
+        } else if state.phase == .framing {
+            RoundedRectangle(cornerRadius: 2)
+                .strokeBorder(VisualMotion.violetSoft, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                .frame(width: selection.width, height: selection.height)
+                .position(x: selection.midX, y: selection.midY)
+        }
+    }
+}
+
+private struct VisualCropFlight: View {
+    let image: NSImage
+    let selection: CGRect
+    let targetFrame: CGRect
+    let size: CGSize
+
+    @State private var started = Date()
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+            let seconds = max(0, timeline.date.timeIntervalSince(started))
+            let lift = VisualMotion.ease(seconds / 0.13, 0.2, 0.8, 0.2, 1)
+            let flight = VisualMotion.ease((seconds - 0.13) / 0.48, 0.35, 0, 0.35, 1)
+            let landing = min(1, max(0, (seconds - 0.57) / 0.16))
+            let target = targetFrame.isEmpty ? VisualMotion.flightTarget(in: size, panel: .zero)
+                : CGPoint(x: targetFrame.midX, y: targetFrame.midY)
+            let destinationScale = min(1, 42 / max(1, selection.width, selection.height))
+            let scale = 1 + 0.035 * lift + (destinationScale - 1.035) * flight
+            let arc = min(52, size.height * 0.08) * sin(.pi * flight)
+            let cardX = selection.midX + (target.x - selection.midX) * flight
+            let cardY = selection.midY + (target.y - selection.midY) * flight - 8 * lift * (1 - flight) - arc
+
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(.black.opacity(0.26 * lift * (1 - flight)))
+                    .frame(width: selection.width, height: selection.height)
+                    .position(x: selection.midX, y: selection.midY)
+
+                Image(nsImage: image)
+                    .resizable()
+                    .frame(width: selection.width, height: selection.height)
+                    .clipShape(RoundedRectangle(cornerRadius: 2 + 4 * lift))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 2 + 4 * lift)
+                            .strokeBorder(VisualMotion.violetSoft.opacity(0.9), lineWidth: 2)
+                    }
+                    .shadow(color: .black.opacity(0.55 * lift), radius: 12 * lift, y: 8 * lift)
+                    .scaleEffect(scale)
+                    .position(x: cardX, y: cardY)
+                    .opacity(1 - landing)
+            }
+            .frame(width: size.width, height: size.height)
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -343,6 +431,7 @@ private struct VisualTransferCard: View {
 }
 
 enum VisualMotion {
+    static let cropFlightDuration: Duration = .milliseconds(740)
     static let violet = Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255)
     static let violetSoft = Color(red: 196 / 255, green: 181 / 255, blue: 253 / 255)
     static let cyan = Color(red: 103 / 255, green: 232 / 255, blue: 249 / 255)

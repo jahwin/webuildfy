@@ -4,11 +4,13 @@ import SwiftUI
 /// Live text view handle. The editor keeps keystrokes here and publishes the string after a short pause.
 final class WorkspaceEditorTextSource {
     weak var textView: NSTextView?
+    var filePath: String?
     var appliedGeneration = 0
     var editRevision = 0
     var lastEditTime: TimeInterval = 0
 
     func liveText() -> String? { textView?.string }
+
 }
 
 struct WorkspaceCodeEditor: NSViewRepresentable {
@@ -20,6 +22,7 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
     var onTyping: (() -> Void)? = nil
     var navigation: WorkspaceEditorNavigation? = nil
     var reveal: WorkspaceEditorReveal? = nil
+    var usesFindBar = true
     var lookup: ((Int, WorkspaceSymbolQuery) async throws -> [WorkspaceSymbolLocation])? = nil
     var onNavigate: ((WorkspaceSymbolLocation) -> Void)? = nil
 
@@ -46,7 +49,7 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
-        textView.usesFindBar = true
+        textView.usesFindBar = usesFindBar
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticDataDetectionEnabled = false
@@ -163,6 +166,7 @@ struct WorkspaceCodeEditor: NSViewRepresentable {
             textSource = editor.textSource
             if textSource?.textView !== textView { textSource?.editRevision = 0 }
             textSource?.textView = textView
+            textSource?.filePath = filePath
             textSource?.appliedGeneration = appliedGeneration
             textView?.formatFileName = editor.fileName
             textView?.onUserInteraction = { [weak self] in self?.finishAgentAnimation() }
@@ -618,7 +622,7 @@ private struct WorkspaceSymbolPopover: View {
                                 .padding(5)
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspaceButtonStyle())
                             .help(location.path)
                         }
                     }

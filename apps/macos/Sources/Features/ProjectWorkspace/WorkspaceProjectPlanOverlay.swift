@@ -625,7 +625,7 @@ struct WorkspaceProjectPlanOverlay: View {
                         .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
                 }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
     }
 }
 
@@ -675,7 +675,7 @@ private struct PlanNodeCard: View {
                         .clipShape(Circle())
                         .overlay { Circle().strokeBorder(runColor.opacity(0.45), lineWidth: 1) }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .disabled(isBusy)
             }
             .contentShape(Rectangle())
@@ -749,7 +749,7 @@ private struct PlanNodeCard: View {
             Button(action: onInput) {
                 port(filled: hasIncoming || isConnectionTarget)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle(minimumSize: 28, cornerRadius: 14))
             .disabled(isBusy)
             .help("Connect from another item's right dot")
             .accessibilityLabel("Input for \(node.title)")
@@ -1019,10 +1019,12 @@ private struct PlanCapsuleButtonStyle: ButtonStyle {
             .foregroundStyle(configuration.isPressed ? .white : tint)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
+            .frame(minHeight: 34)
             .background(tint.opacity(configuration.isPressed ? 0.25 : 0.12))
             .clipShape(Capsule())
             .overlay { Capsule().strokeBorder(tint.opacity(0.38), lineWidth: 1) }
             .opacity(configuration.isPressed ? 0.82 : 1)
+            .workspaceButtonFeedback(isPressed: configuration.isPressed, cornerRadius: 17)
     }
 }
 
@@ -1031,13 +1033,14 @@ private struct PlanDraftIconButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(Color.white.opacity(0.82))
-            .frame(width: 28, height: 28)
+            .frame(width: 34, height: 34)
             .background(Color.white.opacity(configuration.isPressed ? 0.1 : 0.04))
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
             }
+            .workspaceButtonFeedback(isPressed: configuration.isPressed, cornerRadius: 6)
     }
 }
 
@@ -1048,12 +1051,14 @@ private struct PlanDraftSecondaryButtonStyle: ButtonStyle {
             .foregroundStyle(Color.white.opacity(0.82))
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
+            .frame(minHeight: 34)
             .background(Color.white.opacity(configuration.isPressed ? 0.1 : 0.04))
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
             }
+            .workspaceButtonFeedback(isPressed: configuration.isPressed, cornerRadius: 8)
     }
 }
 
@@ -1064,11 +1069,13 @@ private struct PlanDraftPrimaryButtonStyle: ButtonStyle {
             .foregroundStyle(Color(red: 236 / 255, green: 254 / 255, blue: 255 / 255))
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
+            .frame(minHeight: 34)
             .background(Color(red: 34 / 255, green: 211 / 255, blue: 238 / 255).opacity(configuration.isPressed ? 0.28 : 0.16))
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(Color(red: 34 / 255, green: 211 / 255, blue: 238 / 255).opacity(0.4), lineWidth: 1)
             }
+            .workspaceButtonFeedback(isPressed: configuration.isPressed, cornerRadius: 8)
     }
 }

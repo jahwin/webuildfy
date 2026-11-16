@@ -6,6 +6,23 @@ use serde_json::{json, Value};
 
 use crate::{Error, Result};
 
+pub(crate) const CUSTOM_PROVIDER_ID: &str = "webuildfy_custom";
+pub(crate) const CUSTOM_PROVIDER_KEY_ENV: &str = "WEBUILDFY_CODEX_PROVIDER_API_KEY";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct CodexCustomProvider {
+    pub base_url: String,
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for CodexCustomProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexCustomProvider")
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SandboxMode {
     #[serde(rename = "read-only")]
@@ -22,6 +39,7 @@ pub struct CodexConfig {
     pub executable: PathBuf,
     pub home: PathBuf,
     pub model: Option<String>,
+    pub custom_provider: Option<CodexCustomProvider>,
     pub effort: Option<String>,
     pub sandbox: SandboxMode,
     pub request_timeout: Duration,
@@ -38,6 +56,7 @@ impl Default for CodexConfig {
             // Separate from the user's CLI/app credentials: logout only affects Webuildfy.
             home: home.join("Library/Application Support/com.webuildfy.macos/codex"),
             model: None,
+            custom_provider: None,
             effort: None,
             sandbox: SandboxMode::WorkspaceWrite,
             request_timeout: Duration::from_secs(60),
@@ -57,6 +76,28 @@ impl CodexConfig {
             return Err(Error::Initialization(
                 "Codex timeouts must be greater than zero".into(),
             ));
+        }
+        if let Some(provider) = &self.custom_provider {
+            let valid_url = url::Url::parse(&provider.base_url).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && !provider.base_url.chars().any(char::is_whitespace)
+            });
+            if !valid_url {
+                return Err(Error::Initialization(
+                    "Enter a valid HTTP or HTTPS base URL for the custom Codex provider.".into(),
+                ));
+            }
+            if provider.api_key.is_empty() || !provider.api_key.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(Error::Initialization("Enter an API key for this Codex provider URL.".into()));
+            }
+            if self.model.as_deref().is_none_or(|model| model.trim().is_empty()) {
+                return Err(Error::Initialization("Enter the model ID for the custom Codex provider.".into()));
+            }
         }
         if let Some(effort) = &self.effort {
             if !["low", "medium", "high", "xhigh"].contains(&effort.as_str()) {
@@ -89,6 +130,9 @@ impl CodexConfig {
         });
         if let Some(model) = &self.model {
             params["model"] = json!(model);
+        }
+        if self.custom_provider.is_some() {
+            params["modelProvider"] = json!(CUSTOM_PROVIDER_ID);
         }
         params
     }

@@ -6,9 +6,10 @@ struct WorkspaceFileEditorKeyMonitor: NSViewRepresentable {
     var onClose: () -> Void
     var onBack: (() -> Void)? = nil
     var onForward: (() -> Void)? = nil
+    var onFind: (() -> Bool)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSave: onSave, onClose: onClose, onBack: onBack, onForward: onForward)
+        Coordinator(onSave: onSave, onClose: onClose, onBack: onBack, onForward: onForward, onFind: onFind)
     }
 
     func makeNSView(context: Context) -> NSView {
@@ -25,6 +26,7 @@ struct WorkspaceFileEditorKeyMonitor: NSViewRepresentable {
         context.coordinator.onClose = onClose
         context.coordinator.onBack = onBack
         context.coordinator.onForward = onForward
+        context.coordinator.onFind = onFind
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -36,14 +38,16 @@ struct WorkspaceFileEditorKeyMonitor: NSViewRepresentable {
         var onClose: () -> Void
         var onBack: (() -> Void)? = nil
         var onForward: (() -> Void)? = nil
+        var onFind: (() -> Bool)?
         var monitor: Any?
         weak var view: NSView?
 
-        init(onSave: @escaping () -> Void, onClose: @escaping () -> Void, onBack: (() -> Void)?, onForward: (() -> Void)?) {
+        init(onSave: @escaping () -> Void, onClose: @escaping () -> Void, onBack: (() -> Void)?, onForward: (() -> Void)?, onFind: (() -> Bool)?) {
             self.onSave = onSave
             self.onClose = onClose
             self.onBack = onBack
             self.onForward = onForward
+            self.onFind = onFind
         }
 
         func start() {
@@ -51,6 +55,10 @@ struct WorkspaceFileEditorKeyMonitor: NSViewRepresentable {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self, let window = self.view?.window, event.window === window else { return event }
                 let characters = event.charactersIgnoringModifiers?.lowercased()
+                if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                   characters == "f", self.onFind?() == true {
+                    return nil
+                }
                 if event.modifierFlags.contains(.command), characters == "s" {
                     let save = self.onSave
                     DispatchQueue.main.async(execute: save)

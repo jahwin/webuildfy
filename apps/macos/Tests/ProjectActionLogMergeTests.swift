@@ -21,4 +21,20 @@ final class ProjectActionLogMergeTests: XCTestCase {
         XCTAssertTrue(merged.contains("ready on 3000"))
         XCTAssertTrue(merged.contains("already in use"))
     }
+
+    func testSnapshotOverlapKeepsOutputThatArrivedWhileItWasInFlight() {
+        // The host answered with everything up to "three"; the stream added
+        // "four" before the snapshot landed.
+        let remote = "one\ntwo\nthree\n"
+        let local = "two\nthree\nfour\n"
+        let merged = ProjectWorkspaceViewModel.mergedActionLogs(local: local, remote: remote)
+        XCTAssertEqual(merged, "one\ntwo\nthree\nfour\n")
+    }
+
+    func testOverlapSplicesFromTheLastMatchingLine() {
+        let remote = "build start\nbuild done\n"
+        let local = "build done\nserve ready\n"
+        let merged = ProjectWorkspaceViewModel.mergedActionLogs(local: local, remote: remote)
+        XCTAssertEqual(merged, "build start\nbuild done\nserve ready\n")
+    }
 }

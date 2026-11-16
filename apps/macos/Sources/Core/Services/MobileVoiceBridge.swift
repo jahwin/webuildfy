@@ -57,7 +57,9 @@ enum MobileVoiceBridge {
         guard let project = workspace.project else { throw VoiceAgentError("Open a project on the Mac first.") }
         let settings = try VoiceAgentController.loadSettings(databaseURL: workspace.workspaceDatabaseURL)
         let personality = VoiceAgentPersonality.resolve(saved: settings.personality, developerName: settings.developerName)
-        let awareness = String(decoding: workspace.voiceAwarenessText().utf8.prefix(8_000), as: UTF8.self)
+        let awareness = String(decoding: workspace.voiceAwarenessText(includeProjectMemory: false).utf8.prefix(6_000), as: UTF8.self)
+        let memory = String(decoding: workspace.projectMemoryContext().utf8.prefix(8_000), as: UTF8.self)
+        let context = [awareness, memory].filter { !$0.isEmpty }.joined(separator: "\n\n")
         var config: [String: Any] = [
             "mode": settings.mode.rawValue,
             "apiKey": settings.apiKey,
@@ -70,10 +72,10 @@ enum MobileVoiceBridge {
             }
             config["instructions"] = VoiceAgentInstructions.gptLiveConversation(
                 project: project, developerName: settings.developerName, voiceAgentName: settings.voiceAgentName,
-                personality: personality, awareness: ""
+                personality: personality, awareness: memory
             )
             config["backendInstructions"] = VoiceAgentInstructions.gptLiveBackend(
-                project: project, voiceAgentName: settings.voiceAgentName, awareness: awareness
+                project: project, voiceAgentName: settings.voiceAgentName, awareness: context
             )
             config["tools"] = VoiceAgentToolCatalog.definitions.map { $0.chatPayload() }
             config["backendBaseURL"] = settings.backendBaseURL
@@ -82,7 +84,7 @@ enum MobileVoiceBridge {
         } else {
             config["instructions"] = VoiceAgentInstructions.realtime(
                 project: project, developerName: settings.developerName, voiceAgentName: settings.voiceAgentName,
-                personality: personality, awareness: awareness
+                personality: personality, awareness: context
             )
             config["tools"] = VoiceAgentToolCatalog.definitions.map { $0.realtimePayload() }
         }

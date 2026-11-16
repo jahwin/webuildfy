@@ -6,6 +6,7 @@ struct WorkspaceProjectActionLogsModal: View {
 
     @State private var sendError: String?
     @State private var isSending = false
+    @State private var followsOutput = true
 
     private var action: ProjectAction? {
         guard let id = viewModel.projectActionLogsActionId else { return nil }
@@ -30,6 +31,7 @@ struct WorkspaceProjectActionLogsModal: View {
         }
         .task(id: viewModel.projectActionLogsActionId) {
             sendError = nil
+            followsOutput = true
             guard let action else { return }
             _ = await viewModel.fetchProjectActionLogs(action)
         }
@@ -39,6 +41,7 @@ struct WorkspaceProjectActionLogsModal: View {
         VStack(spacing: 0) {
             header(action)
             logBody
+            toolbar(action)
             if !logs.isEmpty {
                 footer(action)
             }
@@ -72,21 +75,6 @@ struct WorkspaceProjectActionLogsModal: View {
 
             Spacer(minLength: 8)
 
-            if action.isRunning, action.isLongRunning {
-                Button {
-                    Task { await viewModel.stopProjectAction(action) }
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color(red: 252 / 255, green: 165 / 255, blue: 165 / 255))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255).opacity(0.18))
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            }
-
             Text(action.isRunning ? "Running" : "Idle")
                 .font(.system(size: 9, weight: .bold))
                 .textCase(.uppercase)
@@ -116,9 +104,77 @@ struct WorkspaceProjectActionLogsModal: View {
     }
 
     private var logBody: some View {
-        ProjectActionLogView(text: logs)
+        ProjectActionLogView(text: logs, followsOutput: followsOutput)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(red: 8 / 255, green: 8 / 255, blue: 10 / 255).opacity(0.95))
+    }
+
+    /// Mirrors the Rust action panel: follow the live tail, jump to the preview,
+    /// or start/stop the action without leaving its output.
+    private func toolbar(_ action: ProjectAction) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Toggle(isOn: $followsOutput) {
+                Text("Follow output")
+                    .font(.system(size: 11))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .foregroundStyle(Color.white.opacity(0.72))
+
+            Spacer(minLength: 8)
+
+            if action.effectivePreviewURL != nil {
+                Button {
+                    viewModel.openProjectActionPreview(action)
+                    close()
+                } label: {
+                    Label("Open preview", systemImage: "arrow.up.right.square")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(WorkspaceButtonStyle())
+                .foregroundStyle(Color.white.opacity(0.82))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+
+            Button {
+                Task {
+                    if action.isRunning {
+                        await viewModel.stopProjectAction(action)
+                    } else {
+                        await viewModel.runProjectAction(action)
+                    }
+                }
+            } label: {
+                Label(
+                    action.isRunning ? "Stop" : "Run",
+                    systemImage: action.isRunning ? "stop.fill" : "play.fill"
+                )
+                .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(WorkspaceButtonStyle())
+            .foregroundStyle(
+                action.isRunning
+                    ? Color(red: 252 / 255, green: 165 / 255, blue: 165 / 255)
+                    : Color(red: 134 / 255, green: 239 / 255, blue: 172 / 255)
+            )
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                action.isRunning
+                    ? Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255).opacity(0.18)
+                    : Color(red: 34 / 255, green: 197 / 255, blue: 94 / 255).opacity(0.18)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.white.opacity(0.03))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+        }
     }
 
     private func footer(_ action: ProjectAction) -> some View {
@@ -147,7 +203,7 @@ struct WorkspaceProjectActionLogsModal: View {
                         .font(.system(size: 11, weight: .semibold))
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .foregroundStyle(Color(red: 237 / 255, green: 233 / 255, blue: 254 / 255))
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -169,7 +225,7 @@ struct WorkspaceProjectActionLogsModal: View {
                 .font(.system(size: 12, weight: .semibold))
                 .frame(width: 26, height: 26)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .foregroundStyle(Color.white.opacity(disabled ? 0.35 : 0.82))
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .disabled(disabled)
@@ -245,6 +301,8 @@ enum ProjectActionLogText {
 /// retained log or animating a giant Text view for every output event.
 struct ProjectActionLogView: NSViewRepresentable {
     let text: String
+    /// Pin the viewport to the newest output unless the reader turned following off.
+    var followsOutput: Bool = true
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -276,27 +334,37 @@ struct ProjectActionLogView: NSViewRepresentable {
         guard let view = scroll.documentView as? NSTextView else { return }
         let displayed = ProjectActionLogText.displayed(text)
         let previous = context.coordinator.displayed
-        guard displayed != previous else { return }
-        if !previous.isEmpty, displayed.hasPrefix(previous) {
-            let remainder = String(decoding: displayed.utf8.dropFirst(previous.utf8.count), as: UTF8.self)
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: view.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
-                .foregroundColor: view.textColor ?? NSColor.textColor,
-            ]
-            view.textStorage?.append(NSAttributedString(string: remainder, attributes: attributes))
-        } else {
-            view.string = displayed
+        let followChanged = followsOutput != context.coordinator.follows
+        context.coordinator.follows = followsOutput
+        var changed = false
+        if displayed != previous {
+            if !previous.isEmpty, displayed.hasPrefix(previous) {
+                let remainder = String(decoding: displayed.utf8.dropFirst(previous.utf8.count), as: UTF8.self)
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: view.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+                    .foregroundColor: view.textColor ?? NSColor.textColor,
+                ]
+                view.textStorage?.append(NSAttributedString(string: remainder, attributes: attributes))
+            } else {
+                view.string = displayed
+            }
+            context.coordinator.displayed = displayed
+            changed = true
         }
-        context.coordinator.displayed = displayed
         // Resolve the bounded document before scrolling. With deferred text
         // layout, scrollToEndOfDocument can otherwise stop at an old height.
         if let container = view.textContainer {
             view.layoutManager?.ensureLayout(for: container)
         }
-        view.scrollRangeToVisible(NSRange(location: view.string.utf16.count, length: 0))
+        // Either new output or turning Follow back on should jump to the tail;
+        // leave the reader's scroll position alone otherwise.
+        if followsOutput, changed || followChanged {
+            view.scrollRangeToVisible(NSRange(location: view.string.utf16.count, length: 0))
+        }
     }
 
     final class Coordinator {
         var displayed = ""
+        var follows = true
     }
 }

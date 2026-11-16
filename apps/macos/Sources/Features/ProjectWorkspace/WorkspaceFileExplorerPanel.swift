@@ -16,7 +16,8 @@ struct WorkspaceFileExplorerPanel: View {
     @Bindable var model: WorkspaceFileExplorerModel
     let project: Project
     var isHiddenForCapture = false
-    var previewSize: CGSize
+    var compactBounds: CGRect
+    var workspaceSize: CGSize
     let onClose: () -> Void
     let onAddContext: (WorkspaceFileEntry) -> Void
 
@@ -28,16 +29,12 @@ struct WorkspaceFileExplorerPanel: View {
     @State private var menuPath: String?
     @State private var isDragging = false
 
+    private var isExpanded: Bool { model.openFile != nil }
+
     var body: some View {
         panel
-            .frame(width: panelWidth, alignment: .topLeading)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(key: PanelSizeKey.self, value: proxy.size)
-                }
-            }
             .onPreferenceChange(PanelSizeKey.self) { size in
-                guard size.width > 1, size.height > 1 else { return }
+                guard !isExpanded, size.width > 1, size.height > 1 else { return }
                 panelSize = size
                 origin = clamped(origin)
             }
@@ -49,7 +46,10 @@ struct WorkspaceFileExplorerPanel: View {
                     menuPath = nil
                 }
             }
-            .offset(x: origin.x, y: origin.y)
+            .offset(
+                x: isExpanded ? (workspaceSize.width - expandedSize.width) / 2 : compactBounds.minX + origin.x,
+                y: isExpanded ? (workspaceSize.height - expandedSize.height) / 2 : compactBounds.minY + origin.y
+            )
             .opacity(isHiddenForCapture ? 0 : 1)
             .allowsHitTesting(!isHiddenForCapture)
             .accessibilityHidden(isHiddenForCapture)
@@ -62,24 +62,67 @@ struct WorkspaceFileExplorerPanel: View {
             .onChange(of: model.entries.map(\.path)) { _, _ in
                 menuPath = nil
             }
+            .disabled(model.isDeleting)
+            .alert(discardTitle, isPresented: $model.confirmDiscardEdits) {
+                Button("Discard Changes", role: .destructive) {
+                    Task { await model.confirmEditorDiscard() }
+                }
+                Button("Cancel", role: .cancel) { model.cancelDiscardEdits() }
+            }
     }
 
     private var panel: some View {
+        HStack(spacing: 0) {
+            sidebar
+                .fixedSize(horizontal: false, vertical: !isExpanded)
+                .frame(width: isExpanded ? min(panelWidth, expandedSize.width * 0.30) : panelWidth)
+                .background {
+                    if !isExpanded {
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: PanelSizeKey.self, value: proxy.size)
+                        }
+                    }
+                }
+            if isExpanded {
+                Rectangle().fill(Color.white.opacity(0.1)).frame(width: 1)
+                WorkspaceFileEditorPane(
+                    model: model,
+                    searchWidth: min(290, max(200, expandedSize.width * 0.23)),
+                    enablesShortcuts: !isHiddenForCapture && !model.presentsModal && !model.confirmDiscardEdits && !model.isDeleting
+                )
+                .transition(.opacity)
+            }
+        }
+        .frame(
+            width: isExpanded ? expandedSize.width : panelWidth,
+            height: isExpanded ? expandedSize.height : panelSize.height,
+            alignment: .topLeading
+        )
+        .background {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(red: 24 / 255, green: 24 / 255, blue: 27 / 255).opacity(isExpanded ? 1 : 0.94))
+        }
+        .clipShape(.rect(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .background {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.black.opacity(0.28))
+                .shadow(color: Color.black.opacity(0.3), radius: isExpanded ? 24 : 12, y: 8)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var sidebar: some View {
         VStack(spacing: 0) {
             header.zIndex(3)
             meta.zIndex(2)
             toolbar.zIndex(1)
             list
-            hint
-        }
-        .background {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(red: 24 / 255, green: 24 / 255, blue: 27 / 255).opacity(0.94))
-                .shadow(color: Color.black.opacity(0.3), radius: 12, y: 8)
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+            if !isExpanded { hint }
         }
         .overlayPreferenceValue(ExplorerRowAnchorKey.self) { anchors in
             if let menuPath, let entry = model.entries.first(where: { $0.path == menuPath }), let anchor = anchors[menuPath] {
@@ -160,6 +203,7 @@ struct WorkspaceFileExplorerPanel: View {
         .contentShape(Rectangle())
         .gesture(dragGesture)
         .onHover { hovering in
+            guard !isExpanded else { return }
             if isDragging {
                 NSCursor.closedHand.set()
             } else if hovering {
@@ -265,6 +309,7 @@ struct WorkspaceFileExplorerPanel: View {
             }
         }
         .menuStyle(.borderlessButton)
+        .workspaceButtonFeedback(cornerRadius: 12)
         .disabled(model.isLoading)
         .opacity(model.isLoading ? 0.55 : 1)
         .help(active?.path ?? "")
@@ -319,7 +364,7 @@ struct WorkspaceFileExplorerPanel: View {
     }
 
     private var list: some View {
-        ExplorerFileList(maxHeight: listMaxHeight) {
+        ExplorerFileList(maxHeight: listMaxHeight, fillsAvailableHeight: isExpanded) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if let error = model.error {
                     Text(error)
@@ -341,6 +386,7 @@ struct WorkspaceFileExplorerPanel: View {
                     ExplorerEntryRow(
                         entry: entry,
                         isMenuOpen: menuPath == entry.path,
+                        isActive: model.openFile?.path == entry.path,
                         onOpen: {
                             closeTransientMenus()
                             model.openEditor(for: entry)
@@ -394,6 +440,7 @@ struct WorkspaceFileExplorerPanel: View {
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 2, coordinateSpace: .global)
             .onChanged { value in
+                guard !isExpanded else { return }
                 if dragOrigin == nil {
                     dragOrigin = origin
                     isDragging = true
@@ -405,6 +452,7 @@ struct WorkspaceFileExplorerPanel: View {
                 )
             }
             .onEnded { _ in
+                guard dragOrigin != nil else { return }
                 dragOrigin = nil
                 isDragging = false
                 NSCursor.openHand.set()
@@ -414,6 +462,19 @@ struct WorkspaceFileExplorerPanel: View {
     private var panelWidth: CGFloat {
         let available = previewSize.width > 1 ? previewSize.width : 288
         return min(288, max(220, available - 28))
+    }
+
+    private var previewSize: CGSize { compactBounds.size }
+
+    private var expandedSize: CGSize {
+        CGSize(width: min(1440, max(1, workspaceSize.width - 64)), height: max(1, workspaceSize.height - 80))
+    }
+
+    private var discardTitle: String {
+        if let file = model.tabPendingDiscard {
+            return "Discard unsaved changes to \(file.name)?"
+        }
+        return "Discard unsaved changes in all open files?"
     }
 
     private var panelMaxHeight: CGFloat {
@@ -459,9 +520,6 @@ struct WorkspaceFileExplorerModals: View {
             if model.nameDialog != nil {
                 WorkspaceFileNameModal(model: model)
             }
-            if model.openFile != nil {
-                WorkspaceFileEditorModal(model: model)
-            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .alert(deleteTitle, isPresented: deletePresented) {
@@ -496,6 +554,9 @@ struct WorkspaceFileExplorerModals: View {
 
     private var deleteMessage: String {
         let kind = model.pendingDelete?.isDirectory == true ? "folder" : "file"
+        if let entry = model.pendingDelete, model.deleteDiscardsEditorChanges(entry) {
+            return "This \(kind) will be removed from disk and its unsaved edits will be discarded."
+        }
         return "This \(kind) will be removed from disk. This cannot be undone."
     }
 }
@@ -503,6 +564,7 @@ struct WorkspaceFileExplorerModals: View {
 private struct ExplorerEntryRow: View {
     let entry: WorkspaceFileEntry
     let isMenuOpen: Bool
+    var isActive = false
     let onOpen: () -> Void
     let onMenu: () -> Void
     let onAdd: () -> Void
@@ -533,7 +595,7 @@ private struct ExplorerEntryRow: View {
                 .padding(.vertical, 6)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .help(entry.isDirectory
                 ? "\(entry.name) — click to open, right-click for options, or use + to add context"
                 : "\(entry.name) — click to edit, right-click for options, or use + to add context")
@@ -550,7 +612,7 @@ private struct ExplorerEntryRow: View {
             ExplorerAddButton(help: "Add \(entry.name) to coding agent context", action: onAdd)
                 .padding(.trailing, 6)
         }
-        .background(isHovering ? Color.white.opacity(0.06) : Color.clear)
+        .background(Color.white.opacity(isActive ? 0.12 : (isHovering ? 0.06 : 0)))
         .onHover { isHovering = $0 }
         .contextMenu {
             Button("Rename \(entry.isDirectory ? "folder" : "file")", action: onRename)
@@ -610,7 +672,7 @@ private struct ExplorerEntryMenu: View {
             .padding(.vertical, 7)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
     }
 }
 
@@ -731,7 +793,7 @@ private struct WorkspaceFileNameModal: View {
                 Button("Cancel") {
                     model.cancelNameDialog()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .foregroundStyle(Color.white.opacity(0.82))
                 .disabled(model.isNameSubmitting)
 
@@ -755,7 +817,7 @@ private struct WorkspaceFileNameModal: View {
                             .fill(model.isNameSubmitting ? Color.white.opacity(0.12) : StarterTheme.violet)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .disabled(model.isNameSubmitting)
             }
             .padding(.horizontal, 16)
@@ -805,69 +867,142 @@ private struct WorkspaceFileNameModal: View {
     }
 }
 
-private struct WorkspaceFileEditorModal: View {
+private struct WorkspaceFileEditorPane: View {
     @Bindable var model: WorkspaceFileExplorerModel
+    var searchWidth: CGFloat
+    var enablesShortcuts: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showsSearch = false
+    @State private var searchFocusRequest = 0
     @State private var reviewsVoiceUpdate = false
 
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.72)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    model.requestCloseEditor()
+        VStack(spacing: 0) {
+            tabBar
+            editorHeader
+            HStack(spacing: 0) {
+                editorBody
+                if showsSearch {
+                    Divider()
+                    WorkspaceFileSearchPanel(model: model, focusRequest: searchFocusRequest, onClose: closeSearch)
+                        .frame(width: searchWidth)
+                        .transition(.opacity)
                 }
-
-            GeometryReader { geometry in
-                let verticalInset: CGFloat = 55
-                let horizontalInset = max(24, geometry.size.width * 0.025)
-
-                VStack(spacing: 0) {
-                    editorHeader
-                    editorBody
-                        .frame(minHeight: 240)
-                    editorFooter
-                }
-                .frame(
-                    width: max(360, geometry.size.width - horizontalInset * 2),
-                    height: max(320, geometry.size.height - verticalInset * 2)
-                )
-                .background(Color(red: 14 / 255, green: 14 / 255, blue: 16 / 255).opacity(0.98))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
-                }
-                .shadow(color: Color.black.opacity(0.55), radius: 32, y: 16)
-                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center)
             }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: showsSearch)
+            editorFooter
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(red: 14 / 255, green: 14 / 255, blue: 16 / 255))
         .background {
-            WorkspaceFileEditorKeyMonitor(
-                onSave: {
-                    guard !model.isEditorLoading, !model.isEditorSaving, model.isEditorDirty else { return }
-                    Task { await model.saveEditor() }
-                },
-                onClose: { model.requestCloseEditor() },
-                onBack: { Task { await model.goBackInEditor() } },
-                onForward: { Task { await model.goForwardInEditor() } }
-            )
-        }
-        .alert("You have unsaved changes in one or more files. Close without saving?", isPresented: $model.confirmDiscardEdits) {
-            Button("Close", role: .destructive) {
-                model.discardEditor()
+            if enablesShortcuts {
+                WorkspaceFileEditorKeyMonitor(
+                    onSave: {
+                        guard !model.isEditorBusy, model.isEditorDirty else { return }
+                        Task { await model.saveEditor() }
+                    },
+                    onClose: {
+                        if showsSearch { closeSearch() }
+                        else { model.requestCloseEditor() }
+                    },
+                    onBack: { Task { await model.goBackInEditor() } },
+                    onForward: { Task { await model.goForwardInEditor() } },
+                    onFind: {
+                        guard !model.isEditorLoading, model.editorLoadError == nil else { return false }
+                        openSearch()
+                        return true
+                    }
+                )
             }
-            Button("Cancel", role: .cancel) {}
         }
+        .onChange(of: model.openFile?.path) { _, _ in reviewsVoiceUpdate = false }
+    }
+
+    private func openSearch() {
+        showsSearch = true
+        searchFocusRequest += 1
+    }
+
+    private func closeSearch() {
+        showsSearch = false
+        if let editor = model.editorTextSource.textView {
+            editor.window?.makeFirstResponder(editor)
+        }
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 8) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 2) {
+                        ForEach(model.visitedEditorFiles, id: \.path) { file in
+                            editorTab(file)
+                                .id(file.path)
+                        }
+                    }
+                    .padding(.leading, 8)
+                }
+                .scrollIndicators(.hidden)
+                .onChange(of: model.openFile?.path) { _, path in
+                    if let path { proxy.scrollTo(path) }
+                }
+            }
+
+            ExplorerIconButton(systemImage: "xmark", isDisabled: model.isEditorBusy, help: "Close all editor tabs") {
+                model.requestCloseEditor()
+            }
+            .padding(.trailing, 8)
+        }
+        .frame(height: 42)
+        .background(Color.white.opacity(0.05))
+    }
+
+    private func editorTab(_ file: WorkspaceFileTarget) -> some View {
+        let isActive = file.path == model.openFile?.path
+        let isDirty = model.editorFileIsDirty(file.path)
+        return HStack(spacing: 2) {
+            Button {
+                Task { await model.revisitEditorFile(file) }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(file.name)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if isDirty {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .font(.system(size: 11, weight: isActive ? .semibold : .regular))
+                .foregroundStyle(Color.white.opacity(isActive ? 0.95 : 0.65))
+                .padding(.leading, 8)
+                .frame(height: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(WorkspaceButtonStyle())
+            .accessibilityAddTraits(isActive ? .isSelected : [])
+            .accessibilityValue(isDirty ? "Unsaved changes" : "")
+            .help(file.path)
+
+            ExplorerIconButton(systemImage: "xmark", size: 24, iconSize: 9, help: "Close \(file.name)") {
+                Task { await model.requestCloseEditorTab(file) }
+            }
+        }
+        .padding(.trailing, 3)
+        .frame(maxWidth: 190)
+        .background(Color.white.opacity(isActive ? 0.13 : 0.03), in: RoundedRectangle(cornerRadius: 6))
+        .disabled(model.isEditorBusy)
     }
 
     private var editorHeader: some View {
         HStack(alignment: .top, spacing: 12) {
             HStack(spacing: 4) {
-                ExplorerIconButton(systemImage: "chevron.left", isDisabled: model.editorHistory.back.isEmpty || model.isEditorNavigating || model.isEditorSaving, help: "Go Back (⌘[)") {
+                ExplorerIconButton(systemImage: "chevron.left", isDisabled: model.editorHistory.back.isEmpty || model.isEditorBusy, help: "Go Back (⌘[)") {
                     Task { await model.goBackInEditor() }
                 }
-                ExplorerIconButton(systemImage: "chevron.right", isDisabled: model.editorHistory.forward.isEmpty || model.isEditorNavigating || model.isEditorSaving, help: "Go Forward (⌘])") {
+                ExplorerIconButton(systemImage: "chevron.right", isDisabled: model.editorHistory.forward.isEmpty || model.isEditorBusy, help: "Go Forward (⌘])") {
                     Task { await model.goForwardInEditor() }
                 }
             }
@@ -906,17 +1041,21 @@ private struct WorkspaceFileEditorModal: View {
                             .fill(Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.22))
                     }
                 }
-                .buttonStyle(.plain)
-                .disabled(model.isEditorLoading || model.isEditorSaving || !model.isEditorDirty)
-                .opacity(model.isEditorLoading || model.isEditorSaving || !model.isEditorDirty ? 0.45 : 1)
+                .buttonStyle(WorkspaceButtonStyle())
+                .disabled(model.isEditorBusy || !model.isEditorDirty)
+                .opacity(model.isEditorBusy || !model.isEditorDirty ? 0.45 : 1)
 
-                ExplorerIconButton(
-                    systemImage: "xmark",
-                    isDisabled: model.isEditorSaving,
-                    help: "Close file editor"
-                ) {
-                    model.requestCloseEditor()
+                Button(action: openSearch) {
+                    Label("Find", systemImage: "magnifyingglass")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 9)
+                        .frame(height: 28)
+                        .background(Color.white.opacity(showsSearch ? 0.16 : 0.08), in: RoundedRectangle(cornerRadius: 6))
                 }
+                .buttonStyle(WorkspaceButtonStyle())
+                .fixedSize()
+                .disabled(model.isEditorLoading || model.editorLoadError != nil)
+                .help("Find and Replace in the current file (⌘F)")
             }
         }
         .padding(.horizontal, 14)
@@ -938,7 +1077,7 @@ private struct WorkspaceFileEditorModal: View {
                         .font(.system(size: 12))
                 }
                 .foregroundStyle(Color.white.opacity(0.62))
-            } else if let editorError = model.editorError, model.editorContent.isEmpty {
+            } else if let editorError = model.editorLoadError {
                 Text(editorError)
                     .font(.system(size: 12))
                     .foregroundStyle(StarterTheme.errorText)
@@ -957,6 +1096,7 @@ private struct WorkspaceFileEditorModal: View {
                     onTyping: { model.noteEditorTyping() },
                     navigation: model.editorNavigation,
                     reveal: model.editorNavigation.reveal,
+                    usesFindBar: false,
                     lookup: { offset, query in try await model.symbolLocations(offset: offset, query: query) },
                     onNavigate: { location in Task { await model.goToSymbol(location) } }
                 )
@@ -977,6 +1117,7 @@ private struct WorkspaceFileEditorModal: View {
                 .help(footerStatus)
             if model.pendingVoiceDiskContent != nil {
                 Button("Review update") { reviewsVoiceUpdate = true }
+                    .workspaceButtonFeedback()
                     .popover(isPresented: $reviewsVoiceUpdate) {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("The agent updated this file while you kept editing.").font(.headline)
@@ -990,22 +1131,13 @@ private struct WorkspaceFileEditorModal: View {
                             if (model.pendingVoiceDiskContent?.count ?? 0) > 50_000 { Text("Preview limited to the first 50,000 characters.").font(.caption) }
                             HStack {
                                 Button("Keep My Draft") { model.resolveVoiceDiskChange(useUpdatedFile: false); reviewsVoiceUpdate = false }
+                                    .workspaceButtonFeedback()
                                 Button("Use Agent Version") { model.resolveVoiceDiskChange(useUpdatedFile: true); reviewsVoiceUpdate = false }
+                                    .workspaceButtonFeedback()
                             }
+                            .controlSize(.large)
                         }.padding(16).frame(width: 560)
                     }
-            }
-            if model.visitedEditorFiles.count > 1 {
-                Menu("Open files (\(model.visitedEditorFiles.count))") {
-                    ForEach(model.visitedEditorFiles, id: \.path) { file in
-                        Button("\(model.editorFileIsDirty(file.path) ? "● " : "")\(file.path)") {
-                            Task { await model.revisitEditorFile(file) }
-                        }
-                    }
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .disabled(model.isEditorNavigating || model.isEditorSaving)
             }
             Spacer()
             Text("⌘S Save and format · F12 Definition")
@@ -1023,7 +1155,7 @@ private struct WorkspaceFileEditorModal: View {
 
     private var footerStatus: String {
         if model.pendingVoiceDiskContent != nil { return "Updated file needs review" }
-        if let editorError = model.editorError, !model.editorContent.isEmpty {
+        if let editorError = model.editorError {
             return editorError
         }
         if model.isEditorNavigating { return "Opening symbol…" }
@@ -1032,7 +1164,7 @@ private struct WorkspaceFileEditorModal: View {
     }
 
     private var footerColor: Color {
-        if model.editorError != nil, !model.editorContent.isEmpty {
+        if model.editorError != nil {
             return StarterTheme.errorText
         }
         if model.hasUnsavedEditorChanges {
@@ -1058,7 +1190,7 @@ private struct ExplorerAddButton: View {
                         .fill(Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255).opacity(isHovering ? 0.34 : 0.14))
                 }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .help(help)
         .accessibilityLabel(help)
         .onHover { isHovering = $0 }
@@ -1067,6 +1199,7 @@ private struct ExplorerAddButton: View {
 
 private struct ExplorerFileList<Content: View>: View {
     let maxHeight: CGFloat
+    var fillsAvailableHeight: Bool
     @ViewBuilder var content: () -> Content
     @State private var contentHeight: CGFloat = 48
 
@@ -1079,7 +1212,8 @@ private struct ExplorerFileList<Content: View>: View {
                     }
                 }
         }
-        .frame(height: min(max(contentHeight, 48), maxHeight))
+        .frame(height: fillsAvailableHeight ? nil : min(max(contentHeight, 48), maxHeight))
+        .frame(maxHeight: fillsAvailableHeight ? .infinity : nil)
         .onPreferenceChange(ExplorerListHeightKey.self) { height in
             if height > 1 {
                 contentHeight = height
@@ -1088,7 +1222,7 @@ private struct ExplorerFileList<Content: View>: View {
     }
 }
 
-private struct ExplorerIconButton: View {
+struct ExplorerIconButton: View {
     let systemImage: String
     var size: CGFloat = 24
     var iconSize: CGFloat = 12
@@ -1118,7 +1252,7 @@ private struct ExplorerIconButton: View {
                     .fill(Color.white.opacity(isActive ? 0.14 : (isHovering && !isDisabled ? 0.12 : 0.06)))
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(isDisabled)
         .opacity(isDisabled && !showsProgress ? 0.4 : 1)
         .help(help)

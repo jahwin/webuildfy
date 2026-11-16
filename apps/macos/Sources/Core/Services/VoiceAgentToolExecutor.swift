@@ -198,7 +198,7 @@ extension ProjectWorkspaceViewModel {
         WorkspaceVoiceEditorTarget(context: isFilesOpen ? fileExplorer.voiceEditorContext() : nil)
     }
 
-    func voiceAwarenessText(editorTarget: WorkspaceVoiceEditorTarget? = nil) -> String {
+    func voiceAwarenessText(editorTarget: WorkspaceVoiceEditorTarget? = nil, includeProjectMemory: Bool = true) -> String {
         if isFilesOpen { fileExplorer.refreshVoiceEditorScopes() }
         var lines: [String] = []
         let editor = editorTarget ?? captureVoiceEditorTarget()
@@ -220,7 +220,7 @@ extension ProjectWorkspaceViewModel {
             case .loading:
                 lines.append("A pending approval is being explained. Wait for its summary before describing the action.")
             case .unavailable:
-                lines.append("A pending approval could not be explained. The user can check Commit & Summary settings and retry, or decline. Do not guess what the action does.")
+                lines.append("A pending approval could not be explained. The user can check Commit, Summary & Memory settings and retry, or decline. Do not guess what the action does.")
             }
         }
         if isFilesOpen, fileExplorer.isEditorLoading { lines.append("The editor is loading a new file; no cursor target is ready yet.") }
@@ -246,6 +246,10 @@ extension ProjectWorkspaceViewModel {
         }
         if previewComputerUse?.phase == .running {
             lines.append("Computer use is happening in the preview right now. If the user wants that clicking or typing to stop, call stopPreviewTask. If they want the coding agent to stop, call stopCodingTask.")
+        }
+        if includeProjectMemory {
+            let memory = projectMemoryContext()
+            if !memory.isEmpty { lines.append(memory) }
         }
         return lines.joined(separator: "\n")
     }

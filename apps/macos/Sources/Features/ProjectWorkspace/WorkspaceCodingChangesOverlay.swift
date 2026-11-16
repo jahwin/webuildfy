@@ -178,7 +178,7 @@ struct CodingChangesOverlay: View {
                     .frame(width: 28, height: 28)
                     .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .help("Close")
         }
         .padding(.horizontal, 16)
@@ -267,7 +267,7 @@ struct CodingChangesOverlay: View {
                         Spacer(minLength: 0)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 decisionButton(title: "Decline", systemImage: "arrow.uturn.backward", accept: false, compact: true, disabled: controlsDisabled) {
                     declineCheckpoint = checkpoint
                 }
@@ -321,7 +321,7 @@ struct CodingChangesOverlay: View {
                     Spacer(minLength: 0)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .disabled(controlsDisabled)
             .help("View diff and edit file")
 
@@ -407,7 +407,7 @@ struct CodingChangesOverlay: View {
                     .stroke((accept ? acceptStroke : declineStroke).opacity(disabled ? 0.4 : 1), lineWidth: 1)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(disabled)
     }
 
@@ -419,7 +419,7 @@ struct CodingChangesOverlay: View {
                 .frame(width: 24, height: 24)
                 .background((accept ? acceptFill : declineFill).opacity(controlsDisabled ? 0.45 : 1), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(controlsDisabled)
         .help(help)
     }
@@ -669,7 +669,7 @@ private struct CodingCheckpointFileOverlay: View {
                             .fill(Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.22))
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .disabled(isEditorLoading || isSaving || !isDirty)
                 .opacity(isEditorLoading || isSaving || !isDirty ? 0.45 : 1)
             }
@@ -680,7 +680,7 @@ private struct CodingCheckpointFileOverlay: View {
                     .frame(width: 26, height: 26)
                     .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .help("Close")
         }
         .padding(.horizontal, 14)
@@ -818,7 +818,7 @@ private struct CodingCheckpointFileOverlay: View {
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(isBusy || isSaving)
     }
 
@@ -841,7 +841,7 @@ private struct CodingCheckpointFileOverlay: View {
             .padding(.vertical, 5)
             .background(tint.opacity(disabled ? 0.08 : 0.16), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(disabled)
     }
 

@@ -60,7 +60,7 @@ struct WorkspaceCodingChatBar: View {
                         if await viewModel.steerCodingRun(text) { draft = ""; viewModel.codingChatDraft = "" }
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .foregroundStyle(StarterTheme.purpleSoft)
                 .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isSendingCodingPrompt || !viewModel.agentContextItems.isEmpty)
                 .help("Apply a text instruction to the selected running task. Attachments can be sent with a new task.")
@@ -90,7 +90,7 @@ struct WorkspaceCodingChatBar: View {
                     in: Capsule()
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isSendingCodingPrompt)
             .opacity(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.55 : 1)
         }
@@ -116,7 +116,7 @@ struct WorkspaceCodingChatBar: View {
                     } label: {
                         captureThumbnail(item)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspaceButtonStyle())
                     .help("View, draw, or add text")
                 }
             }
@@ -152,6 +152,7 @@ struct WorkspaceCodingChatBar: View {
 struct WorkspaceCodingAgentPanel: View {
     @Bindable var viewModel: ProjectWorkspaceViewModel
     var bounds: CGSize
+    private let compactButtonStyle = WorkspaceButtonStyle(minimumSize: 28, cornerRadius: 4)
     @State private var pasteDraft = ""
     @State private var isPasting = false
     @State private var origin = CGPoint(x: 14, y: 12)
@@ -236,7 +237,6 @@ struct WorkspaceCodingAgentPanel: View {
                 }
             }
         }
-        .anchorPreference(key: CodingAgentAnchorKey.self, value: .bounds) { $0 }
         .offset(x: origin.x, y: origin.y)
         .onAppear {
             if !didPlace {
@@ -486,6 +486,7 @@ struct WorkspaceCodingAgentPanel: View {
         .padding(.top, 7)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Receiving \(count) preview\(count == 1 ? "" : "s")")
+        .anchorPreference(key: WorkspaceVisualHandoffAnchors.self, value: .bounds) { .init(panel: $0) }
     }
 
     private func bridgeSetupBar(_ setup: CodingBridgeSetupState) -> some View {
@@ -732,14 +733,18 @@ struct WorkspaceCodingAgentPanel: View {
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                         .lineLimit(2...4)
-                    Button("Add") {
+                    Button {
                         viewModel.addAgentContextText(pasteDraft)
                         pasteDraft = ""
                         isPasting = false
+                    } label: {
+                        Text("Add")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(StarterTheme.violet.opacity(0.22), in: RoundedRectangle(cornerRadius: 4))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(StarterTheme.violet)
-                    .controlSize(.small)
+                    .buttonStyle(compactButtonStyle)
                     .disabled(pasteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
@@ -764,7 +769,7 @@ struct WorkspaceCodingAgentPanel: View {
                                     .font(.system(size: 7, weight: .bold))
                                     .frame(width: 12, height: 12)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(compactButtonStyle)
                             .help("Remove \(skill.name) from next task")
                         }
                         .foregroundStyle(Color(red: 221 / 255, green: 214 / 255, blue: 254 / 255))
@@ -796,7 +801,7 @@ struct WorkspaceCodingAgentPanel: View {
                             } label: {
                                 contextItemLabel(item)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(compactButtonStyle)
                             .help("View, draw, or add text")
                         } else {
                             contextItemLabel(item)
@@ -810,7 +815,7 @@ struct WorkspaceCodingAgentPanel: View {
                                 .foregroundStyle(Color.white.opacity(0.45))
                                 .frame(width: 18, height: 18)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(compactButtonStyle)
                     }
                     .padding(.horizontal, 4)
                     .padding(.vertical, 3)
@@ -857,7 +862,7 @@ struct WorkspaceCodingAgentPanel: View {
                                     .lineLimit(1)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(compactButtonStyle)
                         Button {
                             viewModel.dismissCodingRun(run.runId)
                         } label: {
@@ -866,7 +871,7 @@ struct WorkspaceCodingAgentPanel: View {
                                 .foregroundStyle(Color.white.opacity(0.45))
                                 .frame(width: 16, height: 16)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(compactButtonStyle)
                         .help(working ? "Stop and remove this task" : "Remove this task")
                     }
                     .foregroundStyle(selected ? Color(red: 237 / 255, green: 233 / 255, blue: 254 / 255) : Color.white.opacity(0.72))
@@ -875,10 +880,10 @@ struct WorkspaceCodingAgentPanel: View {
                     .padding(.vertical, 3)
                     .background(
                         selected ? Color(red: 139 / 255, green: 92 / 255, blue: 246 / 255).opacity(0.22) : Color.white.opacity(0.04),
-                        in: Capsule()
+                        in: RoundedRectangle(cornerRadius: 5)
                     )
                     .overlay {
-                        Capsule().strokeBorder(
+                        RoundedRectangle(cornerRadius: 5).strokeBorder(
                             working
                                 ? Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255).opacity(selected ? 0.55 : 0.35)
                                 : (stopped
@@ -910,10 +915,10 @@ struct WorkspaceCodingAgentPanel: View {
             Image(systemName: systemImage)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(foreground.opacity(disabled ? 0.45 : 1))
-                .frame(width: 24, height: 24)
-                .background(background, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .frame(width: 22, height: 22)
+                .background(background, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(compactButtonStyle)
         .disabled(disabled)
         .help(help)
     }
@@ -947,20 +952,20 @@ struct WorkspaceCodingAgentPanel: View {
             }
             .foregroundStyle(isActive ? Color(red: 237 / 255, green: 233 / 255, blue: 254 / 255) : Color.white.opacity(0.88))
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
+            .frame(height: 24)
             .background(
                 isActive ? Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255).opacity(0.22) : Color.white.opacity(0.05),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
             )
             .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .strokeBorder(
                         isActive ? Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255).opacity(0.45) : Color.white.opacity(0.14),
                         lineWidth: 1
                     )
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(compactButtonStyle)
     }
 
     @ViewBuilder
@@ -1495,7 +1500,7 @@ struct CodingLastCommandOverlay: View {
                 .frame(width: 28, height: 28)
                 .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(disabled)
         .help(help)
     }
@@ -1537,7 +1542,7 @@ struct CodingLastCommandOverlay: View {
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .opacity(disabled && prominent ? 0.45 : 1)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(disabled)
     }
 

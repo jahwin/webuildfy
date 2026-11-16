@@ -134,6 +134,10 @@ final class ProjectWorkspaceViewModel {
     var planGenerationError: String?
     var planImplementation: ProjectPlanImplementationState
     var isGitOpen = false
+    var isProjectMemoryOpen = false
+    let projectMemory = ProjectMemory()
+    @ObservationIgnored private var memoryRunRoutes: [String: String] = [:]
+    @ObservationIgnored private var clearedMemoryRuns: Set<String> = []
     var isTerminalOpen = false
     var isFilesOpen = false
     var addressHistoryRevision = 0
@@ -141,13 +145,13 @@ final class ProjectWorkspaceViewModel {
     var isCaptureMode = false
     var isCapturingPreview = false
     var captureEditorItemId: String?
-    /// Voice-agent preview capture. Mirrors the Electron scan, flash, and flight into the coding agent.
+    /// Visual feedback while a preview capture is prepared and attached.
     var visualHandoff: WorkspaceVisualHandoffState?
     var isVisualCaptureActive = false
     var previewDownloadPrompt: WorkspacePreviewDownloadPrompt?
 
     var hidesFloatingPanelsForVisualCapture: Bool {
-        isVisualCaptureActive && visualHandoff?.phase != .attaching
+        isVisualCaptureActive && (visualHandoff?.phase != .attaching || visualHandoff?.crop != nil)
     }
 
     var gitBranch = "Git"
@@ -262,6 +266,10 @@ final class ProjectWorkspaceViewModel {
             self.applyProjectActionStatus(payload)
         }
         previewTesting = CodingPreviewTools(workspace: self, projectId: projectId)
+        fileExplorer.onFileSaved = { [weak self] path in
+            guard let self else { return }
+            self.projectMemory.record(.edit, path, route: self.currentPreviewPageURL())
+        }
     }
 
     var selectedCodingRun: CodingAgentRunState? {
@@ -407,6 +415,7 @@ final class ProjectWorkspaceViewModel {
                 return
             }
             project = loaded
+            projectMemory.activate(databaseURL: databaseURL, projectId: projectId)
             fileExplorer.activate(loaded)
             try? ProjectStore.touchLastOpened(databaseURL: databaseURL, projectId: projectId)
 
@@ -537,17 +546,20 @@ final class ProjectWorkspaceViewModel {
         }
         let editorInstructions = snapshotURL.flatMap { url in editorContext?.codingInstructions(attachment: url) } ?? ""
         let taskForAgent = taskWithSelectedSkills(task)
-        var context = queuedContextPayload()
+        let previewURL = currentPreviewPageURL()
+        var context = queuedContextPayload() + codingMemoryContext(for: previewURL)
         if !editorInstructions.isEmpty { context.append(["kind": "text", "label": "Editor target for this spoken request", "text": editorInstructions]) }
         if let snapshotURL { context.append(["kind": "file", "label": "Exact editor buffer and selection", "path": snapshotURL.path]) }
         let result = await CodingAgentClient.shared.run(
             projectId: projectId,
             task: taskForAgent,
             contextItems: context,
-            previewUrl: currentPreviewPageURL()
+            previewUrl: previewURL
         )
         guard result.ok else {
-            codingAgentError = result.error ?? "Could not start the coding task."
+            let message = result.error ?? "Could not start the coding task."
+            codingAgentError = message
+            projectMemory.record(.failure, "\(task)\nCould not start: \(message)", route: previewURL)
             return false
         }
 
@@ -572,6 +584,9 @@ final class ProjectWorkspaceViewModel {
             return false
         }
         codingAgentError = nil
+        if !clearedMemoryRuns.contains(run.runId) {
+            projectMemory.record(.instruction, text, route: memoryRunRoutes[run.runId], runId: run.runId)
+        }
         return true
     }
 
@@ -623,7 +638,7 @@ final class ProjectWorkspaceViewModel {
         guard activeTab?.hasLoadedOnce == true else {
             return "The preview is not ready to capture yet."
         }
-        if isVisualCaptureActive {
+        if isVisualCaptureActive || isCaptureMode {
             return "A preview capture is already in progress."
         }
         let tabLabel = activeTab?.displayLabel ?? "Preview"
@@ -871,7 +886,8 @@ final class ProjectWorkspaceViewModel {
         agentAudioLevel = level
     }
 
-    func appendVoiceTranscript(role: String, text: String) {
+    func appendVoiceTranscript(role: String, text: String, remember: Bool = true) {
+        if remember { projectMemory.recordTranscript(role: role, delta: text, route: currentPreviewPageURL()) }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if let last = voiceTranscript.last, last.role == role {
@@ -957,7 +973,7 @@ final class ProjectWorkspaceViewModel {
         let result = await CodingAgentClient.shared.run(
             projectId: projectId,
             task: prompt,
-            contextItems: [],
+            contextItems: codingMemoryContext(for: nil),
             previewUrl: nil
         )
         guard result.ok else {
@@ -1154,6 +1170,8 @@ final class ProjectWorkspaceViewModel {
         codingCheckpoints = result.checkpoints
         pendingCheckpointCount = result.pendingCount
         checkpointError = nil
+        let target = [workTree, path].compactMap { $0 }.joined(separator: "/")
+        projectMemory.record(.checkpoint, "\(decision): \(target.isEmpty ? "checkpoint changes" : target)", route: currentPreviewPageURL())
         return true
     }
 
@@ -1178,7 +1196,8 @@ final class ProjectWorkspaceViewModel {
             return .failure(ProjectFileExplorerError(message: "Project is not ready."))
         }
         let roots = ProjectFileExplorerService.roots(for: project)
-        return await Task.detached(priority: .userInitiated) {
+        let route = currentPreviewPageURL()
+        let result: Result<Void, ProjectFileExplorerError> = await Task.detached(priority: .userInitiated) {
             do {
                 _ = try ProjectFileExplorerService.writeFile(filePath: path, roots: roots, content: content)
                 return .success(())
@@ -1188,6 +1207,8 @@ final class ProjectWorkspaceViewModel {
                 return .failure(ProjectFileExplorerError(message: error.localizedDescription))
             }
         }.value
+        if case .success = result { projectMemory.record(.edit, path, route: route) }
+        return result
     }
 
     func loadCheckpointDiff(checkpointId: String, path: String, workTree: String) async -> CodingCheckpointDiff? {
@@ -1379,6 +1400,7 @@ final class ProjectWorkspaceViewModel {
                 title: trimmedTitle,
                 content: trimmedContent
             )
+            projectMemory.record(.note, "Note added: \(trimmedTitle)\n\(trimmedContent)", route: currentPreviewPageURL())
             reloadProjectNotes()
             return nil
         } catch {
@@ -1396,6 +1418,7 @@ final class ProjectWorkspaceViewModel {
                 title: title,
                 content: content
             )
+            projectMemory.record(.note, "Note updated: \(title)\n\(content)", route: currentPreviewPageURL())
             reloadProjectNotes()
             return nil
         } catch {
@@ -1423,6 +1446,7 @@ final class ProjectWorkspaceViewModel {
                 title: title,
                 content: content
             )
+            projectMemory.record(.note, "Task note: \(title)\n\(content)", route: currentPreviewPageURL())
             reloadProjectNotes()
             return nil
         } catch {
@@ -1466,7 +1490,7 @@ final class ProjectWorkspaceViewModel {
     }
 
     func toggleCaptureMode() {
-        if isCapturingPreview { return }
+        if isVisualCaptureActive { return }
         if isCaptureMode {
             cancelCaptureMode()
             return
@@ -1484,7 +1508,8 @@ final class ProjectWorkspaceViewModel {
         let tabId = activeTabId
         webHost.beginCrop(tabId: tabId) { [weak self] rect, size in
             Task { @MainActor in
-                await self?.capturePreview(rect: rect, viewSize: size)
+                guard let self, self.isCaptureMode, self.activeTabId == tabId else { return }
+                await self.capturePreview(rect: rect, viewSize: size)
             }
         } onCancel: { [weak self] in
             Task { @MainActor in
@@ -1499,24 +1524,48 @@ final class ProjectWorkspaceViewModel {
     }
 
     func capturePreview(rect: CGRect, viewSize: CGSize) async {
-        guard !isCapturingPreview else { return }
+        guard !isVisualCaptureActive, viewSize.width > 0, viewSize.height > 0 else { return }
         let tabId = activeTabId
         let pageURL = currentPreviewPageURL(for: tabId)
-        cancelCaptureMode()
+        let crop = CGRect(
+            x: rect.minX / viewSize.width,
+            y: rect.minY / viewSize.height,
+            width: rect.width / viewSize.width,
+            height: rect.height / viewSize.height
+        )
+        var handoff = WorkspaceVisualHandoffState(
+            phase: .framing, current: 1, total: 1,
+            tabLabel: activeTab?.displayLabel ?? "Preview", crop: crop, sourceTabID: tabId
+        )
         isCapturingPreview = true
-        defer { isCapturingPreview = false }
+        isVisualCaptureActive = true
+        visualHandoff = handoff
+        cancelCaptureMode()
+        defer {
+            visualHandoff = nil
+            isVisualCaptureActive = false
+            isCapturingPreview = false
+        }
 
         do {
             let image = try await webHost.captureRegion(tabId: tabId, rect: rect, viewSize: viewSize)
             let encoded = await Task.detached(priority: .userInitiated) {
                 let jpeg = WorkspacePreviewCapture.jpegData(from: image)
                 let thumb = WorkspacePreviewCapture.thumbnailJPEG(from: image)
-                return (jpeg, thumb)
+                let flight = WorkspacePreviewCapture.thumbnailJPEG(from: image, maxPixelWidth: 960)
+                return (jpeg, thumb, flight)
             }.value
             guard let jpeg = encoded.0 else {
                 throw WorkspacePreviewCaptureError.encodeFailed
             }
             let fileURL = try WorkspacePreviewCapture.writeJPEG(jpeg, projectId: projectId)
+            if activeTabId == tabId, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                isProgressPanelVisible = true
+                handoff.phase = .attaching
+                handoff.thumbnailJPEG = encoded.2 ?? jpeg
+                visualHandoff = handoff
+                try? await Task.sleep(for: VisualMotion.cropFlightDuration)
+            }
             agentContextItems.append(
                 WorkspaceAgentContextItem(
                     path: fileURL.path,
@@ -2125,7 +2174,15 @@ final class ProjectWorkspaceViewModel {
             if let error = result.error {
                 appendProjectActionError(action.id, error)
             }
+            // Match the Rust desktop panel: a failed run opens its output.
+            projectActionLogsActionId = action.id
         }
+    }
+
+    /// Open the live preview of a saved action, if it has an address yet.
+    func openProjectActionPreview(_ action: ProjectAction) {
+        guard let url = action.effectivePreviewURL else { return }
+        openActionPreviewTab(action, url: url)
     }
 
     func stopProjectAction(_ action: ProjectAction) async {
@@ -2151,14 +2208,22 @@ final class ProjectWorkspaceViewModel {
     }
 
     /// Keeps a startup failure such as "port already in use" when the host log is empty,
-    /// and keeps whichever copy already contains the other.
+    /// keeps whichever copy already contains the other, and splices the streamed tail
+    /// back on when a snapshot overlaps the live output that arrived while it was in flight.
     nonisolated static func mergedActionLogs(local: String, remote: String) -> String {
         let remoteTrimmed = remote.trimmingCharacters(in: .whitespacesAndNewlines)
         let localTrimmed = local.trimmingCharacters(in: .whitespacesAndNewlines)
-        if remoteTrimmed.isEmpty { return local }
-        if localTrimmed.isEmpty { return remote }
-        if local.contains(remoteTrimmed) { return local }
-        if remote.contains(localTrimmed) { return remote }
+        if remoteTrimmed.isEmpty || local.contains(remoteTrimmed) { return local }
+        if localTrimmed.isEmpty || remote.contains(localTrimmed) { return remote }
+
+        if let first = local.split(separator: "\n", omittingEmptySubsequences: false)
+            .first(where: { !$0.isEmpty }),
+           let range = remote.range(of: String(first), options: .backwards) {
+            let overlap = String(remote[range.lowerBound...])
+            if local.hasPrefix(overlap) {
+                return remote + String(local.dropFirst(overlap.count))
+            }
+        }
 
         var merged = remote
         for line in local.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -2188,8 +2253,16 @@ final class ProjectWorkspaceViewModel {
 
     private func runStartupProjectActions() async {
         guard let projectPayload = projectActionsPayload() else { return }
-        _ = await ProjectActionsClient.shared.runStartup(project: projectPayload, projectId: projectId)
+        let result = await ProjectActionsClient.shared.runStartup(project: projectPayload, projectId: projectId)
         await reloadProjectActions()
+        guard !result.ok || !result.hookFailures.isEmpty else { return }
+        // The host reports each open hook separately, so one bad folder or
+        // command no longer hides the rest. Surface it next to its logs.
+        for failure in result.hookFailures {
+            guard let actionId = failure.actionId else { continue }
+            appendProjectActionError(actionId, failure.message)
+        }
+        projectActionsError = result.error
     }
 
     private func projectActionsPayload() -> [String: Any]? {
@@ -2232,6 +2305,11 @@ final class ProjectWorkspaceViewModel {
         }
         if status == "error", let message = payload["error"] as? String {
             appendProjectActionError(actionId, message)
+            let action = projectActions.first { $0.id == actionId }
+            let command = action?.command ?? "Project action \(actionId)"
+            let exit = optionalInt(payload["exitCode"]).map { "Exit code \($0)\n" } ?? ""
+            projectMemory.record(.failure, "\(command)\n\(exit)\(message)",
+                                 route: action?.effectivePreviewURL ?? currentPreviewPageURL())
         }
 
         if let index = projectActions.firstIndex(where: { $0.id == actionId }) {
@@ -2246,7 +2324,10 @@ final class ProjectWorkspaceViewModel {
                     projectActions[index].livePreviewUrl = preview
                 }
                 if started {
-                    if let preview = projectActions[index].effectivePreviewURL {
+                    let action = projectActions[index]
+                    projectMemory.record(.action, "Started \(action.name): \(action.command)",
+                                         route: action.effectivePreviewURL ?? currentPreviewPageURL())
+                    if let preview = action.effectivePreviewURL {
                         forgetPreviewLoads(matching: preview)
                     } else {
                         previewRestartedActions.insert(actionId)
@@ -2402,14 +2483,8 @@ final class ProjectWorkspaceViewModel {
     }
 
     private func codingCredentials() -> [String: String] {
-        guard let databaseURL,
-              let display = try? AiSettingsStore.loadForDisplay(databaseURL: databaseURL)
-        else {
-            return [:]
-        }
-        let coding = display.settings.credentials[AiSettingsCredentialKeys.coding] ?? [:]
-        let text = display.settings.credentials[AiSettingsCredentialKeys.openAiText] ?? [:]
-        return AiSettingsSchema.codingCredentials(coding, text: text)
+        guard let databaseURL else { return [:] }
+        return (try? AiSettingsStore.codingCredentials(databaseURL: databaseURL)) ?? [:]
     }
 
     private func codingProjectPayload() -> [String: Any]? {
@@ -2602,11 +2677,12 @@ final class ProjectWorkspaceViewModel {
             current: planImplementationIndex + 1,
             total: planImplementationQueue.count
         )
+        let previewURL = currentPreviewPageURL()
         let result = await CodingAgentClient.shared.run(
             projectId: projectId,
             task: prompt,
-            contextItems: [],
-            previewUrl: currentPreviewPageURL()
+            contextItems: codingMemoryContext(for: previewURL),
+            previewUrl: previewURL
         )
         guard result.ok else {
             failPlanImplementation(
@@ -2795,6 +2871,10 @@ final class ProjectWorkspaceViewModel {
 
     private func applyCodingAgentEvent(_ payload: [String: Any]) {
         let type = payload["type"] as? String ?? ""
+        if type == "webuildfy-memory" {
+            applyProjectMemoryEvent(payload)
+            return
+        }
         if type == "webuildfy-interaction-resolved" {
             if let id = payload["requestId"] as? String {
                 let runId = payload["runId"] as? String
@@ -2925,9 +3005,54 @@ final class ProjectWorkspaceViewModel {
         releaseFinishedCaptureFiles()
     }
 
+    func clearProjectMemory() throws {
+        try projectMemory.clear()
+        clearedMemoryRuns.formUnion(memoryRunRoutes.keys)
+        clearedMemoryRuns.formUnion(codingRuns.map(\.runId))
+        memoryRunRoutes.removeAll()
+    }
+
+    func projectMemoryContext() -> String {
+        projectMemory.context(for: currentPreviewPageURL())
+    }
+
+    private func codingMemoryContext(for previewURL: String?) -> [[String: String]] {
+        projectMemory.flushTranscript()
+        let memory = projectMemory.context(for: previewURL)
+        guard !memory.isEmpty else { return [] }
+        return [["kind": "project_memory", "text": memory]]
+    }
+
+    private func applyProjectMemoryEvent(_ event: [String: Any]) {
+        guard let runId = event["runId"] as? String, !clearedMemoryRuns.contains(runId),
+              let id = event["id"] as? String, let detail = event["detail"] as? String else { return }
+        let kind: ProjectMemoryKind
+        switch event["kind"] as? String {
+        case "task":
+            kind = .task
+            memoryRunRoutes[runId] = ProjectMemoryText.route(event["route"] as? String)
+        case "edit": kind = .edit
+        case "failure": kind = .failure
+        case "command": kind = .command
+        case "progress": kind = .progress
+        default: return
+        }
+        projectMemory.record(kind, detail, route: memoryRunRoutes[runId], runId: runId,
+                             key: "\(runId):\(kind.rawValue):\(id)")
+    }
+
     private func applyProgress(_ event: [String: Any]) {
         let runId = (event["runId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "legacy-\(projectId)"
         let status = event["status"] as? String ?? "idle"
+        if !clearedMemoryRuns.contains(runId) {
+            let summaryStatus = event["lastCommandSummaryStatus"] as? String ?? ""
+            if status == "idle", ["done", "stopped", "error"].contains(summaryStatus) {
+                let summary = event["lastCommandSummary"] as? String ?? ""
+                projectMemory.record(summaryStatus == "error" ? .failure : .outcome,
+                    "\(summaryStatus.capitalized): \(summary)", route: memoryRunRoutes[runId], runId: runId,
+                    key: "\(runId):outcome")
+            }
+        }
         if dismissedCodingRunIds.contains(runId), status != "working" {
             codingRuns.removeAll { $0.runId == runId }
             knownWorkingRunIds.remove(runId)
@@ -3005,6 +3130,10 @@ final class ProjectWorkspaceViewModel {
     var mobileActionFeedback: MobileCodingState.ActionFeedback?
 
     private func narrateProjectAction(_ action: ProjectAction, success: Bool, detail: String) {
+        if success {
+            projectMemory.record(.action, "\(action.name): \(action.command)\n\(detail)",
+                                 route: action.effectivePreviewURL ?? currentPreviewPageURL())
+        }
         mobileActionFeedback = .init(id: UUID(), text: String("\(action.name): \(detail)".prefix(500)))
         guard voiceAgentStarted else { return }
         let status = success ? "It finished." : "It did not finish."
@@ -3489,6 +3618,10 @@ final class ProjectWorkspaceViewModel {
         if let previous, PreviewAddress.samePage(previous.url, url), previous.title == title { return }
         let countVisit = previous.map { !PreviewAddress.samePage($0.url, url) } ?? true
         rememberedPages[tabId] = (url, title)
+        let route = ProjectMemoryText.route(url)
+        if !route.isEmpty, route != ProjectMemoryText.route(previous?.url) {
+            projectMemory.record(.preview, title.isEmpty ? route : title, route: route)
+        }
         PreviewAddressHistoryStore.record(url: url, title: title.isEmpty ? nil : title, countVisit: countVisit)
         addressHistoryRevision &+= 1
     }

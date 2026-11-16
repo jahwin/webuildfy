@@ -2,7 +2,8 @@
 use super::*;
 use std::sync::OnceLock;
 use webuildfy_codex_sdk::{
-    ApprovalRequest, CodexAgent, CodexConfig, CodexSession, Error, Event, SandboxMode,
+    ApprovalRequest, CodexAgent, CodexConfig, CodexCustomProvider, CodexSession, Error, Event,
+    SandboxMode,
 };
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -37,6 +38,17 @@ fn configuration(credentials: &Value) -> Result<CodexConfig, String> {
         config.executable = executable.into();
     }
     config.model = Some(text_field(credentials, "codexModel")).filter(|s| !s.is_empty());
+    match text_field(credentials, "codexProvider").as_str() {
+        "" | "chatgpt" => {}
+        "custom" => {
+            let base_url = text_field(credentials, "codexCustomBaseUrl").trim_end_matches('/').to_owned();
+            let api_key = text_field(credentials, "codexCustomApiKey");
+            let endpoint = hex::encode(Sha256::digest(base_url.as_bytes()));
+            config.home = config.home.join("providers").join(endpoint);
+            config.custom_provider = Some(CodexCustomProvider { base_url, api_key });
+        }
+        _ => return Err("Choose a Codex provider in Coding Agent settings.".into()),
+    }
     config.effort = Some(text_field(credentials, "codexEffort")).filter(|s| !s.is_empty());
     config.sandbox = match text_field(credentials, "codexSandbox").as_str() {
         "" | "workspace-write" => SandboxMode::WorkspaceWrite,
@@ -123,6 +135,9 @@ pub(super) fn account_command(state: &Shared, message: &Value) -> Result<Value, 
     let _configuration = configuration_gate();
     let cmd = text_field(message, "cmd");
     let config = configuration(&message["credentials"])?;
+    if config.custom_provider.is_some() {
+        return Err("ChatGPT account commands require the ChatGPT Codex provider.".into());
+    }
     let agent = client(state, config)?;
     if ["codexLogin", "codexLogout", "codexCancelLogin"].contains(&cmd.as_str())
         && has_work(&state.lock().unwrap())
@@ -244,21 +259,25 @@ pub(super) fn configure(state: &Shared, message: &Value) -> Result<Value, String
     Ok(json!({"configured":true,"runtime":"codex","runs":serialize_runs(state, project_id)}))
 }
 
-fn session_path(primary: &str) -> PathBuf {
-    let digest = Sha256::digest(primary.as_bytes());
+fn session_path(primary: &str, agent: &CodexAgent) -> PathBuf {
+    let mut digest = Sha256::new();
+    digest.update(primary.as_bytes());
+    if let Some(base_url) = agent.custom_provider_base_url() {
+        digest.update(b"\0");
+        digest.update(base_url.as_bytes());
+    }
     support_dir()
         .join("coding-agents")
-        .join(format!("{}.codex.json", hex::encode(digest)))
+        .join(format!("{}.codex.json", hex::encode(digest.finalize())))
 }
 
-fn save_session(primary: &str, id: &str) -> Result<(), String> {
-    let path = session_path(primary);
+fn save_session(path: &Path, primary: &str, id: &str) -> Result<(), String> {
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let temporary = path.with_extension(format!("{}.tmp", new_id()));
     let bytes = serde_json::to_vec(&json!({"workspace":primary,"threadId":id}))
         .map_err(|e| e.to_string())?;
     fs::write(&temporary, bytes).map_err(|e| format!("Could not save Codex session: {e}"))?;
-    fs::rename(&temporary, &path).map_err(|e| format!("Could not save Codex session: {e}"))
+    fs::rename(&temporary, path).map_err(|e| format!("Could not save Codex session: {e}"))
 }
 
 fn acquire(
@@ -327,8 +346,9 @@ fn acquire(
         }
         in_use
     };
+    let path = session_path(&primary, agent);
     let saved = if !ephemeral {
-        match fs::read(session_path(&primary)) {
+        match fs::read(&path) {
             Ok(bytes) => {
                 let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
                     "Saved Codex session is invalid. Reset the conversation to continue."
@@ -362,7 +382,7 @@ fn acquire(
         })
         .map_err(|e| e.to_string())?;
     if !ephemeral {
-        save_session(&primary, session.id())?;
+        save_session(&path, &primary, session.id())?;
         let mut guard = state.lock().unwrap();
         guard.codex_sessions.insert(project_id, session.clone());
         guard.agents.insert(
@@ -395,6 +415,35 @@ pub(super) fn prepare(state: &Shared, message: &Value) -> Result<Value, String> 
     let (session, _) = acquire(state, project_id, &project, &agent, false)?;
     publish_info(state, project_id);
     Ok(json!({"ready":true,"hasAgent":true,"agentId":session.id(),"runtime":"codex"}))
+}
+
+fn codex_memory_activity(project_id: i64, run_id: &str, id: &str, item: &Value, failed: bool) {
+    match item["type"].as_str() {
+        Some("commandExecution") => {
+            let Some(command) = item["command"].as_str() else { return };
+            let cwd = item["cwd"].as_str().unwrap_or("");
+            let outcome = if let Some(code) = item["exitCode"].as_i64() {
+                format!("Exit code {code}")
+            } else {
+                item["status"].as_str().unwrap_or("Exit status unavailable").to_owned()
+            };
+            let mut detail = format!("{command}\nWorking directory: {cwd}\n{outcome}");
+            if failed {
+                if let Some(error) = item["aggregatedOutput"].as_str().filter(|text| !text.is_empty()) {
+                    detail.push_str(&format!("\n{}", error.chars().rev().take(800).collect::<Vec<_>>().into_iter().rev().collect::<String>()));
+                }
+            }
+            publish_memory(project_id, run_id, if failed { "failure" } else { "command" }, id, &detail, None);
+        }
+        Some("fileChange") if !failed => {
+            for change in item["changes"].as_array().into_iter().flatten() {
+                if let Some(path) = change["path"].as_str().filter(|path| !is_internal_state_path(path)) {
+                    publish_memory(project_id, run_id, "edit", &format!("{id}:{path}"), path, None);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn run(state: &Shared, message: &Value) -> Result<Value, String> {
@@ -432,6 +481,7 @@ pub(super) fn run(state: &Shared, message: &Value) -> Result<Value, String> {
         });
         prune_runs(&mut guard, project_id);
     }
+    publish_memory(project_id, &run_id, "task", "start", &task, message["previewUrl"].as_str());
     broadcast_runs(state, project_id);
     publish_ui(
         state,
@@ -543,7 +593,8 @@ fn drive(
                         );
                         immediate = false;
                     }
-                    Event::AssistantMessage { text, .. } => {
+                    Event::AssistantMessage { item_id, text } => {
+                        publish_memory(project_id, run_id, "progress", &item_id, &text, None);
                         summary = text;
                         delta.clear();
                     }
@@ -555,22 +606,20 @@ fn drive(
                             "in_progress",
                         ),
                     ),
-                    Event::ToolCompleted { item_id, title } => upsert_step(
-                        &mut items,
-                        step(
-                            &format!("codex-{item_id}"),
-                            &trim_text(&title, 240),
-                            "completed",
-                        ),
-                    ),
-                    Event::ToolFailed { item_id, title } => upsert_step(
-                        &mut items,
-                        step(
-                            &format!("codex-{item_id}"),
-                            &trim_text(&title, 240),
-                            "error",
-                        ),
-                    ),
+                    Event::ToolCompleted { item_id, title, item } => {
+                        codex_memory_activity(project_id, run_id, &item_id, &item, false);
+                        upsert_step(
+                            &mut items,
+                            step(&format!("codex-{item_id}"), &trim_text(&title, 240), "completed"),
+                        );
+                    }
+                    Event::ToolFailed { item_id, title, item } => {
+                        codex_memory_activity(project_id, run_id, &item_id, &item, true);
+                        upsert_step(
+                            &mut items,
+                            step(&format!("codex-{item_id}"), &trim_text(&title, 240), "error"),
+                        );
+                    }
                     Event::ApprovalRequested(request) => {
                         show_request(state, project_id, run_id, agent, request).await?
                     }
@@ -632,7 +681,10 @@ fn drive(
     }
     if let Some(checkpoint) = checkpoint {
         match checkpoints::finish(&checkpoint, run_id) {
-            Ok(update) => publish_checkpoints(project_id, &update),
+            Ok(update) => {
+                publish_checkpoint_memory(project_id, run_id, &update);
+                publish_checkpoints(project_id, &update);
+            }
             Err(error) => {
                 upsert_step(
                     &mut items,
@@ -944,7 +996,7 @@ pub(super) fn reset(state: &Shared, message: &Value) -> Result<Value, String> {
         .map_err(|e| e.to_string())?
         .to_string_lossy()
         .to_string();
-    match fs::remove_file(session_path(&primary)) {
+    match fs::remove_file(session_path(&primary, &agent)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),

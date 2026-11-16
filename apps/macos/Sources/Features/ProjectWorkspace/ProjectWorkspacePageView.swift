@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WebKit
 
@@ -183,8 +184,39 @@ struct ProjectWorkspacePageView: View {
                 endSession()
             }
         }
+        .allowsHitTesting(!isFileEditorPresented)
+        .accessibilityHidden(isFileEditorPresented)
+        .overlayPreferenceValue(WorkspacePreviewBoundsKey.self) { anchor in
+            GeometryReader { proxy in
+                ZStack(alignment: .topLeading) {
+                    if isFileEditorPresented {
+                        WorkspaceFileEditorBackdrop()
+                            .overlay { Color.black.opacity(0.25) }
+                            .transition(.opacity)
+                            .accessibilityHidden(true)
+                    }
+
+                    if let anchor, viewModel.isFilesOpen, let project = viewModel.project {
+                        WorkspaceFileExplorerPanel(
+                            model: viewModel.fileExplorer,
+                            project: project,
+                            isHiddenForCapture: hidesFilePanelForCapture,
+                            compactBounds: proxy[anchor],
+                            workspaceSize: proxy.size,
+                            onClose: { viewModel.isFilesOpen = false },
+                            onAddContext: { viewModel.addAgentContext($0) }
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .animation(reduceMotion || hidesFilePanelForCapture ? nil : .easeInOut(duration: 0.24), value: isFileEditorPresented)
+            }
+        }
         .background {
-            WorkspaceModalSoundBridge(viewModel: viewModel)
+            if isFileEditorPresented {
+                HiddenWindowTrafficLights()
+            }
+            WorkspaceModalSoundBridge(viewModel: viewModel, isFileEditorExpanded: isFileEditorExpanded)
         }
         .overlay {
             if viewModel.projectActionLogsActionId != nil {
@@ -203,8 +235,16 @@ struct ProjectWorkspacePageView: View {
         .onChange(of: viewModel.isSettingsPresented) { _, isPresented in
             if !isPresented {
                 viewModel.reloadPreviewWelcomeBackground()
+                viewModel.projectMemory.resumeLearning()
             }
         }
+        .overlay {
+            if viewModel.isProjectMemoryOpen {
+                WorkspaceProjectMemoryModal(viewModel: viewModel)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: viewModel.isProjectMemoryOpen)
         .overlay {
             if viewModel.isGitOpen, let project = viewModel.project {
                 WorkspaceGitManagementModal(
@@ -314,6 +354,22 @@ struct ProjectWorkspacePageView: View {
         .animation(.easeOut(duration: 0.16), value: viewModel.previewDownloadPrompt?.id)
     }
 
+    private var hidesFilePanelForCapture: Bool {
+        viewModel.isCaptureMode || viewModel.hidesFloatingPanelsForVisualCapture
+    }
+
+    private var isFileEditorExpanded: Bool {
+        viewModel.isFilesOpen && viewModel.fileExplorer.openFile != nil
+    }
+
+    private var isFileEditorPresented: Bool {
+        isFileEditorExpanded && !hidesFilePanelForCapture
+    }
+
+    private var hidesCodingPanelForCapture: Bool {
+        viewModel.isCaptureMode || (viewModel.hidesFloatingPanelsForVisualCapture && viewModel.visualHandoff?.phase != .attaching)
+    }
+
     private var workspacePreview: some View {
         ProjectWorkspacePreviewArea(viewModel: viewModel)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -327,27 +383,16 @@ struct ProjectWorkspacePageView: View {
                 previewSize = size
             }
         }
-        .overlay(alignment: .topLeading) {
-            if viewModel.isFilesOpen, let project = viewModel.project {
-                WorkspaceFileExplorerPanel(
-                    model: viewModel.fileExplorer,
-                    project: project,
-                    isHiddenForCapture: viewModel.isCaptureMode || viewModel.hidesFloatingPanelsForVisualCapture,
-                    previewSize: previewSize,
-                    onClose: { viewModel.isFilesOpen = false },
-                    onAddContext: { viewModel.addAgentContext($0) }
-                )
-            }
-        }
+        .anchorPreference(key: WorkspacePreviewBoundsKey.self, value: .bounds) { $0 }
         .overlay {
             GeometryReader { proxy in
                 ZStack {
-                    if viewModel.isProgressPanelVisible, !viewModel.isCaptureMode {
+                    if viewModel.isProgressPanelVisible {
                         WorkspaceCodingAgentPanel(viewModel: viewModel, bounds: proxy.size)
-                            .opacity(viewModel.hidesFloatingPanelsForVisualCapture ? 0 : 1)
-                            .allowsHitTesting(!viewModel.hidesFloatingPanelsForVisualCapture)
-                            .accessibilityHidden(viewModel.hidesFloatingPanelsForVisualCapture)
-                            .animation(nil, value: viewModel.hidesFloatingPanelsForVisualCapture)
+                            .opacity(hidesCodingPanelForCapture ? 0 : 1)
+                            .allowsHitTesting(!hidesCodingPanelForCapture)
+                            .accessibilityHidden(hidesCodingPanelForCapture)
+                            .animation(nil, value: hidesCodingPanelForCapture)
                     }
                 }
             }
@@ -362,12 +407,23 @@ struct ProjectWorkspacePageView: View {
                 )
             }
         }
-        .overlayPreferenceValue(CodingAgentAnchorKey.self) { anchor in
+        .overlay(alignment: .topLeading) {
+            if viewModel.isNotesMenuOpen {
+                WorkspaceProjectNotesPanel(
+                    viewModel: viewModel,
+                    previewSize: previewSize,
+                    isHiddenForCapture: viewModel.isCaptureMode || viewModel.hidesFloatingPanelsForVisualCapture
+                )
+            }
+        }
+        .overlayPreferenceValue(WorkspaceVisualHandoffAnchors.self) { anchors in
             GeometryReader { proxy in
-                if let handoff = viewModel.visualHandoff {
+                if let handoff = viewModel.visualHandoff,
+                   handoff.sourceTabID == nil || handoff.sourceTabID == viewModel.activeTabId {
                     WorkspaceVisualHandoffOverlay(
                         state: handoff,
-                        targetFrame: anchor.map { proxy[$0] } ?? .zero
+                        targetFrame: anchors.panel.map { proxy[$0] } ?? .zero,
+                        previewFrame: anchors.preview.map { proxy[$0] } ?? CGRect(origin: .zero, size: proxy.size)
                     )
                 }
             }
@@ -409,6 +465,8 @@ struct ProjectWorkspacePageView: View {
                 endSession()
             }
             .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .workspaceButtonFeedback()
             .tint(StarterTheme.violet)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -445,9 +503,30 @@ struct ProjectWorkspacePageView: View {
     }
 }
 
+private struct WorkspacePreviewBoundsKey: PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct WorkspaceFileEditorBackdrop: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .underWindowBackground
+        view.blendingMode = .withinWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
 /// Watches modal flags on a stable ancestor so open/close sounds fire reliably (SwiftUI overlay `onAppear` often does not).
 private struct WorkspaceModalSoundBridge: View {
     @Bindable var viewModel: ProjectWorkspaceViewModel
+    let isFileEditorExpanded: Bool
 
     var body: some View {
         Color.clear
@@ -455,12 +534,14 @@ private struct WorkspaceModalSoundBridge: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .uiModalSounds(isPresented: viewModel.isSettingsPresented)
+            .uiModalSounds(isPresented: viewModel.isProjectMemoryOpen)
             .uiModalSounds(isPresented: viewModel.isGitOpen)
             .uiModalSounds(isPresented: viewModel.isTerminalOpen)
             .uiModalSounds(isPresented: viewModel.isNetworkPresented)
             .uiModalSounds(isPresented: viewModel.isPlanOpen)
             .uiModalSounds(isPresented: viewModel.isCheckpointReviewOpen)
             .uiModalSounds(isPresented: viewModel.isLastCommandOpen)
+            .uiModalSounds(isPresented: isFileEditorExpanded)
             .uiModalSounds(isPresented: viewModel.fileExplorer.presentsModal)
             .onChange(of: viewModel.projectActionLogsActionId) { was, now in
                 UiSounds.handleModalPresentation(wasOpen: was != nil, isOpen: now != nil)
@@ -485,7 +566,8 @@ private struct VoiceTranscriptBar: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .bold))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
+                .help("Close transcript")
             }
             if turns.isEmpty {
                 Text("The voice transcript will show up here.")

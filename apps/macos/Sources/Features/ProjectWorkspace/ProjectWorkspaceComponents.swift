@@ -4,7 +4,13 @@ import SwiftUI
 enum WorkspaceFooterToolTone {
     case device, actions, notes, progress, chat, plan, git, terminal, files, capture
 
-    var accent: Color { StarterTheme.purpleSoft }
+    var panelAccent: Color? {
+        switch self {
+        case .progress: Color(red: 94 / 255, green: 234 / 255, blue: 212 / 255)
+        case .chat: StarterTheme.purpleSoft
+        default: nil
+        }
+    }
 }
 
 struct WorkspaceFooterToolButton: View {
@@ -85,9 +91,20 @@ private struct WorkspaceFooterToolButtonBody: View {
     @State private var isHovering = false
 
     var body: some View {
+        let panelAccent = tone.panelAccent
+        let cornerRadius: CGFloat = 9
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
         HStack(spacing: 7) {
-            WorkspaceChromeSymbol(systemImage: systemImage, size: 13)
-                .foregroundStyle(isActive || emphasized ? tone.accent : Color.white.opacity(0.65))
+            if tone == .progress, let panelAccent {
+                WorkspaceChromeSymbol(systemImage: systemImage, size: 12, weight: .semibold)
+                    .foregroundStyle(panelAccent)
+                    .frame(width: 21, height: 21)
+                    .background(panelAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+            } else {
+                WorkspaceChromeSymbol(systemImage: systemImage, size: 13)
+                    .foregroundStyle(panelAccent ?? (isActive || emphasized ? StarterTheme.purpleSoft : Color.white.opacity(0.65)))
+            }
             Text(title)
                 .font(.system(size: 11, weight: isActive ? .semibold : .medium))
                 .lineLimit(1)
@@ -97,10 +114,10 @@ private struct WorkspaceFooterToolButtonBody: View {
                 Text(badge > 999 ? "999+" : "\(badge)")
                     .font(.system(size: 9, weight: .semibold))
                     .monospacedDigit()
-                    .foregroundStyle(badgeForeground)
+                    .foregroundStyle(panelAccent ?? badgeForeground)
                     .padding(.horizontal, 5)
                     .frame(minWidth: 17, minHeight: 17)
-                    .background(Capsule().fill(badgeBackground))
+                    .background(Capsule().fill(panelAccent?.opacity(0.16) ?? badgeBackground))
             }
             if showsChevron {
                 WorkspaceChromeSymbol(systemImage: "chevron.down", size: 8)
@@ -108,21 +125,28 @@ private struct WorkspaceFooterToolButtonBody: View {
                     .rotationEffect(.degrees(chevronOpen ? 180 : 0))
             }
         }
-        .foregroundStyle(isActive ? StarterTheme.foreground : Color.white.opacity(isHovering ? 0.9 : 0.65))
+        .foregroundStyle(isActive ? StarterTheme.foreground : Color.white.opacity(isHovering || panelAccent != nil ? 0.9 : 0.65))
         .padding(.horizontal, 10)
-        .frame(height: 34)
+        .frame(height: 38)
         .background {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(isActive ? StarterTheme.violet.opacity(0.18) : Color.white.opacity(isHovering ? 0.06 : 0.025))
+            if let panelAccent {
+                shape.fill(panelAccent.opacity(isActive ? 0.19 : isHovering ? 0.14 : 0.07))
+            } else {
+                shape.fill(isActive ? StarterTheme.violet.opacity(0.18) : Color.white.opacity(isHovering ? 0.06 : 0.025))
+            }
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(isActive ? StarterTheme.purpleSoft.opacity(0.28) : Color.white.opacity(isHovering ? 0.1 : 0.04), lineWidth: 1)
+            if let panelAccent {
+                shape.strokeBorder(panelAccent.opacity(isActive ? 0.62 : isHovering ? 0.42 : 0.24), lineWidth: 1)
+            } else {
+                shape.strokeBorder(isActive ? StarterTheme.purpleSoft.opacity(0.28) : Color.white.opacity(isHovering ? 0.1 : 0.04), lineWidth: 1)
+            }
         }
         .opacity(isPressed ? 0.65 : 1)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isHovering)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isActive)
         .onHover { isHovering = $0 }
+        .workspaceButtonFeedback(cornerRadius: cornerRadius)
         .help(title)
         .accessibilityLabel(title)
         .accessibilityAddTraits(isActive ? .isSelected : [])
@@ -142,7 +166,6 @@ private struct WorkspaceChromeButtonBody: View {
     let isActive: Bool
     let isPressed: Bool
     @Environment(\.isEnabled) private var isEnabled
-    @State private var isHovering = false
 
     var body: some View {
         label
@@ -150,10 +173,10 @@ private struct WorkspaceChromeButtonBody: View {
             .frame(width: WindowChromeMetrics.browserToolbarButtonSize, height: WindowChromeMetrics.browserToolbarButtonSize)
             .background {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isActive ? StarterTheme.violet.opacity(0.18) : Color.white.opacity(isHovering && isEnabled ? 0.07 : 0))
+                    .fill(isActive ? StarterTheme.violet.opacity(0.18) : .clear)
             }
             .opacity(!isEnabled ? 0.3 : (isPressed ? 0.6 : 1))
-            .onHover { isHovering = $0 }
+            .workspaceButtonFeedback(isPressed: isPressed, cornerRadius: 8)
     }
 }
 
@@ -224,6 +247,11 @@ struct ProjectWorkspaceBrowserChrome: View {
                     isEnabled: viewModel.activeTab?.isPrimary != true && viewModel.activeTab?.url != nil,
                     title: viewModel.activeTab?.isBookmarked == true ? "Remove bookmark" : "Bookmark tab"
                 ) { viewModel.toggleBookmark() }
+                chromeIconButton(
+                    systemImage: "brain",
+                    isActive: viewModel.isProjectMemoryOpen,
+                    title: "Project memory"
+                ) { viewModel.isProjectMemoryOpen.toggle() }
                 chromeNavButton(systemImage: "arrow.up.right.square", title: "Open in browser", disabled: viewModel.activeTab?.url == nil) { viewModel.openActiveTabExternally() }
                 WorkspaceToolbarDivider()
                 chromeIconButton(systemImage: "network", isActive: viewModel.isNetworkPresented, title: "Network requests", badge: viewModel.networkEntries.count) {
@@ -435,7 +463,7 @@ struct ProjectWorkspaceTabSidebar: View {
                 .help("New tab")
                 .accessibilityLabel("New tab")
             }
-            .padding(.horizontal, isExpanded ? 16 : 13)
+            .padding(.horizontal, isExpanded ? 16 : 10)
             .padding(.top, isExpanded ? 0 : 12)
             .padding(.bottom, 8)
 
@@ -490,7 +518,7 @@ struct ProjectWorkspaceTabSidebar: View {
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.035)))
                 .contentShape(RoundedRectangle(cornerRadius: 10))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .help("Workspace settings")
             .accessibilityLabel("Workspace settings")
             .padding(8)
@@ -628,7 +656,7 @@ private struct WorkspaceBrowserTab: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isExpanded ? .leading : .center)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .accessibilityLabel(tab.displayLabel)
             .accessibilityAddTraits(isActive ? .isSelected : [])
 
@@ -636,10 +664,10 @@ private struct WorkspaceBrowserTab: View {
                 Button(action: onClose) {
                     WorkspaceChromeSymbol(systemImage: "xmark", size: 9)
                         .foregroundStyle(Color.white.opacity(isHovering ? 0.8 : 0.35))
-                        .frame(width: 22, height: 26)
+                        .frame(width: 34, height: 34)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .help("Close tab")
                 .accessibilityLabel("Close \(tab.displayLabel)")
             }
@@ -810,6 +838,7 @@ struct ProjectWorkspacePreviewArea: View {
                     testingViewport: viewModel.previewTesting?.viewports[viewModel.activeTabId],
                     webHost: viewModel.webHost
                 )
+                .anchorPreference(key: WorkspaceVisualHandoffAnchors.self, value: .bounds) { .init(preview: $0) }
                 if let computerUse = viewModel.previewComputerUse {
                     WorkspaceComputerUseOverlay(state: computerUse)
                 }
@@ -913,7 +942,7 @@ private struct WorkspacePreviewWebStack: View {
 
 private enum WorkspaceFooterMetrics {
     static let verticalPadding: CGFloat = 1.5
-    /// Matches the “Hi” ring control; in-call controls stay 34pt and center inside this slot.
+    /// Matches the “Hi” ring control and centers the in-call controls inside this slot.
     static let voiceSlotHeight: CGFloat = 52
     static let barHeight: CGFloat = 55
 }
@@ -935,28 +964,16 @@ struct ProjectWorkspaceBottomBar: View {
 
                     WorkspaceToolbarDivider()
 
-                    WorkspaceProjectNotesDropdown(viewModel: viewModel, isOpen: Binding(
-                        get: { viewModel.isNotesMenuOpen },
-                        set: { viewModel.isNotesMenuOpen = $0 }
-                    ))
-
                     WorkspaceFooterToolButton(
-                        title: "Progress",
-                        systemImage: "rectangle.topthird.inset.filled",
-                        tone: .progress,
-                        isActive: viewModel.isProgressPanelVisible,
-                        badge: viewModel.codingTaskCount > 1 ? viewModel.codingTaskCount : nil
+                        title: "Notes",
+                        systemImage: "pencil.and.list.clipboard",
+                        tone: .notes,
+                        isActive: viewModel.isNotesMenuOpen,
+                        badge: viewModel.projectNotes.isEmpty ? nil : viewModel.projectNotes.count,
+                        badgeForeground: StarterTheme.purpleSoft,
+                        badgeBackground: StarterTheme.violet.opacity(0.18)
                     ) {
-                        viewModel.isProgressPanelVisible.toggle()
-                    }
-
-                    WorkspaceFooterToolButton(
-                        title: "Chat",
-                        systemImage: "message",
-                        tone: .chat,
-                        isActive: viewModel.isCodingChatVisible
-                    ) {
-                        viewModel.isCodingChatVisible.toggle()
+                        viewModel.isNotesMenuOpen = true
                     }
 
                     WorkspaceFooterToolButton(
@@ -1033,6 +1050,25 @@ struct ProjectWorkspaceBottomBar: View {
     @ViewBuilder
     private var footerActions: some View {
         HStack(alignment: .center, spacing: 8) {
+            WorkspaceFooterToolButton(
+                title: "Progress",
+                systemImage: "chart.bar.xaxis",
+                tone: .progress,
+                isActive: viewModel.isProgressPanelVisible,
+                badge: viewModel.codingTaskCount > 1 ? viewModel.codingTaskCount : nil
+            ) {
+                viewModel.isProgressPanelVisible.toggle()
+            }
+
+            WorkspaceFooterToolButton(
+                title: "Chat",
+                systemImage: "bubble.left.fill",
+                tone: .chat,
+                isActive: viewModel.isCodingChatVisible
+            ) {
+                viewModel.isCodingChatVisible.toggle()
+            }
+
             voiceControlsSlot
 
             Button(action: onEndSession) {
@@ -1049,11 +1085,11 @@ struct ProjectWorkspaceBottomBar: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Color.white.opacity(0.65))
                 .padding(.horizontal, 11)
-                .frame(height: 34)
+                .frame(height: 38)
                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.035)))
                 .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(StarterTheme.cardBorder, lineWidth: 1))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .disabled(viewModel.isEndingSession)
             .help(viewModel.isEndingSession ? "Closing project actions" : "End session and return to projects")
         }
@@ -1110,7 +1146,7 @@ struct ProjectWorkspaceBottomBar: View {
             .help(viewModel.isAgentMuted ? "Unmute agent" : "Mute agent")
         }
         .padding(.horizontal, 4.8)
-        .frame(height: 34)
+        .frame(height: 38)
         .background {
             Capsule()
                 .fill(StarterTheme.violet.opacity(0.12))
@@ -1127,10 +1163,9 @@ struct ProjectWorkspaceBottomBar: View {
                 }
                 WorkspaceChromeSymbol(systemImage: systemImage, size: 18, weight: .regular)
             }
-            .frame(width: 30, height: 30)
-            .contentShape(Circle())
+            .frame(width: 34, height: 34)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle(cornerRadius: 17))
         .foregroundStyle(.white)
     }
 }
@@ -1150,9 +1185,7 @@ private struct WorkspaceVoiceCircleButton: View {
                 hangupLabel
             }
         }
-        .buttonStyle(.plain)
-        .frame(width: showsSpark ? 52 : nil, height: showsSpark ? 52 : 34)
-        .contentShape(showsSpark ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: 9, style: .continuous)))
+        .buttonStyle(WorkspaceButtonStyle(cornerRadius: showsSpark ? 26 : 9))
         .onHover { isHovering = $0 }
         .help(showsSpark ? "Start voice agent" : "End voice call")
         .accessibilityLabel(showsSpark ? "Start voice agent" : "End voice call")
@@ -1161,8 +1194,7 @@ private struct WorkspaceVoiceCircleButton: View {
     private var hangupLabel: some View {
         WorkspaceChromeSymbol(systemImage: systemImage ?? "phone.down", size: 13)
             .foregroundStyle(StarterTheme.purpleSoft)
-            .padding(.horizontal, 10)
-            .frame(height: 34)
+            .frame(width: 38, height: 38)
             .background {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(StarterTheme.violet.opacity(isHovering ? 0.24 : 0.15))

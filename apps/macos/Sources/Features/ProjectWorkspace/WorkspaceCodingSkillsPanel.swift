@@ -172,7 +172,7 @@ struct WorkspaceCodingSkillsPanel: View {
             HStack {
                 Spacer()
                 Button("Cancel") { resetForm() }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspaceButtonStyle())
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.72))
                     .padding(.horizontal, 8)
@@ -188,7 +188,7 @@ struct WorkspaceCodingSkillsPanel: View {
                         Text(editingId == nil ? "Create" : "Save")
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.92))
                 .padding(.horizontal, 8)
@@ -264,7 +264,7 @@ struct WorkspaceCodingSkillsPanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .help(isSelected ? "Remove \(skill.name) from next task" : "Use \(skill.name) on next task")
 
             VStack(spacing: 3) {
@@ -325,7 +325,7 @@ struct WorkspaceCodingSkillsPanel: View {
                 .frame(width: 24, height: 24)
                 .background(Color.white.opacity(isActive ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .help(help)
     }
 
@@ -342,7 +342,7 @@ struct WorkspaceCodingSkillsPanel: View {
                 .frame(width: 22, height: 22)
                 .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .help(help)
     }
 

@@ -41,6 +41,15 @@ struct WorkspaceNavigationHistory {
         forward.removeLast()
         back.append(origin)
     }
+
+    mutating func updatePaths(_ transform: (String) -> String?) {
+        back = back.compactMap { visit in
+            transform(visit.path).map { WorkspaceEditorVisit(path: $0, position: visit.position) }
+        }
+        forward = forward.compactMap { visit in
+            transform(visit.path).map { WorkspaceEditorVisit(path: $0, position: visit.position) }
+        }
+    }
 }
 
 @MainActor
@@ -58,5 +67,6 @@ struct WorkspaceEditorDraft {
     var content: String
     var savedContent: String
     var position: WorkspaceEditorPosition
+    var loadError: String? = nil
     var isDirty: Bool { content != savedContent }
 }

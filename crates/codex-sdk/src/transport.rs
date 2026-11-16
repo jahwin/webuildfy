@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::config::{CUSTOM_PROVIDER_ID, CUSTOM_PROVIDER_KEY_ENV};
 use crate::{ApprovalRequest, CodexConfig, Error, Event, Result};
 
 type Pending = oneshot::Sender<Result<Value>>;
@@ -38,16 +39,9 @@ impl Transport {
         }
         let mut command = Command::new(&config.executable);
         command
-            .args([
-                "app-server",
-                "--listen",
-                "stdio://",
-                "-c",
-                "forced_login_method=\"chatgpt\"",
-                "-c",
-                "model_provider=\"openai\"",
-            ])
+            .args(["app-server", "--listen", "stdio://"])
             .env("CODEX_HOME", &config.home)
+            .env_remove(CUSTOM_PROVIDER_KEY_ENV)
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")
             .env_remove("CODEX_ACCESS_TOKEN")
@@ -62,6 +56,27 @@ impl Transport {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(provider) = &config.custom_provider {
+            let prefix = format!("model_providers.{CUSTOM_PROVIDER_ID}");
+            let overrides = [
+                "forced_login_method=\"api\"".into(),
+                format!("model_provider={}", json!(CUSTOM_PROVIDER_ID)),
+                format!("model={}", json!(config.model)),
+                format!("{prefix}.name=\"Custom API provider\""),
+                format!("{prefix}.base_url={}", json!(provider.base_url)),
+                format!("{prefix}.env_key={}", json!(CUSTOM_PROVIDER_KEY_ENV)),
+                format!("{prefix}.wire_api=\"responses\""),
+                format!("{prefix}.requires_openai_auth=false"),
+                format!("{prefix}.supports_websockets=false"),
+                format!("shell_environment_policy.exclude={}", json!([CUSTOM_PROVIDER_KEY_ENV])),
+            ];
+            for entry in overrides {
+                command.arg("-c").arg(entry);
+            }
+            command.env(CUSTOM_PROVIDER_KEY_ENV, &provider.api_key);
+        } else {
+            command.args(["-c", "forced_login_method=\"chatgpt\"", "-c", "model_provider=\"openai\""]);
+        }
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command.spawn().map_err(|_| Error::Initialization(

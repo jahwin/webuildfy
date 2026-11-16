@@ -238,7 +238,7 @@ struct WorkspaceProjectTerminalModal: View {
                         .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
                 }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1 : 0.45)
         .help(help)
@@ -316,7 +316,7 @@ private struct TerminalFolderMenu: View {
                 Capsule().strokeBorder(open ? TerminalChrome.violet.opacity(0.35) : Color.white.opacity(0.12), lineWidth: 1)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(disabled && !open)
         .popover(isPresented: $open, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
@@ -348,7 +348,7 @@ private struct TerminalFolderMenu: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(folder.id == activeFolderId ? Color.white.opacity(0.06) : Color.clear)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspaceButtonStyle())
                 }
             }
             .padding(.vertical, 6)

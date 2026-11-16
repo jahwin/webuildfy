@@ -178,6 +178,22 @@ impl ProcessManager {
         ids.len()
     }
 
+    /// Stop every dev server this host started, across all projects. Used when
+    /// the UI closes its input so a whole-app quit never orphans servers.
+    pub fn stop_all(&self) -> usize {
+        let projects: Vec<i64> = {
+            let running = self.inner.running.lock().unwrap();
+            let mut projects: Vec<i64> = running.values().map(|entry| entry.project_id).collect();
+            projects.sort_unstable();
+            projects.dedup();
+            projects
+        };
+        projects
+            .iter()
+            .map(|project_id| self.stop_all_for_project(*project_id))
+            .sum()
+    }
+
     pub fn run_action(
         &self,
         project_id: i64,
@@ -343,7 +359,7 @@ impl Clone for ProcessManager {
 }
 
 impl ProcessManager {
-    fn note_startup_failure(&self, project_id: i64, action_id: i64, message: &str) {
+    pub(super) fn note_startup_failure(&self, project_id: i64, action_id: i64, message: &str) {
         let key = Self::key(project_id, action_id);
         let line = format!("[error] {message}\n");
         self.append_completed(&key, &line);
@@ -551,9 +567,9 @@ impl ProcessManager {
     fn wait_for_child(&self, key: &str, run_id: u64) -> Option<Result<i32, String>> {
         loop {
             let mut running = self.inner.running.lock().unwrap();
-            let Some(entry) = running.get_mut(key).filter(|entry| entry.run_id == run_id) else {
-                return None;
-            };
+            let entry = running
+                .get_mut(key)
+                .filter(|entry| entry.run_id == run_id)?;
             match entry.child.try_wait() {
                 Ok(Some(status)) => {
                     let code = status.code().unwrap_or(1);

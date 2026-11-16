@@ -10,10 +10,16 @@ struct WorkspaceGitManagementModal: View {
     @State private var activeFolderProjectId: Int
     @State private var gitRootPath: String?
     @State private var status: GitStatus
-    @State private var branches: [GitBranchInfo] = []
+    @State private var branchList: GitBranchesResult?
+    @State private var baseBranchID: String?
     @State private var isLoading = false
     @State private var isBusy = false
     @State private var isGeneratingMessage = false
+    @State private var isGeneratingBranchName = false
+    @State private var isPublishOpen = false
+    @State private var publishBranchName = ""
+    @State private var suggestedBranchName: String?
+    @State private var publishError: String?
     @State private var isLoadingBranches = false
     @State private var isFetching = false
     @State private var error: String?
@@ -66,7 +72,7 @@ struct WorkspaceGitManagementModal: View {
                 )
             }
         }
-        .background(GitKeyMonitor(onEscape: handleEscape, onCommit: commitFromKeyboard, isCommitEnabled: { commitFocused }))
+        .background(GitKeyMonitor(onEscape: handleEscape, onCommit: commitFromKeyboard, isCommitEnabled: { commitFocused && !isPublishOpen }))
         .onExitCommand(perform: handleEscape)
         .task(id: statusLoadID) {
             await reloadStatus()
@@ -138,7 +144,10 @@ struct WorkspaceGitManagementModal: View {
                 GitBranchMenu(
                     currentBranch: status.branch,
                     syncLabel: syncLabel,
-                    branches: branches,
+                    branches: branchList?.branches ?? [],
+                    baseBranches: branchList?.baseBranches ?? [],
+                    baseBranchID: baseBranchID,
+                    onSetBase: setBaseBranch,
                     isLoadingBranches: isLoadingBranches,
                     disabled: controlsDisabled,
                     onOpen: { Task { await loadBranches() } },
@@ -221,7 +230,7 @@ struct WorkspaceGitManagementModal: View {
                             .strokeBorder(GitChrome.violet.opacity(0.32), lineWidth: 1)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .disabled(controlsDisabled)
                 .padding(.top, 16)
 
@@ -262,7 +271,7 @@ struct WorkspaceGitManagementModal: View {
                                         .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
                                 }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspaceButtonStyle())
                             .disabled(controlsDisabled)
                         }
                     }
@@ -285,7 +294,7 @@ struct WorkspaceGitManagementModal: View {
                     Button("Use this folder only") {
                         updateGitRoot(nil)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspaceButtonStyle())
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.82))
                     .padding(.horizontal, 7)
@@ -396,7 +405,7 @@ struct WorkspaceGitManagementModal: View {
                         Capsule().strokeBorder(GitChrome.violet.opacity(0.28), lineWidth: 1)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .disabled(controlsDisabled || status.changeCount == 0)
                 .help("Generate commit message with OpenAI")
                 .padding(8)
@@ -423,7 +432,10 @@ struct WorkspaceGitManagementModal: View {
                             systemImage: "arrow.up.from.line",
                             help: status.upstream == nil ? "Publish this branch and set its upstream" : "Push commits to the remote"
                         ) {
-                            Task { await push() }
+                            beginPush()
+                        }
+                        .popover(isPresented: $isPublishOpen, arrowEdge: .bottom) {
+                            publishOptions
                         }
                     }
                     Button {
@@ -444,7 +456,7 @@ struct WorkspaceGitManagementModal: View {
                         .padding(.vertical, 7)
                         .background(GitChrome.commit.opacity(0.88), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspaceButtonStyle())
                     .disabled(controlsDisabled || commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || status.changeCount == 0)
                 }
             }
@@ -544,7 +556,7 @@ struct WorkspaceGitManagementModal: View {
             .foregroundStyle(Color.white.opacity(0.82))
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(!isEnabled)
         .help(help)
     }
@@ -566,7 +578,7 @@ struct WorkspaceGitManagementModal: View {
                     .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(controlsDisabled)
         .help(help)
     }
@@ -590,7 +602,7 @@ struct WorkspaceGitManagementModal: View {
             .padding(.vertical, 7)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1 : 0.38)
     }
@@ -623,7 +635,7 @@ struct WorkspaceGitManagementModal: View {
     }
 
     private var controlsDisabled: Bool {
-        isBusy || isGeneratingMessage
+        isBusy || isLoading || isGeneratingMessage || isGeneratingBranchName
     }
 
     private var branchLabel: String {
@@ -658,6 +670,10 @@ struct WorkspaceGitManagementModal: View {
     }
 
     private func handleEscape() {
+        if isPublishOpen {
+            if !isBusy { isPublishOpen = false }
+            return
+        }
         if selectedFile != nil {
             closeDiff()
             return
@@ -666,7 +682,7 @@ struct WorkspaceGitManagementModal: View {
     }
 
     private func commitFromKeyboard() {
-        guard commitFocused else { return }
+        guard commitFocused, !isPublishOpen else { return }
         Task { await commit() }
     }
 
@@ -683,7 +699,8 @@ struct WorkspaceGitManagementModal: View {
         commitMessage = ""
         error = nil
         closeDiff()
-        branches = []
+        branchList = nil
+        baseBranchID = nil
         hasLoaded = false
         status = .empty(folderPath: activeFolder.path)
     }
@@ -694,6 +711,8 @@ struct WorkspaceGitManagementModal: View {
         commitMessage = ""
         closeDiff()
         error = nil
+        branchList = nil
+        baseBranchID = nil
     }
 
     private func useParentRepository(_ path: String) {
@@ -703,6 +722,12 @@ struct WorkspaceGitManagementModal: View {
     private func publishBadge(_ status: GitStatus) {
         guard activeFolder.id == project.id, activeFolder.path == project.path else { return }
         onProjectBadge(status.branch, status.changeCount)
+    }
+
+    private func setBaseBranch(_ branchID: String?) {
+        guard let root = status.gitRootPath else { return }
+        GitBaseBranchPreference.save(branchID: branchID, for: root)
+        baseBranchID = branchID
     }
 
     @MainActor
@@ -720,11 +745,12 @@ struct WorkspaceGitManagementModal: View {
         hasLoaded = true
         if let status = outcome.value {
             self.status = status
+            baseBranchID = status.gitRootPath.flatMap { GitBaseBranchPreference.branchID(for: $0) }
             publishBadge(status)
             if status.isRepo {
                 await loadBranches()
             } else {
-                branches = []
+                branchList = nil
             }
             return
         }
@@ -741,16 +767,17 @@ struct WorkspaceGitManagementModal: View {
     @MainActor
     private func loadBranches() async {
         guard let root = status.gitRootPath else {
-            branches = []
+            branchList = nil
             return
         }
         isLoadingBranches = true
         let outcome = await GitWork.perform {
             try GitManagementService.branches(gitRootPath: root)
         }
+        guard status.gitRootPath == root, !Task.isCancelled else { return }
         isLoadingBranches = false
         if let value = outcome.value {
-            branches = value.branches
+            branchList = value
         } else if let message = outcome.error {
             error = message
         }
@@ -814,11 +841,118 @@ struct WorkspaceGitManagementModal: View {
         }
     }
 
-    private func push() async {
-        let ok = await gitCall { folder, root in
-            try GitManagementService.push(folderPath: folder, gitRootOverride: root)
+    private func beginPush() {
+        guard let branch = GitManagementService.publishableBranchName(status.branch) else { return }
+        if status.upstream != nil {
+            Task { await push(expectedBranch: branch) }
+            return
         }
-        if ok { await loadBranches() }
+        publishBranchName = branch
+        suggestedBranchName = nil
+        publishError = nil
+        isPublishOpen = true
+    }
+
+    private var publishOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Publish branch")
+                .font(.headline)
+            Text(publishBranchName)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+
+            if let suggestedBranchName {
+                let name = suggestedBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
+                TextField("Suggested name", text: Binding(
+                    get: { self.suggestedBranchName ?? "" },
+                    set: { self.suggestedBranchName = $0 }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.body, design: .monospaced))
+                .disabled(controlsDisabled)
+                Button("Push with suggested name") {
+                    submitPublish(proposedName: name)
+                }
+                .disabled(controlsDisabled || name.isEmpty)
+            } else {
+                Button {
+                    Task { await generateBranchName() }
+                } label: {
+                    if isGeneratingBranchName {
+                        Label("Generating name…", systemImage: "sparkles")
+                    } else {
+                        Label("Generate name with AI", systemImage: "sparkles")
+                    }
+                }
+                .disabled(controlsDisabled)
+                .help("Uses committed changes and the model in Commit settings")
+            }
+
+            if let publishError {
+                Text(publishError)
+                    .font(.caption)
+                    .foregroundStyle(GitChrome.danger)
+                    .textSelection(.enabled)
+            }
+
+            HStack {
+                Button("Cancel") { isPublishOpen = false }
+                    .disabled(isBusy)
+                Spacer()
+                Button("Push as-is") { submitPublish(proposedName: nil) }
+                    .disabled(controlsDisabled)
+            }
+        }
+        .padding(14)
+        .frame(width: 300, alignment: .leading)
+        .presentationBackground(GitChrome.menu)
+        .preferredColorScheme(.dark)
+    }
+
+    private func submitPublish(proposedName: String?) {
+        let branch = publishBranchName
+        Task { await push(expectedBranch: branch, proposedName: proposedName) }
+    }
+
+    private func generateBranchName() async {
+        guard !controlsDisabled, let root = status.gitRootPath else { return }
+        let branch = publishBranchName
+        let database = databaseURL
+        isGeneratingBranchName = true
+        publishError = nil
+        defer { isGeneratingBranchName = false }
+        do {
+            let name = try await Task.detached {
+                let credentials = try GitCommitMessageService.credentials(databaseURL: database)
+                let summary = try GitManagementService.branchChangeSummary(gitRootPath: root, branch: branch)
+                return try await GitCommitMessageService.generateBranchName(credentials: credentials, summary: summary)
+            }.value
+            if isPublishOpen { suggestedBranchName = name }
+        } catch {
+            if isPublishOpen { publishError = error.localizedDescription }
+        }
+    }
+
+    private func push(expectedBranch: String, proposedName: String? = nil) async {
+        guard !controlsDisabled else { return }
+        publishError = nil
+        let ok = await gitCall { folder, root in
+            try GitManagementService.push(
+                folderPath: folder, gitRootOverride: root, expectedBranch: expectedBranch, proposedName: proposedName
+            )
+        }
+        if ok {
+            isPublishOpen = false
+            await loadBranches()
+        } else if isPublishOpen {
+            publishError = error
+            if proposedName != nil {
+                let message = error
+                await reloadStatus()
+                error = message
+                if status.branch != expectedBranch { isPublishOpen = false }
+            }
+        }
     }
 
     private func fetch() async -> String? {
@@ -935,14 +1069,24 @@ struct WorkspaceGitManagementModal: View {
         return ok
     }
 
-    private func createBranch(_ branchName: String) async -> Bool {
+    private func createBranch(_ branchName: String?) async -> String? {
         let folder = activeFolder.path
         let root = gitRootPath
+        let base = baseBranchID
+        let name = branchName ?? "work/\(UUID().uuidString.lowercased().prefix(12))"
         let ok = await mutate {
-            try GitManagementService.createBranch(folderPath: folder, gitRootOverride: root, branchName: branchName)
+            try GitManagementService.createBranch(
+                folderPath: folder, gitRootOverride: root, branchName: name, baseBranchID: base
+            )
         }
-        if ok { await loadBranches() }
-        return ok
+        if ok {
+            await loadBranches()
+            return nil
+        }
+        let message = error ?? "Could not create branch."
+        await reloadStatus()
+        error = message
+        return message
     }
 }
 
@@ -1009,7 +1153,7 @@ private struct GitFolderMenu: View {
                 Capsule().strokeBorder(open ? GitChrome.violet.opacity(0.35) : Color.white.opacity(0.12), lineWidth: 1)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(disabled && !open)
         .popover(isPresented: $open, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
@@ -1041,7 +1185,7 @@ private struct GitFolderMenu: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(folder.id == activeFolderId ? Color.white.opacity(0.06) : Color.clear)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspaceButtonStyle())
                 }
             }
             .padding(.vertical, 6)
@@ -1057,11 +1201,14 @@ private struct GitBranchMenu: View {
     let currentBranch: String?
     let syncLabel: String
     let branches: [GitBranchInfo]
+    let baseBranches: [GitBranchInfo]
+    let baseBranchID: String?
+    let onSetBase: (String?) -> Void
     let isLoadingBranches: Bool
     var disabled: Bool
     let onOpen: () -> Void
     let onCheckout: (String, Bool) async -> Bool
-    let onCreate: (String) async -> Bool
+    let onCreate: (String?) async -> String?
     var isFetching: Bool
     let onFetch: () async -> String?
 
@@ -1119,7 +1266,7 @@ private struct GitBranchMenu: View {
                 Capsule().strokeBorder(open ? GitChrome.violet.opacity(0.35) : Color.white.opacity(0.12), lineWidth: 1)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(disabled && !open)
         .popover(isPresented: $open, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 0) {
@@ -1128,7 +1275,7 @@ private struct GitBranchMenu: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.55))
                     Spacer()
-                    if isLoadingBranches {
+                    if isLoadingBranches || isSubmitting {
                         ProgressView().controlSize(.small)
                     }
                 }
@@ -1155,8 +1302,10 @@ private struct GitBranchMenu: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .disabled(isSubmitting || isFetching)
+
+                baseBranchPicker
 
                 Divider().overlay(Color.white.opacity(0.08))
 
@@ -1208,11 +1357,11 @@ private struct GitBranchMenu: View {
                             }
                             .focused($nameFocused)
                             .disabled(isSubmitting)
-                            .onSubmit { Task { await create() } }
+                            .onSubmit { Task { await createNamedBranch() } }
 
                         HStack(spacing: 6) {
                             Button {
-                                Task { await create() }
+                                Task { await createNamedBranch() }
                             } label: {
                                 Text(isSubmitting ? "Creating..." : "Create")
                                     .font(.system(size: 11, weight: .semibold))
@@ -1221,14 +1370,14 @@ private struct GitBranchMenu: View {
                                     .padding(.vertical, 4)
                                     .background(GitChrome.violet.opacity(0.28), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspaceButtonStyle())
                             .disabled(isSubmitting)
 
                             Button("Cancel") {
                                 isCreating = false
                                 formError = nil
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(WorkspaceButtonStyle())
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Color.white.opacity(0.62))
                             .disabled(isSubmitting)
@@ -1252,8 +1401,22 @@ private struct GitBranchMenu: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isSubmitting)
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .disabled(isSubmitting || disabled)
+
+                    Button {
+                        Task { await create(nil) }
+                    } label: {
+                        Label("Temporary branch", systemImage: "bolt")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(baseBranchID == nil ? 0.4 : 0.86))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .disabled(isSubmitting || disabled || baseBranchID == nil)
+                    .help(baseBranchID == nil ? "Select a base branch first" : "Create a branch with a temporary name")
                 }
 
                 if let formError {
@@ -1278,6 +1441,30 @@ private struct GitBranchMenu: View {
         .onChange(of: isCreating) { _, creating in
             if creating { nameFocused = true }
         }
+    }
+
+    private var baseBranchPicker: some View {
+        Picker("Base branch", selection: Binding(
+            get: { baseBranchID ?? "" },
+            set: { selected in
+                formError = nil
+                onSetBase(selected.isEmpty ? nil : selected)
+            }
+        )) {
+            Text("Current branch (no sync)").tag("")
+            if let baseBranchID, !baseBranches.contains(where: { $0.id == baseBranchID }) {
+                Text(baseBranchID.replacingOccurrences(of: "remote:", with: "", options: .anchored)).tag(baseBranchID)
+            }
+            ForEach(baseBranches) { branch in
+                Text(branch.name).tag(branch.id)
+            }
+        }
+        .pickerStyle(.menu)
+        .controlSize(.small)
+        .disabled(disabled || isSubmitting || isFetching)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+        .help("Update this branch from its remote before creating a branch")
     }
 
     private func branchRow(_ branch: GitBranchInfo) -> some View {
@@ -1314,7 +1501,7 @@ private struct GitBranchMenu: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(branch.isCurrent ? Color.white.opacity(0.06) : Color.clear)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(isSubmitting || isFetching)
     }
 
@@ -1343,22 +1530,27 @@ private struct GitBranchMenu: View {
         }
     }
 
-    private func create() async {
+    private func createNamedBranch() async {
         let name = newBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
             formError = "Enter a branch name."
             return
         }
+        await create(name)
+    }
+
+    private func create(_ name: String?) async {
+        guard !isSubmitting, !isFetching, !disabled else { return }
         isSubmitting = true
         formError = nil
-        let success = await onCreate(name)
+        let message = await onCreate(name)
         isSubmitting = false
-        if success {
+        if let message {
+            formError = message
+        } else {
             newBranchName = ""
             isCreating = false
             open = false
-        } else {
-            formError = "Could not create branch."
         }
     }
 }
@@ -1394,7 +1586,7 @@ private struct GitFileRow: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceButtonStyle())
             .disabled(disabled)
             .help(file.path)
 
@@ -1441,7 +1633,7 @@ private struct GitFileRow: View {
                     in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                 )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
         .disabled(disabled)
         .help(help)
     }
@@ -1497,7 +1689,7 @@ private struct GitFileDiffModal: View {
                         .padding(.vertical, 5)
                         .background(Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255).opacity(0.18), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspaceButtonStyle())
                     .disabled(isBusy)
 
                     Button(action: onClose) {
@@ -1507,7 +1699,7 @@ private struct GitFileDiffModal: View {
                             .foregroundStyle(Color.white.opacity(0.82))
                             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(WorkspaceButtonStyle())
                     .help("Close")
                 }
                 .padding(.horizontal, 14)

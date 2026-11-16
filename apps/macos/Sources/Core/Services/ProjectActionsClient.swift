@@ -34,8 +34,14 @@ final class ProjectActionsClient {
     private var startTask: Task<Void, Error>?
     private var isReady = false
     private var configuredPath: String?
+    /// Projects served by the running host. Mirrors the Rust desktop client so a
+    /// whole-app quit can stop every dev server this session started.
+    private var activeProjects: Set<Int> = []
+    private var isShuttingDown = false
 
     private init() {}
+
+    var hostIsRunning: Bool { process?.isRunning == true }
 
     func configure(databasePath: String) async -> ProjectActionsCommandResult {
         configuredPath = databasePath
@@ -126,6 +132,13 @@ final class ProjectActionsClient {
     }
 
     private func send(_ payload: [String: Any]) async -> ProjectActionsCommandResult {
+        if isShuttingDown {
+            return ProjectActionsCommandResult(ok: false, error: "The app is closing.")
+        }
+        if let projectId = payload["projectId"] as? Int
+            ?? (payload["projectId"] as? NSNumber)?.intValue {
+            activeProjects.insert(projectId)
+        }
         do {
             try await ensureStarted()
         } catch {
@@ -150,6 +163,80 @@ final class ProjectActionsClient {
                 }
             }
         }
+    }
+
+    /// Send to an already-running host with a deadline. The quit path uses this
+    /// so a wedged host cannot hold application termination forever.
+    private func sendRaw(
+        _ payload: [String: Any],
+        timeout: TimeInterval
+    ) async -> ProjectActionsCommandResult {
+        guard let stdinHandle else {
+            return ProjectActionsCommandResult(ok: false, error: "Project actions host is not running.")
+        }
+        let id = UUID().uuidString.lowercased()
+        var message = payload
+        message["id"] = id
+        return await withCheckedContinuation { continuation in
+            pending[id] = continuation
+            transport.write(message, to: stdinHandle) { [weak self] error in
+                Task { @MainActor in
+                    guard let error, let waiting = self?.pending.removeValue(forKey: id) else { return }
+                    waiting.resume(returning: ProjectActionsCommandResult(ok: false, error: error.localizedDescription))
+                }
+            }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(0.05, timeout) * 1_000_000_000))
+                guard let waiting = self?.pending.removeValue(forKey: id) else { return }
+                waiting.resume(returning: ProjectActionsCommandResult(
+                    ok: false,
+                    error: "Project actions did not respond while the app was closing."
+                ))
+            }
+        }
+    }
+
+    /// Stop every dev server this session started, then let the host exit.
+    /// Called when the whole app quits. Mirrors the Rust desktop client's drop
+    /// cleanup, and the host also stops its process groups when stdin closes.
+    func shutdown() async {
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+        defer { isShuttingDown = false }
+        guard process?.isRunning == true, stdinHandle != nil else {
+            isReady = false
+            process = nil
+            stdinHandle = nil
+            activeProjects.removeAll()
+            return
+        }
+
+        let deadline = Date().addingTimeInterval(5)
+        for projectId in activeProjects {
+            let remaining = max(0.2, deadline.timeIntervalSinceNow)
+            _ = await sendRaw(
+                ["cmd": "stopAll", "projectId": projectId],
+                timeout: min(2, remaining)
+            )
+        }
+
+        // Closing stdin ends the host's request loop after it drains queued work.
+        if let stdinHandle {
+            try? stdinHandle.close()
+        }
+        stdinHandle = nil
+        let exitDeadline = Date().addingTimeInterval(2)
+        while process?.isRunning == true, Date() < exitDeadline {
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        if process?.isRunning == true {
+            process?.terminate()
+        }
+        process = nil
+        isReady = false
+        startTask = nil
+        activeProjects.removeAll()
+        failPending("The app is closing.")
     }
 
     private func ensureStarted() async throws {
@@ -234,6 +321,24 @@ final class ProjectActionsClient {
                 waiting.resume(throwing: ProjectActionsLaunchError.timedOut)
             }
         }
+
+        // A restarted host (a crash, or the quit cleanup above) has no database.
+        // Configure it here so callers never have to notice the host restarted.
+        if let configuredPath {
+            let configured = await sendRaw(
+                ["cmd": "configure", "databasePath": configuredPath],
+                timeout: 10
+            )
+            guard configured.ok else {
+                process.terminate()
+                self.process = nil
+                stdinHandle = nil
+                isReady = false
+                throw ProjectActionsLaunchError.failed(
+                    configured.error ?? "Could not configure project actions."
+                )
+            }
+        }
     }
 
     private func handle(kind: String, object: [String: Any]) {
@@ -307,14 +412,21 @@ final class ProjectActionsClient {
         } else if let count = data["stoppedCount"] as? NSNumber {
             result.stoppedCount = count.intValue
         }
-        if let failures = (data["results"] as? [[String: Any]])?.filter({ $0["success"] as? Bool == false }),
-           !failures.isEmpty {
-            result.ok = false
-            result.error = failures.map { failure in
-                let name = failure["name"] as? String ?? "Close action"
-                let message = failure["error"] as? String ?? "Could not finish."
-                return "\(name): \(message)"
-            }.joined(separator: "\n")
+        if let rows = data["results"] as? [[String: Any]] {
+            let failures = rows.filter { $0["success"] as? Bool == false }
+            result.hookFailures = failures.map { failure in
+                ProjectActionHookFailure(
+                    actionId: failure["actionId"] as? Int ?? (failure["actionId"] as? NSNumber)?.intValue,
+                    name: failure["name"] as? String ?? "Project action",
+                    message: failure["error"] as? String ?? "Could not finish."
+                )
+            }
+            if !result.hookFailures.isEmpty {
+                result.ok = false
+                result.error = result.hookFailures
+                    .map { "\($0.name): \($0.message)" }
+                    .joined(separator: "\n")
+            }
         }
         return result
     }

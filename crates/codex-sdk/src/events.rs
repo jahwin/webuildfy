@@ -35,10 +35,12 @@ pub enum Event {
     ToolCompleted {
         item_id: String,
         title: String,
+        item: Value,
     },
     ToolFailed {
         item_id: String,
         title: String,
+        item: Value,
     },
     ApprovalRequested(ApprovalRequest),
     ApprovalResolved {
@@ -107,9 +109,9 @@ impl Event {
                 Some(if !completed {
                     Self::ToolStarted { item_id: id, title }
                 } else if failed {
-                    Self::ToolFailed { item_id: id, title }
+                    Self::ToolFailed { item_id: id, title, item: item.clone() }
                 } else {
-                    Self::ToolCompleted { item_id: id, title }
+                    Self::ToolCompleted { item_id: id, title, item: item.clone() }
                 })
             }
             "thread/tokenUsage/updated" => Some(Self::Usage {

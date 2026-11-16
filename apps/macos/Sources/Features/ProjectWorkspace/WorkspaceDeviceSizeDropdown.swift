@@ -66,7 +66,7 @@ struct WorkspaceDeviceSizeDropdown: View {
                     .padding(.vertical, 8)
                     .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
             }
         }
         .padding(12)
@@ -109,7 +109,7 @@ struct WorkspaceDeviceSizeDropdown: View {
             }
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceButtonStyle())
     }
 
     private var addForm: some View {
@@ -148,7 +148,7 @@ struct WorkspaceDeviceSizeDropdown: View {
                 Button("Cancel") {
                     resetAddForm()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .foregroundStyle(Color.white.opacity(0.72))
                 .disabled(isSaving)
 
@@ -157,7 +157,7 @@ struct WorkspaceDeviceSizeDropdown: View {
                 Button(isSaving ? "Saving…" : "Save") {
                     Task { await saveDevice() }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(StarterTheme.purpleSoft)
                 .disabled(isSaving)

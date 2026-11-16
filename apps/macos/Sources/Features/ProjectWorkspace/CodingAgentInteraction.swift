@@ -112,11 +112,14 @@ struct CodingAgentInteractionCard: View {
             }
             HStack {
                 Button("Decline") { submit(false) }
+                    .workspaceButtonFeedback()
                 Spacer()
                 Button(request.questions.isEmpty ? "Approve" : "Send answer") { submit(true) }
                     .buttonStyle(.borderedProminent)
+                    .workspaceButtonFeedback()
                     .disabled(!request.canApprove || request.questions.contains { choices[$0.id, default: []].isEmpty && answers[$0.id, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
             }
+            .controlSize(.large)
         }
         .padding(10)
         .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
@@ -138,11 +141,13 @@ struct CodingAgentInteractionCard: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
         case .unavailable:
-            Text("Couldn’t explain this request. Check the model in Commit & Summary settings, then retry.")
+            Text("Couldn’t explain this request. Check the model in Commit, Summary & Memory settings, then retry.")
                 .font(.system(size: 11))
                 .fixedSize(horizontal: false, vertical: true)
             Button("Retry explanation", action: retrySummary)
                 .font(.system(size: 11))
+                .controlSize(.large)
+                .workspaceButtonFeedback()
         }
     }
     private func submit(_ approved: Bool) {

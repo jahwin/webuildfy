@@ -69,6 +69,7 @@ struct GitFileDiff: Equatable, Sendable {
 struct GitBranchesResult: Equatable, Sendable {
     var currentBranch: String?
     var branches: [GitBranchInfo]
+    var baseBranches: [GitBranchInfo]
 }
 
 struct GitCommandResult: Equatable, Sendable {
@@ -80,6 +81,20 @@ struct GitCommandResult: Equatable, Sendable {
 struct GitManagementError: Error, LocalizedError, Sendable {
     var message: String
     var errorDescription: String? { message }
+}
+
+enum GitBaseBranchPreference {
+    static func branchID(for repository: String) -> String? {
+        UserDefaults.standard.string(forKey: key(repository))
+    }
+
+    static func save(branchID: String?, for repository: String) {
+        UserDefaults.standard.set(branchID, forKey: key(repository))
+    }
+
+    private static func key(_ repository: String) -> String {
+        "webuildfy:git-base:\(repository)"
+    }
 }
 
 enum GitRootPreference {
@@ -190,21 +205,61 @@ enum GitManagementService {
         return try buildStatus(context)
     }
 
-    static func push(folderPath: String, gitRootOverride: String?) throws -> GitStatus {
+    static func push(
+        folderPath: String, gitRootOverride: String?, expectedBranch: String? = nil, proposedName: String? = nil
+    ) throws -> GitStatus {
         let context = try requireRepo(folderPath: folderPath, gitRootOverride: gitRootOverride)
         let status = try buildStatus(context)
+        if let expectedBranch, status.branch != expectedBranch {
+            throw GitManagementError(message: "The current branch changed. Refresh and try pushing again.")
+        }
+        if let proposedName, let branch = publishableBranchName(status.branch), proposedName != branch {
+            return try publishRenamedBranch(context, status: status, branch: branch, name: proposedName)
+        }
         let result: GitCommandResult
         if status.upstream == nil {
             guard let branch = publishableBranchName(status.branch) else {
                 throw GitManagementError(message: "Create a branch before pushing. Detached HEAD cannot be published.")
             }
             let remote = try preferredRemote(gitRootPath: context.gitRootPath)
-            result = runGit(in: context.gitRootPath, arguments: ["push", "--set-upstream", remote, branch])
+            let ref = "refs/heads/\(branch)"
+            result = runGit(in: context.gitRootPath, arguments: ["push", "--set-upstream", "--", remote, "\(ref):\(ref)"])
         } else {
             result = runGit(in: context.gitRootPath, arguments: ["push"])
         }
         guard result.ok else {
             throw GitManagementError(message: failureMessage(result, fallback: "Failed to push changes."))
+        }
+        return try buildStatus(context)
+    }
+
+    private static func publishRenamedBranch(
+        _ context: RepoGitContext, status: GitStatus, branch: String, name: String
+    ) throws -> GitStatus {
+        let root = context.gitRootPath
+        guard status.upstream == nil else {
+            throw GitManagementError(message: "This branch already has an upstream. Refresh and push it under its current name.")
+        }
+        try validateNewBranchName(name, in: root)
+        let remote = try preferredRemote(gitRootPath: root)
+        let ref = "refs/heads/\(name)"
+        let existing = runGit(in: root, arguments: ["ls-remote", "--refs", "--", remote, ref])
+        guard existing.ok else {
+            throw GitManagementError(message: failureMessage(existing, fallback: "Could not check the suggested branch name on the remote."))
+        }
+        guard existing.stdout.isEmpty else {
+            throw GitManagementError(message: "A remote branch named \(name) already exists. Edit the suggested name or push as-is.")
+        }
+        let renamed = runGit(in: root, arguments: ["branch", "-m", "--", branch, name])
+        guard renamed.ok else {
+            throw GitManagementError(message: failureMessage(renamed, fallback: "Failed to rename branch."))
+        }
+        // The empty lease requires a new remote branch, even if an existing one could fast-forward.
+        let pushed = runGit(in: root, arguments: ["push", "--set-upstream", "--force-with-lease=\(ref):", "--", remote, "\(ref):\(ref)"])
+        guard pushed.ok else {
+            let restored = runGit(in: root, arguments: ["branch", "-m", "--", name, branch])
+            let message = failureMessage(pushed, fallback: "Failed to publish the new branch name.")
+            throw GitManagementError(message: restored.ok ? message : "\(message)\nThe local branch is still named \(name).")
         }
         return try buildStatus(context)
     }
@@ -263,7 +318,7 @@ enum GitManagementService {
             arguments: [
                 "for-each-ref",
                 "--sort=-committerdate",
-                "--format=%(refname:short)|%(upstream:short)",
+                "--format=%(refname:lstrip=2)|%(upstream:lstrip=2)",
                 "refs/heads/",
             ]
         )
@@ -278,8 +333,15 @@ enum GitManagementService {
             let upstream = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             return GitBranchInfo(name: name, upstream: upstream.isEmpty ? nil : upstream, isCurrent: name == current)
         }
-        let remoteBranches = remoteOnlyBranches(gitRootPath: gitRootPath, localBranches: localBranches)
-        return GitBranchesResult(currentBranch: current, branches: localBranches + remoteBranches)
+        let remoteBranches = listRemoteBranches(gitRootPath: gitRootPath)
+        let localNames = Set(localBranches.map(\.name))
+        let localUpstreams = Set(localBranches.compactMap(\.upstream))
+        let remoteOnly = remoteBranches.filter {
+            !localUpstreams.contains($0.name) && !localNames.contains(localBranchName(forRemoteRef: $0.name))
+        }
+        return GitBranchesResult(
+            currentBranch: current, branches: localBranches + remoteOnly, baseBranches: localBranches + remoteBranches
+        )
     }
 
     static func checkout(folderPath: String, gitRootOverride: String?, branchName: String, trackRemote: Bool = false) throws -> GitStatus {
@@ -313,25 +375,134 @@ enum GitManagementService {
         return try buildStatus(context)
     }
 
-    static func createBranch(folderPath: String, gitRootOverride: String?, branchName: String, startPoint: String? = nil) throws -> GitStatus {
+    static func createBranch(
+        folderPath: String, gitRootOverride: String?, branchName: String, startPoint: String? = nil,
+        baseBranchID: String? = nil
+    ) throws -> GitStatus {
         let name = branchName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else {
-            throw GitManagementError(message: "Branch name is required.")
-        }
-        guard isValidBranchName(name) else {
-            throw GitManagementError(message: "Branch name contains invalid characters.")
-        }
         let context = try requireRepo(folderPath: folderPath, gitRootOverride: gitRootOverride)
-        var args = ["switch", "-c", name]
-        let start = startPoint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !start.isEmpty {
-            args.append(start)
+        let root = context.gitRootPath
+        try validateNewBranchName(name, in: root)
+        let start: String
+        if let baseBranchID {
+            let status = try buildStatus(context)
+            guard !status.hasChanges else {
+                throw GitManagementError(message: "Commit or stash your changes before creating a branch from the base.")
+            }
+            start = try syncBaseBranch(baseBranchID, currentBranch: status.branch, in: root)
+        } else {
+            start = startPoint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
-        let result = runGit(in: context.gitRootPath, arguments: args)
+        let base = runGit(in: root, arguments: ["rev-parse", "--verify", "--end-of-options", "\(start.isEmpty ? "HEAD" : start)^{commit}"])
+        var args = ["switch", "-c", name]
+        if baseBranchID != nil { args.append("--no-track") }
+        if !start.isEmpty { args.append(contentsOf: ["--", baseBranchID != nil && base.ok ? base.stdout : start]) }
+        let result = runGit(in: root, arguments: args)
         guard result.ok else {
             throw GitManagementError(message: failureMessage(result, fallback: "Failed to create branch."))
         }
+        if base.ok {
+            let saved = runGit(in: root, arguments: ["config", "--local", "branch.\(name).webuildfy-base", base.stdout])
+            guard saved.ok else {
+                throw GitManagementError(message: "Created \(name), but could not save its starting commit. \(saved.stderr)")
+            }
+        }
         return try buildStatus(context)
+    }
+
+    private static func validateNewBranchName(_ name: String, in root: String) throws {
+        guard isValidBranchName(name), !name.hasPrefix("-"),
+              runGit(in: root, arguments: ["check-ref-format", "--branch", name]).ok else {
+            throw GitManagementError(message: "Enter a valid branch name.")
+        }
+        guard !runGit(in: root, arguments: ["show-ref", "--verify", "--quiet", "refs/heads/\(name)"]).ok else {
+            throw GitManagementError(message: "A local branch named \(name) already exists.")
+        }
+    }
+
+    private static func syncBaseBranch(_ branchID: String, currentBranch: String?, in root: String) throws -> String {
+        let target: String
+        let remote: String
+        let source: String
+        let isRemote = branchID.hasPrefix("remote:")
+        if isRemote {
+            let name = String(branchID.dropFirst("remote:".count))
+            let remotes = runGit(in: root, arguments: ["remote"]).stdout.split(whereSeparator: \.isNewline).map(String.init)
+            guard let match = remotes.filter({ name.hasPrefix("\($0)/") }).max(by: { $0.count < $1.count }) else {
+                throw GitManagementError(message: "The selected base branch's remote is no longer configured.")
+            }
+            remote = match
+            source = "refs/heads/\(name.dropFirst(match.count + 1))"
+            target = "refs/remotes/\(name)"
+        } else {
+            let name = branchID
+            target = "refs/heads/\(name)"
+            guard runGit(in: root, arguments: ["show-ref", "--verify", "--quiet", target]).ok else {
+                throw GitManagementError(message: "The selected base branch no longer exists. Select another base branch.")
+            }
+            let configuredRemote = runGit(in: root, arguments: ["config", "--get", "branch.\(name).remote"]).stdout
+            let configuredSource = runGit(in: root, arguments: ["config", "--get", "branch.\(name).merge"]).stdout
+            let tracksRemote = !configuredRemote.isEmpty && configuredRemote != "." && configuredSource.hasPrefix("refs/heads/")
+            remote = try tracksRemote ? configuredRemote : preferredRemote(gitRootPath: root)
+            source = tracksRemote ? configuredSource : target
+        }
+        guard [target, source].allSatisfy({ runGit(in: root, arguments: ["check-ref-format", $0]).ok }) else {
+            throw GitManagementError(message: "The selected base branch's ref is invalid.")
+        }
+        let updated: GitCommandResult
+        if !isRemote && currentBranch == branchID {
+            updated = runGit(in: root, arguments: ["pull", "--ff-only", "--no-rebase", "--", remote, source])
+        } else if isRemote {
+            updated = runGit(in: root, arguments: ["fetch", "--no-tags", "--", remote, "+\(source):\(target)"])
+        } else {
+            let trackingRef = "refs/remotes/\(remote)/\(source.dropFirst("refs/heads/".count))"
+            let fetched = runGit(in: root, arguments: ["fetch", "--no-tags", "--", remote, "+\(source):\(trackingRef)"])
+            if fetched.ok, !runGit(in: root, arguments: ["merge-base", "--is-ancestor", trackingRef, target]).ok {
+                // Git enforces a fast-forward and protects branches checked out in other worktrees.
+                updated = runGit(in: root, arguments: ["fetch", "--no-write-fetch-head", "--no-tags", "--", ".", "\(trackingRef):\(target)"])
+            } else {
+                updated = fetched
+            }
+        }
+        guard updated.ok else {
+            let name = branchID.replacingOccurrences(of: "remote:", with: "", options: .anchored)
+            let details = failureMessage(updated, fallback: "Check the remote branch and try again.")
+            throw GitManagementError(message: "Could not update base \(name).\n\(details)")
+        }
+        return target
+    }
+
+    static func branchChangeSummary(gitRootPath root: String, branch: String) throws -> String {
+        let head = "refs/heads/\(branch)"
+        let stored = runGit(in: root, arguments: ["config", "--get", "branch.\(branch).webuildfy-base"])
+        let base: String
+        if stored.ok {
+            base = stored.stdout
+        } else {
+            let baseID = GitBaseBranchPreference.branchID(for: root)
+            let defaultBase: String
+            if let baseID, baseID.hasPrefix("remote:") {
+                defaultBase = "refs/remotes/\(baseID.dropFirst("remote:".count))"
+            } else if let baseID {
+                defaultBase = "refs/heads/\(baseID)"
+            } else {
+                defaultBase = "refs/remotes/\(try preferredRemote(gitRootPath: root))/HEAD"
+            }
+            let fork = runGit(in: root, arguments: ["merge-base", "--", defaultBase, head])
+            guard fork.ok else {
+                throw GitManagementError(message: "Could not find the base for this branch. Select its base branch or push under the current name.")
+            }
+            base = fork.stdout
+        }
+        let diff = runGit(in: root, arguments: ["diff", "--no-ext-diff", "--no-textconv", base, head, "--"])
+        guard diff.ok else {
+            throw GitManagementError(message: failureMessage(diff, fallback: "Could not read the branch changes."))
+        }
+        let commits = runGit(in: root, arguments: ["log", "-20", "--format=%s", "\(base)..\(head)", "--"])
+        guard !diff.stdout.isEmpty || (commits.ok && !commits.stdout.isEmpty) else {
+            throw GitManagementError(message: "Commit your changes before generating a branch name.")
+        }
+        return truncate("Commits:\n\(commits.stdout)", limit: 2_000) + "\n\nDiff:\n" + truncate(diff.stdout, limit: 10_000)
     }
 
     static func changeSummary(gitRootPath: String, status: GitStatus) -> String {
@@ -628,21 +799,15 @@ enum GitManagementService {
         throw GitManagementError(message: "No git remote is configured. Add a remote before pushing or fetching.")
     }
 
-    private static func remoteOnlyBranches(gitRootPath: String, localBranches: [GitBranchInfo]) -> [GitBranchInfo] {
+    private static func listRemoteBranches(gitRootPath: String) -> [GitBranchInfo] {
         let listed = runGit(
             in: gitRootPath,
-            arguments: ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/remotes/"]
+            arguments: ["for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)", "refs/remotes/"]
         )
         guard listed.ok else { return [] }
-        let localNames = Set(localBranches.map(\.name))
-        let localUpstreams = Set(localBranches.compactMap(\.upstream))
-        var seen = Set<String>()
         return listed.stdout.split(whereSeparator: \.isNewline).compactMap { line -> GitBranchInfo? in
-            let name = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty, !name.hasSuffix("/HEAD"), seen.insert(name).inserted else { return nil }
-            if localUpstreams.contains(name) || localNames.contains(localBranchName(forRemoteRef: name)) {
-                return nil
-            }
+            let name = String(line)
+            guard !name.hasSuffix("/HEAD") else { return nil }
             return GitBranchInfo(name: name, upstream: nil, isCurrent: false, isRemote: true)
         }
     }

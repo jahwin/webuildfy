@@ -72,6 +72,9 @@ fn main() {
             handle_message(Arc::clone(&state), &stdout, message);
         }
     }
+    // Input closed: the UI quit, crashed, or was killed. Never leave dev servers
+    // orphaned; every process group is stopped before this host exits.
+    state.processes.stop_all();
 }
 
 fn handle_message(state: Arc<AppState>, stdout: &Arc<Mutex<std::io::Stdout>>, message: Value) {
@@ -383,45 +386,73 @@ fn cmd_stop(state: &Arc<AppState>, message: &Value) -> Result<Option<Value>, Str
     Ok(None)
 }
 
-fn cmd_run_startup(state: &Arc<AppState>, message: &Value) -> Result<Option<Value>, String> {
-    let (project_path, is_workspace, folders) = project_ctx(message)?;
-    let project_id = message
-        .get("projectId")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| "projectId is required.".to_string())?;
+type PreparedHook = (ProjectAction, Result<String, String>);
 
-    with_conn(state, |conn| {
-        let actions = list_startup_project_actions(conn, project_id).map_err(|e| e.to_string())?;
-        let mut started = Vec::new();
-        for action in actions {
-            if state
-                .processes
-                .is_action_running(project_id, action.id)
-            {
-                continue;
-            }
-            let cwd = action_cwd(conn, &action, &project_path, is_workspace, &folders)
-                .map_err(|e| e.to_string())?;
-            if state
-                .processes
-                .run_action(
-                    project_id,
-                    action.id,
-                    &action.command,
-                    std::path::Path::new(&cwd),
-                    action.is_long_running,
-                    action.preview_url.clone(),
-                )
-                .is_ok()
-            {
-                started.push(json!({
-                    "actionId": action.id,
-                    "previewUrl": action.preview_url,
-                }));
-            }
+fn project_hooks(
+    state: &AppState,
+    message: &Value,
+    closing: bool,
+) -> Result<(i64, Vec<PreparedHook>), String> {
+    let (project_path, is_workspace, folders) = project_ctx(message)?;
+    let project_id = message["projectId"]
+        .as_i64()
+        .ok_or("projectId is required.")?;
+    let hooks = with_conn(state, |conn| {
+        let actions = if closing {
+            list_close_project_actions(conn, project_id)
+        } else {
+            list_startup_project_actions(conn, project_id)
         }
-        Ok(Some(json!({ "started": started })))
-    })
+        .map_err(|e| e.to_string())?;
+        Ok(actions
+            .into_iter()
+            .map(|action| {
+                let cwd = action_cwd(conn, &action, &project_path, is_workspace, &folders)
+                    .map_err(|e| e.to_string());
+                (action, cwd)
+            })
+            .collect())
+    })?;
+    Ok((project_id, hooks))
+}
+
+fn cmd_run_startup(state: &Arc<AppState>, message: &Value) -> Result<Option<Value>, String> {
+    let (project_id, actions) = project_hooks(state, message, false)?;
+    let mut started = Vec::new();
+    let mut results = Vec::new();
+    for (action, cwd) in actions {
+        if state.processes.is_action_running(project_id, action.id) {
+            results.push(json!({"actionId":action.id,"name":action.name,"success":true,"alreadyRunning":true}));
+            continue;
+        }
+        let result = match cwd {
+            Ok(cwd) => state.processes.run_action(
+                project_id,
+                action.id,
+                &action.command,
+                std::path::Path::new(&cwd),
+                action.is_long_running,
+                action.preview_url.clone(),
+            ),
+            Err(error) => {
+                state
+                    .processes
+                    .note_startup_failure(project_id, action.id, &error);
+                Err(error)
+            }
+        };
+        if result.is_ok() {
+            started.push(json!({"actionId":action.id,"previewUrl":action.preview_url}));
+        }
+        results.push(json!({"actionId":action.id,"name":action.name,"success":result.is_ok(),"error":result.err()}));
+    }
+    let failed = results
+        .iter()
+        .filter(|result| result["success"] == false)
+        .count();
+    Ok(Some(
+        json!({"started":started,"results":results,"failedCount":failed}),
+    ))
 }
 
 fn cmd_stop_all(state: &Arc<AppState>, message: &Value) -> Result<Option<Value>, String> {
@@ -434,50 +465,43 @@ fn cmd_stop_all(state: &Arc<AppState>, message: &Value) -> Result<Option<Value>,
 }
 
 fn cmd_run_close(state: &Arc<AppState>, message: &Value) -> Result<Option<Value>, String> {
-    let (project_path, is_workspace, folders) = project_ctx(message)?;
-    let project_id = message
-        .get("projectId")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| "projectId is required.".to_string())?;
-
-    // Resolve database data first; never hold the connection lock while waiting
-    // for a command, otherwise even listing actions stalls behind a close hook.
-    let actions = with_conn(state, |conn| {
-        list_close_project_actions(conn, project_id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|action| {
-                let cwd = action_cwd(conn, &action, &project_path, is_workspace, &folders)
-                    .map_err(|e| e.to_string())?;
-                Ok((action, cwd))
-            })
-            .collect::<Result<Vec<_>, String>>()
-    })?;
+    // Snapshot the hooks without retaining the database lock during execution.
+    // Every hook gets its own result: a bad folder or command cannot skip later hooks.
+    let (project_id, actions) = project_hooks(state, message, true)?;
     let mut results = Vec::new();
     for (action, cwd) in actions {
-        let result = state.processes.run_action_and_wait(
-            project_id,
-            action.id,
-            &action.command,
-            std::path::Path::new(&cwd),
-            action.preview_url.clone(),
-            std::time::Duration::from_secs(300),
-        );
-        results.push(json!({
-            "actionId": action.id,
-            "name": action.name,
-            "success": result.is_ok(),
-            "error": result.err(),
-        }));
+        let result = match cwd {
+            Ok(cwd) => {
+                // A hook may also have run on open or been started manually. Give
+                // it a fresh close run instead of failing with "already running".
+                if state.processes.is_action_running(project_id, action.id) {
+                    let _ = state.processes.stop_action(project_id, action.id);
+                }
+                state.processes.run_action_and_wait(
+                    project_id,
+                    action.id,
+                    &action.command,
+                    std::path::Path::new(&cwd),
+                    action.preview_url.clone(),
+                    std::time::Duration::from_secs(300),
+                )
+            }
+            Err(error) => {
+                state
+                    .processes
+                    .note_startup_failure(project_id, action.id, &error);
+                Err(error)
+            }
+        };
+        results.push(json!({"actionId":action.id,"name":action.name,"success":result.is_ok(),"error":result.err()}));
     }
     let failed = results
         .iter()
-        .filter(|r| r.get("success").and_then(|v| v.as_bool()) == Some(false))
+        .filter(|result| result["success"] == false)
         .count();
-    Ok(Some(json!({
-        "results": results,
-        "failedCount": failed,
-    })))
+    // Remaining dev servers stay alive until the UI receives this reply and
+    // requests stopAll for this project. Other projects are unaffected.
+    Ok(Some(json!({"results":results,"failedCount":failed})))
 }
 
 fn cmd_get_logs(state: &Arc<AppState>, message: &Value) -> Result<Option<Value>, String> {
