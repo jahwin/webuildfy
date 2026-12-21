@@ -1,6 +1,6 @@
 import AVFoundation
 import Foundation
-import WebKit
+import Network
 
 @MainActor
 final class VoiceAgentController {
@@ -8,6 +8,10 @@ final class VoiceAgentController {
     private var generation = 0
     private weak var workspace: ProjectWorkspaceViewModel?
     private var transport: (any VoiceTransport)?
+    private var connectionTask: Task<Void, Never>?
+    private var retryDelayTask: Task<Void, Never>?
+    private var networkMonitor: NWPathMonitor?
+    private var conversation = VoiceConversationContext()
     private var backendEditingSettings: VoiceRuntimeSettings?
     private var awarenessTask: Task<Void, Never>?
     private var lastAwareness = ""
@@ -16,80 +20,170 @@ final class VoiceAgentController {
     private var heldFinishCues: [CodingVoiceCue] = []
     private var askedAboutTerminal = false
 
-    func start(workspace: ProjectWorkspaceViewModel) async {
+    func start(workspace: ProjectWorkspaceViewModel) {
         stop()
         let token = generation
         self.workspace = workspace
         workspace.voiceEditorTurn = nil
-        do {
-            try await Self.ensureMicrophone()
-            guard token == generation else { return }
-            let settings = try Self.loadSettings(databaseURL: workspace.workspaceDatabaseURL)
-            backendEditingSettings = settings
-            guard let project = workspace.project else {
-                throw VoiceAgentError("Open a project before starting the voice agent.")
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor in
+                guard let self, self.generation == token else { return }
+                self.retryDelayTask?.cancel()
             }
-            let personality = VoiceAgentPersonality.resolve(
-                saved: settings.personality,
-                developerName: settings.developerName
-            )
-            let awareness = workspace.voiceAwarenessText()
-            lastAwareness = awareness
-            if settings.mode == .gptLive {
-                transport = try await GptLiveVoiceTransport.connect(
-                    workspace: workspace,
-                    project: project,
-                    settings: settings,
-                    personality: personality,
-                    awareness: awareness
-                )
-            } else {
-                transport = try await RealtimeVoiceTransport.connect(
-                    workspace: workspace,
-                    project: project,
-                    settings: settings,
-                    personality: personality,
-                    awareness: awareness
-                )
-            }
-            guard token == generation else {
-                transport?.stop()
-                transport = nil
-                return
-            }
-            transport?.setMicMuted(workspace.isMuted)
-            transport?.setAgentMuted(workspace.isAgentMuted)
-            isReady = true
-            workspace.noteVoiceReady()
-            beginAwarenessLoop()
-        } catch {
-            guard token == generation else { return }
-            workspace.noteVoiceFailed(error.localizedDescription)
+        }
+        monitor.start(queue: DispatchQueue(label: "Voice network changes"))
+        networkMonitor = monitor
+        connectionTask = Task { [weak self] in
+            await self?.connect(token: token, reconnecting: false)
         }
     }
 
-    func stop() {
-        generation += 1
+    private func connect(token: Int, reconnecting: Bool) async {
+        var retrying = reconnecting
+        var failures = 0
+        while token == generation, !Task.isCancelled, workspace != nil {
+            do {
+                try await connectOnce(token: token)
+                return
+            } catch {
+                guard token == generation, !Task.isCancelled, let workspace else { return }
+                closeTransport()
+                guard VoiceConnectionError.isRetryable(error) else {
+                    workspace.noteVoiceFailed(error.localizedDescription)
+                    return
+                }
+                if !retrying {
+                    workspace.noteVoiceReconnecting()
+                    retrying = true
+                }
+                failures += 1
+            }
+            let delay = VoiceConnectionError.retryDelay(afterFailures: failures)
+            let waiting = Task { () -> Void in
+                try? await Task.sleep(for: delay)
+            }
+            retryDelayTask = waiting
+            await waiting.value
+            guard token == generation else { return }
+            retryDelayTask = nil
+        }
+    }
+
+    private func connectOnce(token: Int) async throws {
+        guard let workspace, let project = workspace.project else {
+            throw VoiceAgentError("Open a project before starting the voice agent.")
+        }
+        let settings: VoiceRuntimeSettings
+        if let backendEditingSettings {
+            settings = backendEditingSettings
+        } else {
+            try await Self.ensureMicrophone()
+            try Task.checkCancellation()
+            settings = try await Self.resolvedSettings(databaseURL: workspace.workspaceDatabaseURL)
+            try Task.checkCancellation()
+            backendEditingSettings = settings
+        }
+        let personality = VoiceAgentPersonality.resolve(
+            saved: settings.personality,
+            developerName: settings.developerName
+        )
+        let awareness = workspace.voiceAwarenessText()
+        lastAwareness = awareness
+        let resumeContext = conversation.reconnectInstructions
+        let connection: any VoiceTransport
+        if settings.mode == .gptLive {
+            connection = try GptLiveVoiceTransport(
+                workspace: workspace,
+                project: project,
+                settings: settings,
+                personality: personality,
+                awareness: awareness,
+                resumeContext: resumeContext
+            )
+        } else {
+            connection = RealtimeVoiceTransport(
+                workspace: workspace,
+                project: project,
+                settings: settings,
+                personality: personality,
+                awareness: awareness,
+                resumeContext: resumeContext
+            )
+        }
+        transport = connection
+        connection.onFailure = { [weak self] error in self?.connectionLost(error, token: token) }
+        do {
+            try await connection.open()
+        } catch {
+            throw connection.connectionError ?? error
+        }
+        try Task.checkCancellation()
+        if let error = connection.connectionError { throw error }
+        guard token == generation else { return }
+        connection.setMicMuted(workspace.isMuted)
+        connection.setAgentMuted(workspace.isAgentMuted)
+        isReady = true
+        workspace.noteVoiceReady()
+        beginAwarenessLoop()
+    }
+
+    private func connectionLost(_ error: Error, token: Int) {
+        guard token == generation, isReady, let workspace else { return }
+        closeTransport()
+        guard VoiceConnectionError.isRetryable(error) else {
+            workspace.noteVoiceFailed(error.localizedDescription)
+            return
+        }
+        workspace.noteVoiceReconnecting()
+        connectionTask = Task { [weak self] in
+            await self?.connect(token: token, reconnecting: true)
+        }
+    }
+
+    func recordConversation(role: String, text: String, itemID: String? = nil, complete: Bool = false) {
+        conversation.record(role: role, text: text, itemID: itemID, complete: complete)
+    }
+
+    private func closeTransport() {
         isReady = false
         awarenessTask?.cancel()
         awarenessTask = nil
+        transport?.onFailure = nil
         transport?.stop()
         transport = nil
-        backendEditingSettings = nil
-        codingNarration.reset()
-        approvalNarration = CodingApprovalNarration()
-        heldFinishCues = []
-        askedAboutTerminal = false
+        conversation.finishConnection()
         workspace?.projectMemory.flushTranscript()
         workspace?.voiceEditorTurn = nil
         lastAwareness = ""
     }
 
+    func stop() {
+        generation += 1
+        connectionTask?.cancel()
+        connectionTask = nil
+        retryDelayTask?.cancel()
+        retryDelayTask = nil
+        networkMonitor?.cancel()
+        networkMonitor = nil
+        closeTransport()
+        conversation = VoiceConversationContext()
+        workspace = nil
+        backendEditingSettings = nil
+        codingNarration.reset()
+        approvalNarration = CodingApprovalNarration()
+        heldFinishCues = []
+        askedAboutTerminal = false
+    }
+
     func setMicMuted(_ muted: Bool) {
+        guard isReady else { return }
         transport?.setMicMuted(muted)
     }
 
     func setAgentMuted(_ muted: Bool) {
+        guard isReady else { return }
         transport?.setAgentMuted(muted)
     }
 
@@ -104,7 +198,7 @@ final class VoiceAgentController {
         let settings: VoiceRuntimeSettings
         do {
             if remoteWorkspace != nil {
-                settings = try Self.loadSettings(databaseURL: workspace.workspaceDatabaseURL)
+                settings = try await Self.resolvedSettings(databaseURL: workspace.workspaceDatabaseURL)
             } else if let backendEditingSettings {
                 settings = backendEditingSettings
             } else {
@@ -126,7 +220,7 @@ final class VoiceAgentController {
     }
 
     func noteCodingProgress(_ event: [String: Any]) {
-        guard isReady else { return }
+        guard backendEditingSettings != nil else { return }
         let cues = codingNarration.ingest(CodingProgressSnapshot(event: event), now: Date().timeIntervalSince1970)
         deliverCodingCues(cues)
         refreshAwareness()
@@ -198,7 +292,7 @@ final class VoiceAgentController {
     }
 
     private func deliverCodingCues(_ cues: [CodingVoiceCue]) {
-        let speaking = workspace?.isUserSpeaking == true
+        let speaking = !isReady || workspace?.isUserSpeaking == true
         var ready = speaking ? [] : heldFinishCues
         if !speaking { heldFinishCues = [] }
         for cue in cues {
@@ -234,21 +328,28 @@ final class VoiceAgentController {
         }
     }
 
-    static func loadSettings(databaseURL: URL?) throws -> VoiceRuntimeSettings {
+    static func loadSettings(databaseURL: URL?, allowCodexSignIn: Bool = false) throws -> VoiceRuntimeSettings {
         guard let databaseURL else {
             throw VoiceAgentError("Settings are not ready yet.")
         }
         let display = try AiSettingsStore.loadForDisplay(databaseURL: databaseURL)
         let voice = display.settings.credentials[AiSettingsCredentialKeys.voice] ?? [:]
-        let apiKey = voice["openaiApiKey"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if apiKey.isEmpty {
-            throw VoiceAgentError("OpenAI API key is not configured. Add it in Settings.")
-        }
+        let platformKey = voice[AiSettingsCredentialKeys.voiceApiKey]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let mode = AiSettingsSchema.normalizeVoiceApiMode(
             storedValue: voice["openaiVoiceApi"],
             liveModel: voice["openaiLiveModel"],
             realtimeModel: voice["openaiRealtimeModel"]
         )
+        let usesChatGPT = voice[AiSettingsCredentialKeys.voiceAuthentication] == "chatgpt"
+        let chatGPTToken = (try? AiSettingsStore.loadRawVoiceValue(
+            databaseURL: databaseURL,
+            field: AiSettingsCredentialKeys.chatGPTAccessToken
+        )) ?? ""
+        let apiKey = usesChatGPT ? chatGPTToken : platformKey
+        if apiKey.isEmpty && !usesChatGPT {
+            throw VoiceAgentError("Add an OpenAI Platform API key in Settings → Voice AI to start the voice agent.")
+        }
+        _ = allowCodexSignIn
         let backendKey = (try? AiSettingsStore.loadRawBackendKey(databaseURL: databaseURL)) ?? ""
         return VoiceRuntimeSettings(
             mode: mode,
@@ -261,8 +362,33 @@ final class VoiceAgentController {
             voice: nonempty(voice["openaiRealtimeVoice"], AiSettingsDefaults.realtimeVoice),
             backendBaseURL: nonempty(voice["openaiLiveBackendBaseUrl"], AiSettingsDefaults.liveBackendBaseURL),
             backendModel: nonempty(voice["openaiLiveBackendModel"], AiSettingsDefaults.liveBackendModel),
-            backendAPIKey: backendKey
+            backendAPIKey: backendKey,
+            usesChatGPT: usesChatGPT,
+            realtimeUsesChatGPT: usesChatGPT && mode == .realtime
         )
+    }
+
+    static func resolvedSettings(databaseURL: URL?) async throws -> VoiceRuntimeSettings {
+        var settings = try loadSettings(databaseURL: databaseURL)
+        guard settings.usesChatGPT else { return settings }
+        settings.apiKey = try await refreshedChatGPTAccessToken(
+            databaseURL: databaseURL,
+            storedToken: settings.apiKey
+        )
+        return settings
+    }
+
+    private static func refreshedChatGPTAccessToken(databaseURL: URL?, storedToken: String) async throws -> String {
+        if let session = await ChatGPTVoiceAuth.refreshSessionFromCookies() {
+            if let databaseURL {
+                try? AiSettingsStore.saveChatGPTVoiceSession(databaseURL: databaseURL, session: session)
+            }
+            return session.accessToken
+        }
+        if ChatGPTVoiceAuth.isUsableAccessToken(storedToken) {
+            return storedToken
+        }
+        throw VoiceAgentError("Sign in with ChatGPT in Settings → Voice AI, then try voice again.")
     }
 
     private static func nonempty(_ value: String?, _ fallback: String) -> String {
@@ -283,6 +409,8 @@ struct VoiceRuntimeSettings {
     var backendBaseURL: String
     var backendModel: String
     var backendAPIKey: String
+    var usesChatGPT = false
+    var realtimeUsesChatGPT = false
 }
 
 struct VoiceAgentError: LocalizedError {
@@ -293,6 +421,9 @@ struct VoiceAgentError: LocalizedError {
 
 @MainActor
 protocol VoiceTransport: AnyObject {
+    var onFailure: ((Error) -> Void)? { get set }
+    var connectionError: Error? { get }
+    func open() async throws
     func stop()
     func setMicMuted(_ muted: Bool)
     func setAgentMuted(_ muted: Bool)

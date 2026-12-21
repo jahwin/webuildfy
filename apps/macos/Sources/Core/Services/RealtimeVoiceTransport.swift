@@ -1,58 +1,60 @@
 import AVFoundation
 import Foundation
 
+private final class RealtimeCodexSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 @MainActor
 final class RealtimeVoiceTransport: NSObject, VoiceTransport {
     private let workspace: ProjectWorkspaceViewModel
     private let settings: VoiceRuntimeSettings
     private let project: Project
     private let personality: String
+    private let resumeContext: String
     private var awareness: String
     private var socket: URLSessionWebSocketTask?
     private var session: URLSession?
     private let audio = RealtimeAudioBridge()
+    private let heartbeat = VoiceSocketHeartbeat()
     private var receiveTask: Task<Void, Never>?
     private var pendingCalls: [String: (name: String, arguments: String, editorTarget: WorkspaceVoiceEditorTarget)] = [:]
     private var toolInFlight = false
     private var responseDone = false
     private var shouldRespondAfterTools = false
     private var stopped = false
+    var onFailure: ((Error) -> Void)?
+    private(set) var connectionError: Error?
 
-    static func connect(
+    init(
         workspace: ProjectWorkspaceViewModel,
         project: Project,
         settings: VoiceRuntimeSettings,
         personality: String,
-        awareness: String
-    ) async throws -> RealtimeVoiceTransport {
-        let transport = RealtimeVoiceTransport(
-            workspace: workspace,
-            project: project,
-            settings: settings,
-            personality: personality,
-            awareness: awareness
-        )
-        try await transport.open()
-        return transport
-    }
-
-    private init(
-        workspace: ProjectWorkspaceViewModel,
-        project: Project,
-        settings: VoiceRuntimeSettings,
-        personality: String,
-        awareness: String
+        awareness: String,
+        resumeContext: String
     ) {
         self.workspace = workspace
         self.project = project
         self.settings = settings
         self.personality = personality
         self.awareness = awareness
+        self.resumeContext = resumeContext
     }
 
     func stop() {
         stopped = true
         receiveTask?.cancel()
+        heartbeat.stop()
+        pendingCalls.removeAll()
         audio.stop()
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
@@ -83,20 +85,30 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
 
     func updateAwareness(_ awareness: String, promptSpeech: Bool) {
         self.awareness = awareness
-        sendSessionUpdate()
+        sendJSON(sessionUpdate())
         _ = promptSpeech
     }
 
-    private func open() async throws {
+    func open() async throws {
+        let codexAccessToken = settings.usesChatGPT ? settings.apiKey : nil
         var components = URLComponents(string: "wss://api.openai.com/v1/realtime")!
         components.queryItems = [URLQueryItem(name: "model", value: settings.realtimeModel)]
         var request = URLRequest(url: components.url!)
-        request.setValue("Bearer \(settings.apiKey)", forHTTPHeaderField: "Authorization")
-        let session = URLSession(configuration: .default)
+        request.setValue("Bearer \(codexAccessToken ?? settings.apiKey)", forHTTPHeaderField: "Authorization")
+        let session: URLSession
+        if codexAccessToken != nil {
+            session = URLSession(configuration: .ephemeral, delegate: RealtimeCodexSessionDelegate(), delegateQueue: nil)
+        } else {
+            session = URLSession(configuration: .default)
+        }
         self.session = session
         let socket = session.webSocketTask(with: request)
         self.socket = socket
         socket.resume()
+        try await configureSession(on: socket)
+        try Task.checkCancellation()
+        audio.microphoneMuted = true
+        audio.agentMuted = true
         audio.onPlaybackLevel = { [weak self] level in
             Task { @MainActor in
                 guard let self, !self.stopped else { return }
@@ -108,15 +120,46 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
                 self?.sendAudio(chunk)
             }
         }
-        sendSessionUpdate()
         receiveTask = Task { [weak self] in
             await self?.receiveLoop()
         }
-        try await Task.sleep(nanoseconds: 400_000_000)
-        if stopped { throw VoiceAgentError("Voice session closed.") }
+        heartbeat.start(socket)
     }
 
-    private func sendSessionUpdate() {
+    private func configureSession(on socket: URLSessionWebSocketTask) async throws {
+        var timedOut = false
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            timedOut = true
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+        defer { timeout.cancel() }
+        do {
+            try await waitFor("session.created", on: socket)
+            let update = try JSONSerialization.data(withJSONObject: sessionUpdate())
+            try await socket.send(.string(String(decoding: update, as: UTF8.self)))
+            try await waitFor("session.updated", on: socket)
+        } catch {
+            if timedOut {
+                throw VoiceConnectionError(message: "The Realtime voice connection timed out.", retryable: true)
+            }
+            throw VoiceConnectionError.socket(error, on: socket, connected: false)
+        }
+    }
+
+    private func waitFor(_ type: String, on socket: URLSessionWebSocketTask) async throws {
+        while !stopped {
+            let event = Self.decode(try await socket.receive())
+            switch event["type"] as? String {
+            case type: return
+            case "error": throw Self.providerError(event["error"] as? [String: Any])
+            default: continue
+            }
+        }
+        throw CancellationError()
+    }
+
+    private func sessionUpdate() -> [String: Any] {
         let instructions = VoiceAgentInstructions.realtime(
             project: project,
             developerName: settings.developerName,
@@ -124,11 +167,11 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
             personality: personality,
             awareness: awareness
         )
-        sendJSON([
+        return [
             "type": "session.update",
             "session": [
                 "type": "realtime",
-                "instructions": instructions,
+                "instructions": instructions + resumeContext,
                 "tools": VoiceAgentToolCatalog.definitions.map { $0.realtimePayload() },
                 "tool_choice": "auto",
                 "audio": [
@@ -148,7 +191,7 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
                     ],
                 ],
             ],
-        ])
+        ]
     }
 
     private func sendAudio(_ chunk: Data) {
@@ -160,37 +203,53 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
     }
 
     private func sendJSON(_ object: [String: Any]) {
-        guard let socket, let data = try? JSONSerialization.data(withJSONObject: object),
+        guard !stopped, let socket, let data = try? JSONSerialization.data(withJSONObject: object),
               let text = String(data: data, encoding: .utf8)
         else { return }
-        socket.send(.string(text)) { _ in }
+        socket.send(.string(text)) { [weak self] error in
+            guard let error else { return }
+            Task { @MainActor in
+                self?.fail(VoiceConnectionError.socket(error, on: socket, connected: true))
+            }
+        }
     }
 
     private func receiveLoop() async {
         guard let socket else { return }
         while !stopped, !Task.isCancelled {
             do {
-                let message = try await socket.receive()
-                let text: String
-                switch message {
-                case .string(let value):
-                    text = value
-                case .data(let data):
-                    text = String(data: data, encoding: .utf8) ?? ""
-                @unknown default:
-                    text = ""
-                }
-                if let data = text.data(using: .utf8),
-                   let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    handle(event)
-                }
+                let event = Self.decode(try await socket.receive())
+                guard !stopped else { return }
+                handle(event)
             } catch {
-                if !stopped {
-                    workspace.noteVoiceFailed(error.localizedDescription)
-                }
+                fail(VoiceConnectionError.socket(error, on: socket, connected: true))
                 return
             }
         }
+    }
+
+    private func fail(_ error: Error) {
+        guard !stopped else { return }
+        connectionError = error
+        stop()
+        onFailure?(error)
+    }
+
+    private static func decode(_ message: URLSessionWebSocketTask.Message) -> [String: Any] {
+        switch message {
+        case .string(let text): return parse(text)
+        case .data(let data): return parse(String(decoding: data, as: UTF8.self))
+        @unknown default: return [:]
+        }
+    }
+
+    private static func providerError(_ error: [String: Any]?) -> VoiceConnectionError {
+        let code = error?["code"] as? String
+        let type = error?["type"] as? String
+        let retryable = ["session_expired", "server_error", "rate_limit_exceeded"].contains(code ?? "")
+            || type == "server_error"
+        let message = error?["message"] as? String ?? "Voice session error."
+        return VoiceConnectionError(message: message, retryable: retryable)
     }
 
     private func handle(_ event: [String: Any]) {
@@ -202,19 +261,33 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
             workspace.updateAgentAudioLevel(0)
         case "input_audio_buffer.speech_stopped":
             workspace.voiceAgent.noteUserSpeechChanged(false)
+        case "input_audio_buffer.committed":
+            if let itemID = event["item_id"] as? String {
+                workspace.voiceAgent.recordConversation(role: "user", text: "", itemID: itemID)
+            }
         case "response.output_audio.delta", "response.audio.delta":
             if let audio64 = event["delta"] as? String, let data = Data(base64Encoded: audio64) {
                 audio.play(data)
             }
         // Audio generation can finish before queued playback. The output meter
         // keeps the orb active until the sound actually finishes.
+        case "conversation.item.input_audio_transcription.delta":
+            if let delta = event["delta"] as? String, let itemID = event["item_id"] as? String {
+                workspace.voiceAgent.recordConversation(role: "user", text: delta, itemID: itemID)
+            }
         case "conversation.item.input_audio_transcription.completed":
             if let transcript = event["transcript"] as? String {
+                workspace.voiceAgent.recordConversation(role: "user", text: transcript, itemID: event["item_id"] as? String, complete: true)
                 workspace.appendVoiceTranscript(role: "user", text: transcript)
             }
         case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
             if let delta = event["delta"] as? String {
+                workspace.voiceAgent.recordConversation(role: "assistant", text: delta, itemID: event["item_id"] as? String)
                 workspace.appendVoiceTranscript(role: "assistant", text: delta)
+            }
+        case "response.output_audio_transcript.done", "response.audio_transcript.done":
+            if let transcript = event["transcript"] as? String, let itemID = event["item_id"] as? String {
+                workspace.voiceAgent.recordConversation(role: "assistant", text: transcript, itemID: itemID, complete: true)
             }
         case "response.function_call_arguments.done":
             let callID = (event["call_id"] as? String) ?? UUID().uuidString
@@ -232,8 +305,9 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
             responseDone = true
             continueAfterTools()
         case "error":
-            let message = ((event["error"] as? [String: Any])?["message"] as? String) ?? "Voice session error."
-            workspace.noteVoiceFailed(message)
+            let error = event["error"] as? [String: Any]
+            if error?["code"] as? String == "conversation_already_has_active_response" { return }
+            fail(Self.providerError(error))
         default:
             break
         }
@@ -253,6 +327,7 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
     }
 
     private func runStopTool(callID: String, name: String, arguments: String) async {
+        guard !stopped else { return }
         let output = await workspace.executeVoiceTool(name: name, arguments: Self.parse(arguments))
         sendJSON([
             "type": "conversation.item.create",
@@ -272,7 +347,7 @@ final class RealtimeVoiceTransport: NSObject, VoiceTransport {
             toolInFlight = false
             continueAfterTools()
         }
-        while let (callID, call) = pendingCalls.first {
+        while !stopped, let (callID, call) = pendingCalls.first {
             pendingCalls.removeValue(forKey: callID)
             let args = Self.parse(call.arguments)
             let output = await workspace.executeVoiceTool(name: call.name, arguments: args, editorTarget: call.editorTarget)

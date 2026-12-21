@@ -758,6 +758,75 @@ final class WorkspacePreviewWebHost: NSObject, WKNavigationDelegate, WKUIDelegat
 
     func webView(
         _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void
+    ) {
+        guard allowsInteractiveRequests(from: webView), let window = webView.window else {
+            completionHandler(nil)
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = !parameters.allowsDirectories
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        let host = frame.securityOrigin.host
+        if !host.isEmpty {
+            panel.message = "Choose what to upload to \(host)."
+        }
+        panel.beginSheetModal(for: window) { [weak self, weak webView] response in
+            guard response == .OK, let webView, self?.allowsInteractiveRequests(from: webView) == true else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(panel.urls)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void
+    ) {
+        guard allowsInteractiveRequests(from: webView) else {
+            decisionHandler(.deny)
+            return
+        }
+
+        let usageDescriptionKeys: [String]
+        switch type {
+        case .camera:
+            usageDescriptionKeys = ["NSCameraUsageDescription"]
+        case .microphone:
+            usageDescriptionKeys = ["NSMicrophoneUsageDescription"]
+        case .cameraAndMicrophone:
+            usageDescriptionKeys = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription"]
+        @unknown default:
+            decisionHandler(.deny)
+            return
+        }
+
+        // Starting capture without the matching privacy description can terminate the process.
+        let canPrompt = usageDescriptionKeys.allSatisfy { key in
+            guard let description = Bundle.main.object(forInfoDictionaryKey: key) as? String else { return false }
+            return !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        decisionHandler(canPrompt ? .prompt : .deny)
+    }
+
+    private func allowsInteractiveRequests(from webView: WKWebView) -> Bool {
+        guard !isReleasingContent else { return false }
+        if let tabId = tabByView[ObjectIdentifier(webView)] {
+            return testingOrigins[tabId] == nil
+        }
+        return isAuthPopup(webView)
+    }
+
+    func webView(
+        _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures

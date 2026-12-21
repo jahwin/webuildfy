@@ -8,6 +8,7 @@ struct WorkspaceAgentOrb: View {
     private var ready: Bool { viewModel.voiceAgentStarted && !viewModel.isVoiceConnecting }
     private var speaking: Bool { ready && viewModel.isAgentSpeaking && !viewModel.isAgentMuted }
     private var status: String {
+        if viewModel.isVoiceReconnecting { return "Voice agent is reconnecting" }
         if viewModel.isVoiceConnecting { return "Voice agent is connecting" }
         if !ready { return "Voice agent is off" }
         return speaking ? "Voice agent is speaking" : "Voice agent is ready"

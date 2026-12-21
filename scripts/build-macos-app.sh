@@ -19,7 +19,6 @@ fi
 
 APP="$ROOT/dist/Webuildfy.app"
 
-cp "$MACOS/Info.plist" "$APP/Contents/Info.plist"
 cp "$ICON_PNG" "$APP/Contents/Resources/app-icon.png"
 if [[ -f "$ICON_ICNS" ]]; then
   cp "$ICON_ICNS" "$APP/Contents/Resources/AppIcon.icns"

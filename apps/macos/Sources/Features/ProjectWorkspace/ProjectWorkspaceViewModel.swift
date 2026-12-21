@@ -90,6 +90,7 @@ final class ProjectWorkspaceViewModel {
     private(set) var previewViewportRevision = 0
     var voiceAgentStarted = false
     var isVoiceConnecting = false
+    var isVoiceReconnecting = false
     var isUserSpeaking = false
     var isAgentSpeaking = false
     var agentAudioLevel = 0.0
@@ -257,7 +258,7 @@ final class ProjectWorkspaceViewModel {
                 self?.handlePreviewDownloadFailed(at: url, message: message)
             }
         }
-        CodingAgentClient.shared.onEvent = { [weak self] eventProjectId, payload in
+        CodingAgentClient.shared.observeEvents(owner: self) { [weak self] eventProjectId, payload in
             guard let self, self.projectId == eventProjectId else { return }
             self.applyCodingAgentEvent(payload)
         }
@@ -835,10 +836,8 @@ final class ProjectWorkspaceViewModel {
         isUserSpeaking = false
         isAgentSpeaking = false
         agentAudioLevel = 0
-        Task {
-            await syncVoiceProjectActions()
-            await voiceAgent.start(workspace: self)
-        }
+        Task { await syncVoiceProjectActions() }
+        voiceAgent.start(workspace: self)
     }
 
     func stopVoiceAgent() {
@@ -846,6 +845,7 @@ final class ProjectWorkspaceViewModel {
         voiceAgent.stop()
         voiceAgentStarted = false
         isVoiceConnecting = false
+        isVoiceReconnecting = false
         isUserSpeaking = false
         isAgentSpeaking = false
         agentAudioLevel = 0
@@ -855,10 +855,21 @@ final class ProjectWorkspaceViewModel {
     }
 
     func noteVoiceReady() {
+        let wasReconnecting = isVoiceReconnecting
         isVoiceConnecting = false
+        isVoiceReconnecting = false
         voiceAgentStarted = true
         UiSounds.stopLooping(.voiceAssistantWaiting)
-        UiSounds.play(.voiceAssistantStart)
+        if !wasReconnecting { UiSounds.play(.voiceAssistantStart) }
+    }
+
+    func noteVoiceReconnecting() {
+        UiSounds.stopLooping(.voiceAssistantWaiting)
+        isVoiceConnecting = true
+        isVoiceReconnecting = true
+        isUserSpeaking = false
+        isAgentSpeaking = false
+        agentAudioLevel = 0
     }
 
     func noteVoiceFailed(_ message: String) {
@@ -867,6 +878,7 @@ final class ProjectWorkspaceViewModel {
         voiceAgent.stop()
         voiceAgentStarted = false
         isVoiceConnecting = false
+        isVoiceReconnecting = false
         isUserSpeaking = false
         isAgentSpeaking = false
         agentAudioLevel = 0

@@ -8,6 +8,7 @@ struct SettingsPageView: View {
     @State private var viewModel = SettingsViewModel()
     @State private var runtimeInfo: CodingRuntimeInfo?
     @State private var runtimeInfoError: String?
+    @State private var showsVoiceAccount = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -78,6 +79,9 @@ struct SettingsPageView: View {
         .task(id: appState.databaseStatus) {
             await syncDatabaseAndRefresh()
         }
+        .sheet(isPresented: $showsVoiceAccount) {
+            voiceAccountDialog
+        }
     }
 
     @ViewBuilder
@@ -124,7 +128,10 @@ struct SettingsPageView: View {
                     importId: pending.importId,
                     summary: pending.summary,
                     onClose: { viewModel.cancelProjectsImport() },
-                    onCompleted: { result in viewModel.completeProjectsImport(result) }
+                    onCompleted: { result in
+                        viewModel.completeProjectsImport(result)
+                        appState.notifySpacesDidChange()
+                    }
                 )
             } else {
                 SettingsSubsectionHeader(title: "Export")
@@ -277,27 +284,102 @@ struct SettingsPageView: View {
                 .frame(maxWidth: 320, alignment: .leading)
             }
 
-            ForEach(AiSettingsSchema.voiceCredentialFields(mode: viewModel.voiceApiMode)) { field in
-                SettingsFieldRow(label: field.label) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        SettingsStyledTextField(
-                            text: credentialBinding(bucket: AiSettingsCredentialKeys.voice, field: field.key),
-                            placeholder: field.placeholder ?? "",
-                            isSecure: field.isSecure
+            SettingsFieldRow(label: "Authentication") {
+                Picker("", selection: Binding(
+                    get: { usesChatGPTForVoice ? "chatgpt" : "apiKey" },
+                    set: { authentication in
+                        viewModel.updateCredential(
+                            bucket: AiSettingsCredentialKeys.voice,
+                            field: AiSettingsCredentialKeys.voiceAuthentication,
+                            value: authentication
                         )
-                        if field.key == AiSettingsCredentialKeys.backendApiKey, viewModel.backendKeyConfigured {
-                            Text("A key is configured. Leave blank to keep it.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color(red: 134 / 255, green: 239 / 255, blue: 172 / 255))
-                        } else if let help = field.help {
-                            Text(help)
+                        if authentication == "chatgpt", !viewModel.chatGPTVoiceConfigured {
+                            showsVoiceAccount = true
+                        }
+                    }
+                )) {
+                    Text("OpenAI API key").tag("apiKey")
+                    Text("Sign in with ChatGPT").tag("chatgpt")
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 320, alignment: .leading)
+            }
+            if usesChatGPTForVoice {
+                SettingsFieldRow(label: "ChatGPT account") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if viewModel.chatGPTVoiceConfigured {
+                            Text(viewModel.chatGPTVoiceEmail.isEmpty
+                                 ? "Signed in with ChatGPT"
+                                 : viewModel.chatGPTVoiceEmail)
+                                .font(.system(size: 13, weight: .medium))
+                            Text("This ChatGPT session token is used for Realtime and GPT-Live.")
                                 .font(.system(size: 11))
                                 .foregroundStyle(Color.white.opacity(0.42))
+                            HStack {
+                                Button("Sign in again") { showsVoiceAccount = true }
+                                Button("Sign out") {
+                                    Task { await viewModel.signOutChatGPTVoice() }
+                                }
+                            }
+                        } else {
+                            Button("Sign in with ChatGPT") { showsVoiceAccount = true }
+                                .buttonStyle(.borderedProminent)
+                            Text("Opens ChatGPT in a small window. After you log in, the bearer token is captured and used as the API token.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.white.opacity(0.42))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+
+            ForEach(AiSettingsSchema.voiceCredentialFields(mode: viewModel.voiceApiMode)) { field in
+                if !(usesChatGPTForVoice && field.key == AiSettingsCredentialKeys.voiceApiKey) {
+                    SettingsFieldRow(label: field.label) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            SettingsStyledTextField(
+                                text: credentialBinding(bucket: AiSettingsCredentialKeys.voice, field: field.key),
+                                placeholder: field.placeholder ?? "",
+                                isSecure: field.isSecure
+                            )
+                            if field.key == AiSettingsCredentialKeys.voiceApiKey {
+                                Link("Open OpenAI API keys", destination: URL(string: "https://platform.openai.com/api-keys")!)
+                                    .buttonStyle(.bordered)
+                                Text("Sign in to OpenAI Platform, create a project API key, then paste it here and click Save changes.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Color.white.opacity(0.42))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if field.key == AiSettingsCredentialKeys.backendApiKey, viewModel.backendKeyConfigured {
+                                Text("A key is configured. Leave blank to keep it.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Color(red: 134 / 255, green: 239 / 255, blue: 172 / 255))
+                            } else if let help = field.help {
+                                Text(help)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Color.white.opacity(0.42))
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    private var voiceAccountDialog: some View {
+        ChatGPTVoiceSignInDialog(
+            onCaptured: { session in
+                Task {
+                    await viewModel.applyChatGPTVoiceSession(session)
+                    showsVoiceAccount = false
+                }
+            },
+            onCancel: { showsVoiceAccount = false }
+        )
+    }
+
+    private var usesChatGPTForVoice: Bool {
+        viewModel.credentialBucket(AiSettingsCredentialKeys.voice)[AiSettingsCredentialKeys.voiceAuthentication] == "chatgpt"
     }
 
     private var codingFullAccess: Bool {

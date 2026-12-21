@@ -132,6 +132,8 @@ struct AiSettingsDisplayData: Equatable {
     var settings: AiSettingsRecord
     var backendKeyConfigured: Bool
     var codexCustomKeyConfigured: Bool
+    var chatGPTVoiceConfigured: Bool
+    var chatGPTVoiceEmail: String
 }
 
 enum AiSettingsDefaults {
@@ -149,6 +151,10 @@ enum AiSettingsCredentialKeys {
     static let openAiText = "openaiText"
     static let previewComputerUse = "previewComputerUse"
     static let coding = "coding"
+    static let voiceApiKey = "openaiApiKey"
+    static let voiceAuthentication = "openaiVoiceAuthentication"
+    static let chatGPTAccessToken = "openaiChatGPTAccessToken"
+    static let chatGPTEmail = "openaiChatGPTEmail"
     static let backendApiKey = "openaiLiveBackendApiKey"
     static let cursorRuntime = "cursorRuntime"
     static let cursorInteractionPolicy = "cursorInteractionPolicy"
@@ -177,7 +183,7 @@ struct AiCredentialField: Identifiable {
 
 enum AiSettingsSchema {
     private static let voiceShared: [AiCredentialField] = [
-        AiCredentialField(id: "openaiApiKey", key: "openaiApiKey", label: "OpenAI API Key", placeholder: nil, isSecure: true, help: nil),
+        AiCredentialField(id: AiSettingsCredentialKeys.voiceApiKey, key: AiSettingsCredentialKeys.voiceApiKey, label: "OpenAI API Key", placeholder: nil, isSecure: true, help: nil),
         AiCredentialField(
             id: "openaiRealtimeVoice",
             key: "openaiRealtimeVoice",
@@ -319,6 +325,13 @@ enum AiSettingsSchema {
             "textBaseUrl": text["openaiTextBaseUrl"] ?? "",
             "textModel": text["openaiTextModel"] ?? "",
         ]
+    }
+
+    static func voiceCodexCredentials(_ coding: [String: String]) -> [String: String] {
+        var account = coding
+        account[AiSettingsCredentialKeys.cursorRuntime] = "codex"
+        account[AiSettingsCredentialKeys.codexProvider] = "chatgpt"
+        return codingCredentials(account)
     }
 
     static func voiceCredentialFields(mode: VoiceApiMode) -> [AiCredentialField] {

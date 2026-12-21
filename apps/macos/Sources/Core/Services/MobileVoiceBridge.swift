@@ -20,7 +20,7 @@ enum MobileVoiceBridge {
         do {
             switch request["operation"] as? String {
             case "configuration":
-                response = ["ok": true, "configuration": try configuration(for: workspace)]
+                response = ["ok": true, "configuration": try await configuration(for: workspace)]
             case "tool":
                 guard let name = request["name"] as? String, VoiceAgentToolCatalog.names.contains(name),
                       let args = request["arguments"] as? [String: Any] else {
@@ -53,9 +53,9 @@ enum MobileVoiceBridge {
     }
 
     @MainActor
-    private static func configuration(for workspace: ProjectWorkspaceViewModel) throws -> [String: Any] {
+    private static func configuration(for workspace: ProjectWorkspaceViewModel) async throws -> [String: Any] {
         guard let project = workspace.project else { throw VoiceAgentError("Open a project on the Mac first.") }
-        let settings = try VoiceAgentController.loadSettings(databaseURL: workspace.workspaceDatabaseURL)
+        let settings = try await VoiceAgentController.resolvedSettings(databaseURL: workspace.workspaceDatabaseURL)
         let personality = VoiceAgentPersonality.resolve(saved: settings.personality, developerName: settings.developerName)
         let awareness = String(decoding: workspace.voiceAwarenessText(includeProjectMemory: false).utf8.prefix(6_000), as: UTF8.self)
         let memory = String(decoding: workspace.projectMemoryContext().utf8.prefix(8_000), as: UTF8.self)

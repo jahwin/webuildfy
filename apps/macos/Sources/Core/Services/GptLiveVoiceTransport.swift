@@ -2,16 +2,20 @@ import Foundation
 import WebKit
 
 @MainActor
-final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHandler, WKUIDelegate {
+final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate {
     private let workspace: ProjectWorkspaceViewModel
     private let project: Project
     private let settings: VoiceRuntimeSettings
     private let personality: String
+    private let resumeContext: String
     private var awareness: String
     private var webView: WKWebView?
     private var sideband: URLSessionWebSocketTask?
     private var sidebandSession: URLSession?
-    private var sessionID = ""
+    private var sidebandTask: Task<Void, Never>?
+    private let heartbeat = VoiceSocketHeartbeat()
+    private var dataChannelReady = false
+    private var sidebandReady = false
     private var offerContinuation: CheckedContinuation<String, Error>?
     private var readyContinuation: CheckedContinuation<Void, Error>?
     private var stopped = false
@@ -21,41 +25,27 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     private var handledStopRevision = -1
     private var lastStopReply: (text: String, at: Date)?
     private let playback = AgentVoiceOutput()
+    var onFailure: ((Error) -> Void)?
+    private(set) var connectionError: Error?
 
-    static func connect(
+    init(
         workspace: ProjectWorkspaceViewModel,
         project: Project,
         settings: VoiceRuntimeSettings,
         personality: String,
-        awareness: String
-    ) async throws -> GptLiveVoiceTransport {
+        awareness: String,
+        resumeContext: String
+    ) throws {
         let key = settings.backendAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if key.isEmpty {
             throw VoiceAgentError("Backend API key is not configured. Add it in Voice AI Settings.")
         }
-        let transport = GptLiveVoiceTransport(
-            workspace: workspace,
-            project: project,
-            settings: settings,
-            personality: personality,
-            awareness: awareness
-        )
-        try await transport.open()
-        return transport
-    }
-
-    private init(
-        workspace: ProjectWorkspaceViewModel,
-        project: Project,
-        settings: VoiceRuntimeSettings,
-        personality: String,
-        awareness: String
-    ) {
         self.workspace = workspace
         self.project = project
         self.settings = settings
         self.personality = personality
         self.awareness = awareness
+        self.resumeContext = resumeContext
     }
 
     func stop() {
@@ -63,11 +53,11 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         playback.stop()
         stopCheckTask?.cancel()
         stopCheckTask = nil
-        finishOffer(.failure(VoiceAgentError("Voice session closed.")))
-        if readyContinuation != nil {
-            readyContinuation?.resume(throwing: VoiceAgentError("Voice session closed."))
-            readyContinuation = nil
-        }
+        let error = connectionError ?? CancellationError()
+        finishOffer(.failure(error))
+        finishReady(.failure(error))
+        sidebandTask?.cancel()
+        heartbeat.stop()
         sideband?.cancel(with: .normalClosure, reason: nil)
         sideband = nil
         sidebandSession?.invalidateAndCancel()
@@ -79,13 +69,13 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     }
 
     func setMicMuted(_ muted: Bool) {
-        Task { _ = try? await webView?.evaluateJavaScript("window.__setMicMuted(\(muted ? "true" : "false"))") }
+        webView?.evaluateJavaScript("window.__setMicMuted(\(muted ? "true" : "false"))", completionHandler: nil)
         if muted { workspace.voiceAgent.noteUserSpeechChanged(false) }
     }
 
     func setAgentMuted(_ muted: Bool) {
         playback.muted = muted
-        Task { _ = try? await webView?.evaluateJavaScript("window.__setAgentMuted(\(muted ? "true" : "false"))") }
+        webView?.evaluateJavaScript("window.__setAgentMuted(\(muted ? "true" : "false"))", completionHandler: nil)
     }
 
     func speak(_ text: String) {
@@ -139,49 +129,61 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         continuation.resume(with: result)
     }
 
-    private func finishReady() {
+    private func finishReady(_ result: Result<Void, Error>) {
         guard let continuation = readyContinuation else { return }
         readyContinuation = nil
-        continuation.resume()
+        continuation.resume(with: result)
     }
 
-    private func open() async throws {
+    private func checkReadiness() {
+        if dataChannelReady, sidebandReady { finishReady(.success(())) }
+    }
+
+    private func fail(_ error: Error) {
+        guard !stopped else { return }
+        connectionError = error
+        stop()
+        onFailure?(error)
+    }
+
+    func open() async throws {
+        playback.muted = true
         try playback.start()
-        do {
-            try await openWebSession()
-        } catch {
-            playback.stop()
-            throw error
-        }
-    }
-
-    private func openWebSession() async throws {
         let webView = makeWebView()
         self.webView = webView
         if let content = NSApp.keyWindow?.contentView ?? NSApp.mainWindow?.contentView {
             webView.frame = CGRect(x: 0, y: 0, width: 2, height: 2)
             content.addSubview(webView)
         }
-        webView.loadHTMLString(Self.page, baseURL: URL(string: "https://webuildfy.local"))
+        let offerTimeout = Task {
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            finishOffer(.failure(VoiceAgentError("The microphone did not connect. Allow microphone access and try again.")))
+        }
+        defer { offerTimeout.cancel() }
         let offer = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
             offerContinuation = continuation
-            Task {
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
-                self.finishOffer(.failure(VoiceAgentError("The microphone did not connect. Allow microphone access and try again.")))
-            }
+            webView.loadHTMLString(Self.page, baseURL: URL(string: "https://webuildfy.local"))
         }
+        offerTimeout.cancel()
         let created = try await createSession(sdp: offer)
-        sessionID = created.sessionID
-        _ = try? await webView.evaluateJavaScript("window.__setAnswer(\(Self.jsString(created.sdp)))")
-        try await connectSideband(sessionID: created.sessionID)
+        if let connectionError { throw connectionError }
+        try Task.checkCancellation()
+        connectSideband(sessionID: created.sessionID)
+        let readyTimeout = Task {
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            fail(VoiceConnectionError(message: "The GPT-Live voice connection timed out.", retryable: true))
+        }
+        defer { readyTimeout.cancel() }
+        _ = try await webView.callAsyncJavaScript(
+            "await window.__setAnswer(sdp)", arguments: ["sdp": created.sdp], in: nil, contentWorld: .page
+        )
+        if let connectionError { throw connectionError }
+        try Task.checkCancellation()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             readyContinuation = continuation
-            Task {
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
-                self.finishReady()
-            }
+            checkReadiness()
         }
-        _ = try? await webView.evaluateJavaScript("window.__send(JSON.stringify({type:'session.input_audio.unmute'}))")
+        _ = try await webView.evaluateJavaScript("window.__send(JSON.stringify({type:'session.input_audio.unmute'}))")
     }
 
     private func makeWebView() -> WKWebView {
@@ -192,6 +194,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         configuration.userContentController = content
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 2, height: 2), configuration: configuration)
         webView.uiDelegate = self
+        webView.navigationDelegate = self
         return webView
     }
 
@@ -204,8 +207,12 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
             }
         case "error":
             let text = body["message"] as? String ?? "GPT-Live connection failed."
-            finishOffer(.failure(VoiceAgentError(text)))
-            if !stopped { workspace.noteVoiceFailed(text) }
+            fail(VoiceAgentError(text))
+        case "ready":
+            dataChannelReady = true
+            checkReadiness()
+        case "disconnect":
+            fail(VoiceConnectionError(message: "The GPT-Live audio connection was lost.", retryable: true))
         case "data":
             if let raw = body["data"] as? String,
                let data = raw.data(using: .utf8),
@@ -225,6 +232,10 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         }
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        fail(VoiceConnectionError(message: "The GPT-Live audio process closed.", retryable: true))
+    }
+
     func webView(
         _ webView: WKWebView,
         requestMediaCapturePermissionFor origin: WKSecurityOrigin,
@@ -238,18 +249,11 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     private func handleDataChannel(_ event: [String: Any]) {
         let type = event["type"] as? String ?? ""
         if type == "session.started" {
-            finishReady()
-            return
+            dataChannelReady = true
+            checkReadiness()
         }
         if type == "session.closed" {
-            if !stopped { workspace.noteVoiceFailed("The voice session closed.") }
-            return
-        }
-        if type == "session.output_transcript.delta", let delta = event["delta"] as? String {
-            workspace.appendVoiceTranscript(role: "assistant", text: delta, remember: false)
-        }
-        if type == "session.input_transcript.delta", let delta = event["delta"] as? String {
-            workspace.appendVoiceTranscript(role: "user", text: delta, remember: false)
+            fail(VoiceConnectionError(message: "The voice session closed.", retryable: true))
         }
     }
 
@@ -264,7 +268,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         let payload: [String: Any] = [
             "session": [
                 "model": settings.liveModel,
-                "instructions": instructions,
+                "instructions": instructions + resumeContext,
                 "audio": ["output": ["voice": settings.voice]],
                 "delegation": ["type": "client"],
             ],
@@ -281,7 +285,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             let message = ((json["error"] as? [String: Any])?["message"] as? String) ?? "Could not create the GPT-Live session."
-            throw VoiceAgentError(message)
+            throw VoiceConnectionError.http(status, message: message)
         }
         let session = json["session"] as? [String: Any]
         let sessionID = (session?["id"] as? String) ?? (json["id"] as? String) ?? ""
@@ -292,7 +296,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         return (sessionID, Self.finalizeSDP(answer))
     }
 
-    private func connectSideband(sessionID: String) async throws {
+    private func connectSideband(sessionID: String) {
         var request = URLRequest(url: URL(string: "wss://api.openai.com/v1/live/sessions/\(sessionID)/attach")!)
         request.setValue("Bearer \(settings.apiKey)", forHTTPHeaderField: "Authorization")
         let session = URLSession(configuration: .default)
@@ -300,8 +304,20 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         let socket = session.webSocketTask(with: request)
         sideband = socket
         socket.resume()
-        Task { [weak self] in
+        sidebandTask = Task { [weak self] in
             await self?.readSideband()
+        }
+        socket.sendPing { [weak self] error in
+            Task { @MainActor in
+                guard let self, !self.stopped else { return }
+                if let error {
+                    self.fail(VoiceConnectionError.socket(error, on: socket, connected: true))
+                    return
+                }
+                self.sidebandReady = true
+                self.heartbeat.start(socket)
+                self.checkReadiness()
+            }
         }
     }
 
@@ -316,12 +332,12 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
                 case .data(let data): text = String(data: data, encoding: .utf8) ?? ""
                 @unknown default: text = ""
                 }
-                guard let data = text.data(using: .utf8),
+                guard !stopped, let data = text.data(using: .utf8),
                       let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
                 else { continue }
                 handleSideband(event)
             } catch {
-                if !stopped { workspace.noteVoiceFailed(error.localizedDescription) }
+                fail(VoiceConnectionError.socket(error, on: sideband, connected: true))
                 return
             }
         }
@@ -329,6 +345,10 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
 
     private func handleSideband(_ event: [String: Any]) {
         let type = event["type"] as? String ?? ""
+        if type == "session.closed" {
+            fail(VoiceConnectionError(message: "The voice session closed.", retryable: true))
+            return
+        }
         if type == "session.input_transcript.delta" {
             appendTranscript(role: "user", event: event)
             return
@@ -356,6 +376,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         if role == "user" { inputRevision += 1 }
         transcript.append((role, delta))
         if transcript.count > 400 { transcript.removeFirst(transcript.count - 400) }
+        workspace.voiceAgent.recordConversation(role: role, text: delta, itemID: event["item_id"] as? String)
         workspace.appendVoiceTranscript(role: role, text: delta)
         if role == "user" { scheduleStopCheck() }
     }
@@ -406,6 +427,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     }
 
     private func runDelegation(id: String, transcript snapshot: [(role: String, text: String)], revision: Int, editorTarget: WorkspaceVoiceEditorTarget) async {
+        guard !stopped else { return }
         if let reply = await stopCodingIfAsked(revision: inputRevision) {
             sendSideband([
                 "type": "session.commentary.append",
@@ -451,12 +473,13 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         )
         let ctx = VoiceAgentInstructions.context(for: project)
         var messages: [[String: Any]] = [
-            ["role": "system", "content": instructions],
+            ["role": "system", "content": instructions + resumeContext],
             ["role": "user", "content": """
             {"project":"\(ctx.projectName)","path":"\(ctx.primaryPath)","transcript":\(Self.transcriptJSON(snapshot)),"instruction":"Handle the latest delegated request. Use tools for verified project actions. Return a concise factual summary for speech."}
             """],
         ]
         for _ in 0..<8 {
+            guard !stopped else { throw CancellationError() }
             if inputRevision != revision {
                 throw VoiceAgentError("The user added newer information, so the older backend result was discarded. Use the latest request instead.")
             }
@@ -472,6 +495,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
                 return text
             }
             for call in calls {
+                guard !stopped else { throw CancellationError() }
                 let callID = call["id"] as? String ?? UUID().uuidString
                 let function = call["function"] as? [String: Any] ?? [:]
                 let name = function["name"] as? String ?? ""
@@ -520,10 +544,15 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     }
 
     private func sendSideband(_ object: [String: Any]) {
-        guard let sideband, let data = try? JSONSerialization.data(withJSONObject: object),
+        guard !stopped, let sideband, let data = try? JSONSerialization.data(withJSONObject: object),
               let text = String(data: data, encoding: .utf8)
         else { return }
-        sideband.send(.string(text)) { _ in }
+        sideband.send(.string(text)) { [weak self] error in
+            guard let error else { return }
+            Task { @MainActor in
+                self?.fail(VoiceConnectionError.socket(error, on: sideband, connected: true))
+            }
+        }
     }
 
     private static func transcriptJSON(_ turns: [(role: String, text: String)]) -> String {
@@ -560,12 +589,6 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
         return trimmed.joined(separator: "\r\n") + "\r\n"
     }
 
-    private static func jsString(_ value: String) -> String {
-        let data = try? JSONSerialization.data(withJSONObject: [value])
-        let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
-        return String(text.dropFirst().dropLast())
-    }
-
     private static let page = """
     <!doctype html>
     <html><body>
@@ -573,9 +596,11 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     <script>
     const post = (payload) => window.webkit.messageHandlers.gptLive.postMessage(payload);
     let pc, localStream, channel, context, playbackContext, remoteSource, remoteAnalyser, captureNode;
-    let agentMuted = false;
+    let agentMuted = true, stopped = false, disconnectTimer;
     const meterTimers = [];
     window.__stop = () => {
+      stopped = true;
+      clearTimeout(disconnectTimer);
       meterTimers.forEach(clearInterval);
       captureNode && captureNode.disconnect();
       remoteSource && remoteSource.disconnect();
@@ -610,11 +635,26 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
     async function start() {
       try {
         localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (stopped) {
+          localStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        localStream.getAudioTracks().forEach((track) => { track.enabled = false; });
         context = new AudioContext();
         playbackContext = new AudioContext({ sampleRate: 24000 });
         await context.resume();
         await playbackContext.resume();
+        if (stopped) return;
         pc = new RTCPeerConnection();
+        const disconnected = () => { if (!stopped) post({ type: 'disconnect' }); };
+        const checkConnection = () => {
+          clearTimeout(disconnectTimer);
+          const states = [pc.connectionState, pc.iceConnectionState];
+          if (states.includes('failed') || states.includes('closed')) disconnected();
+          else if (states.includes('disconnected')) disconnectTimer = setTimeout(disconnected, 4000);
+        };
+        pc.onconnectionstatechange = checkConnection;
+        pc.oniceconnectionstatechange = checkConnection;
         localStream.getAudioTracks().forEach((track) => pc.addTrack(track, localStream));
         pc.ontrack = (event) => {
           const stream = event.streams[0] || new MediaStream([event.track]);
@@ -636,6 +676,9 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
           silent.connect(playbackContext.destination);
         };
         channel = pc.createDataChannel('oai-events');
+        channel.onopen = () => { if (!stopped) post({ type: 'ready' }); };
+        channel.onclose = disconnected;
+        channel.onerror = disconnected;
         channel.onmessage = (event) => post({ type: 'data', data: String(event.data) });
         const offer = await pc.createOffer({ offerToReceiveAudio: true });
         await pc.setLocalDescription(offer);
@@ -646,6 +689,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
             if (pc.iceGatheringState === 'complete') { clearTimeout(timer); finish(); }
           });
         });
+        if (stopped) return;
         post({ type: 'offer', sdp: pc.localDescription.sdp });
         const source = context.createMediaStreamSource(localStream);
         const analyser = context.createAnalyser();
@@ -661,7 +705,7 @@ final class GptLiveVoiceTransport: NSObject, VoiceTransport, WKScriptMessageHand
           post({ type: 'agentLevel', level });
         }, 50));
       } catch (error) {
-        post({ type: 'error', message: error && error.message ? error.message : 'Microphone failed.' });
+        if (!stopped) post({ type: 'error', message: error && error.message ? error.message : 'Microphone failed.' });
       }
     }
     start();

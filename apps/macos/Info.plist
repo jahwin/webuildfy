@@ -37,7 +37,11 @@
 	</dict>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Webuildfy lets websites in Project Preview use your camera when you grant permission.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Webuildfy uses the microphone so the voice agent can hear you and run project actions.</string>
+	<string>Webuildfy uses the microphone for the voice agent and for websites in Project Preview when you grant permission.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Webuildfy transcribes audio attachments so the coding agent can use their contents.</string>
 </dict>
 </plist>

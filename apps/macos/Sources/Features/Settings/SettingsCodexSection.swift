@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsCodexAccountSection: View {
     let credentials: [String: String]
+    var forRealtimeVoice = false
     @State private var controller = CodexAccountController.shared
 
     var body: some View {
@@ -46,7 +47,9 @@ struct SettingsCodexAccountSection: View {
                 }
                 if let error = controller.error { Text(error).font(.system(size: 11)).foregroundStyle(.orange).textSelection(.enabled) }
                 if let notice = controller.notice { Text(notice).font(.system(size: 11)).foregroundStyle(.secondary) }
-                Text("Uses your eligible ChatGPT plan with its usage limits. Codex securely manages sign-in and token renewal on this Mac. No API key is required.")
+                Text(forRealtimeVoice
+                     ? "Realtime voice on this Mac shares your Webuildfy Codex sign-in. Signing out here also signs out Codex."
+                     : "Uses your eligible ChatGPT plan with its usage limits. Codex securely manages sign-in and token renewal on this Mac. No API key is required.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             .disabled(controller.isBusy)

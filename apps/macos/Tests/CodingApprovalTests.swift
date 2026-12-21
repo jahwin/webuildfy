@@ -118,7 +118,7 @@ final class CodingApprovalTests: XCTestCase {
         }
         workspace.receiveCodingInteraction(approval())
         await waitUntil { completion != nil }
-        CodingAgentClient.shared.onEvent?(-998876, [
+        CodingAgentClient.shared.publishEvent(projectId: -998876, payload: [
             "type": "webuildfy-interaction-resolved", "requestId": "approval", "runId": "run"
         ])
         XCTAssertTrue(workspace.codingInteractions.isEmpty)

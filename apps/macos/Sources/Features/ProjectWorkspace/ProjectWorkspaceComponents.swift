@@ -1105,6 +1105,11 @@ struct ProjectWorkspaceBottomBar: View {
                 }
                 .disabled(viewModel.isVoiceConnecting)
             } else {
+                if viewModel.isVoiceReconnecting {
+                    Text("Reconnecting…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
                 voiceCluster
                 WorkspaceVoiceCircleButton(systemImage: "phone.down", showsSpark: false) {
                     viewModel.stopVoiceAgent()
@@ -1123,7 +1128,6 @@ struct ProjectWorkspaceBottomBar: View {
                     viewModel.isUserSpeaking = false
                 }
             }
-            .disabled(viewModel.isVoiceConnecting)
             .help(viewModel.isMuted ? "Unmute microphone" : "Mute microphone")
 
             Capsule()

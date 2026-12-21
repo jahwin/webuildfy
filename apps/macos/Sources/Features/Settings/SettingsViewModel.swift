@@ -86,6 +86,8 @@ final class SettingsViewModel {
     var credentials: [String: [String: String]] = [:]
     var backendKeyConfigured = false
     var codexCustomKeyConfigured = false
+    var chatGPTVoiceConfigured = false
+    var chatGPTVoiceEmail = ""
 
     var previewDevices: [CustomPreviewDevice] = []
     var newPreviewLabel = ""
@@ -131,6 +133,8 @@ final class SettingsViewModel {
             credentials = display.settings.credentials
             backendKeyConfigured = display.backendKeyConfigured
             codexCustomKeyConfigured = display.codexCustomKeyConfigured
+            chatGPTVoiceConfigured = display.chatGPTVoiceConfigured
+            chatGPTVoiceEmail = display.chatGPTVoiceEmail
             previewDevices = try PreviewDevicesStore.load(databaseURL: databaseURL)
             previewWelcomeImagePath = try PreviewWelcomeBackgroundStore.load(databaseURL: databaseURL)
             uiSoundsMuted = UiSoundsPreferences.isMuted
@@ -179,6 +183,56 @@ final class SettingsViewModel {
         updateCredential(bucket: AiSettingsCredentialKeys.voice, field: "openaiVoiceApi", value: mode.rawValue)
     }
 
+    func applyChatGPTVoiceSession(_ session: ChatGPTVoiceSession) async {
+        guard let databaseURL else {
+            error = "Database is not ready."
+            return
+        }
+        do {
+            try AiSettingsStore.saveChatGPTVoiceSession(databaseURL: databaseURL, session: session)
+            updateCredential(
+                bucket: AiSettingsCredentialKeys.voice,
+                field: AiSettingsCredentialKeys.voiceAuthentication,
+                value: "chatgpt"
+            )
+            if let email = session.email {
+                updateCredential(
+                    bucket: AiSettingsCredentialKeys.voice,
+                    field: AiSettingsCredentialKeys.chatGPTEmail,
+                    value: email
+                )
+            }
+            chatGPTVoiceConfigured = true
+            chatGPTVoiceEmail = session.email ?? chatGPTVoiceEmail
+            savedMessage = "ChatGPT sign-in saved for Realtime and GPT-Live."
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func signOutChatGPTVoice() async {
+        guard let databaseURL else {
+            error = "Database is not ready."
+            return
+        }
+        do {
+            try AiSettingsStore.clearChatGPTVoiceSession(databaseURL: databaseURL)
+            await ChatGPTVoiceAuth.clearWebsiteData()
+            updateCredential(
+                bucket: AiSettingsCredentialKeys.voice,
+                field: AiSettingsCredentialKeys.chatGPTEmail,
+                value: ""
+            )
+            chatGPTVoiceConfigured = false
+            chatGPTVoiceEmail = ""
+            savedMessage = "ChatGPT sign-in removed."
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     func setUiSoundsMuted(_ muted: Bool) {
         uiSoundsMuted = muted
         UiSoundsPreferences.isMuted = muted
@@ -220,6 +274,8 @@ final class SettingsViewModel {
             credentials = display.settings.credentials
             backendKeyConfigured = display.backendKeyConfigured
             codexCustomKeyConfigured = display.codexCustomKeyConfigured
+            chatGPTVoiceConfigured = display.chatGPTVoiceConfigured
+            chatGPTVoiceEmail = display.chatGPTVoiceEmail
             savedMessage = "Settings saved."
             isSaving = false
             return true

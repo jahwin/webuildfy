@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum AppNavItem: String, CaseIterable, Identifiable {
@@ -57,9 +58,12 @@ struct AppSidebarView<Footer: View>: View {
                             ForEach(AppNavItem.allCases) { item in
                                 AppSidebarNavLink(
                                     label: item.label,
-                                    systemImage: item.systemImage,
                                     isActive: activeItem == item
                                 ) {
+                                    Image(systemName: item.systemImage)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .frame(width: 16)
+                                } action: {
                                     switch item {
                                     case .projects: appState.returnToProjects()
                                     case .spaces: appState.navigate(to: .spaces)
@@ -82,9 +86,11 @@ struct AppSidebarView<Footer: View>: View {
                                 ForEach(appState.recentSpaces) { space in
                                     AppSidebarNavLink(
                                         label: space.name,
-                                        systemImage: AppNavItem.spaces.systemImage,
+                                        subtitle: space.projectCount == 1 ? "1 project" : "\(space.projectCount) projects",
                                         isActive: activeSpaceID == space.id
                                     ) {
+                                        recentSpaceIcon(for: space)
+                                    } action: {
                                         appState.navigate(to: .projects(spaceId: space.id))
                                     }
                                     .help(space.name)
@@ -110,6 +116,21 @@ struct AppSidebarView<Footer: View>: View {
         .frame(width: 264)
         .frame(maxHeight: .infinity)
     }
+
+    private func recentSpaceIcon(for space: Space) -> some View {
+        Group {
+            if let path = space.imagePath, let image = NSImage(contentsOfFile: path), image.isValid {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Image(systemName: AppNavItem.spaces.systemImage)
+                    .font(.system(size: 13, weight: .medium))
+            }
+        }
+        .frame(width: 24, height: 24)
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+    }
 }
 
 private struct AppSidebarBrandView: View {
@@ -133,10 +154,11 @@ private struct AppSidebarBrandView: View {
     }
 }
 
-private struct AppSidebarNavLink: View {
+private struct AppSidebarNavLink<Icon: View>: View {
     let label: String
-    let systemImage: String
+    var subtitle: String? = nil
     let isActive: Bool
+    @ViewBuilder let icon: () -> Icon
     let action: () -> Void
 
     @State private var isHovering = false
@@ -144,17 +166,26 @@ private struct AppSidebarNavLink: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 16)
-                Text(label)
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
+                icon()
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.white.opacity(0.55))
+                    }
+                }
+
                 Spacer(minLength: 0)
             }
             .foregroundStyle(foregroundColor)
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.vertical, subtitle == nil ? 10 : 6)
             .contentShape(Rectangle())
             .background {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)

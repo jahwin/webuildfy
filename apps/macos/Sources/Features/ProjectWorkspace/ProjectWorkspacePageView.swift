@@ -53,6 +53,7 @@ struct ProjectWorkspacePageView: View {
             }
         }
         .onDisappear {
+            if viewModel.voiceAgentStarted { viewModel.stopVoiceAgent() }
             viewModel.persistPreviewSessionOnExit()
         }
         .alert("Voice agent", isPresented: Binding(

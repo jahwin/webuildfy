@@ -64,41 +64,7 @@ if [[ -n "${WEBUILDFY_CODEX_BIN:-}" ]]; then
 fi
 chmod +x "$MACOS_EXE/Webuildfy" "$MACOS_EXE/webuildfy-agent" "$MACOS_EXE/webuildfy-actions" "$MACOS_EXE/cursor-shell-supervisor"
 
-BUNDLE_ID="com.webuildfy.macos"
-VERSION="0.1.0"
-
-cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDevelopmentRegion</key>
-  <string>en</string>
-  <key>CFBundleExecutable</key>
-  <string>Webuildfy</string>
-  <key>CFBundleIdentifier</key>
-  <string>${BUNDLE_ID}</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>CFBundleName</key>
-  <string>${APP_NAME}</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleShortVersionString</key>
-  <string>${VERSION}</string>
-  <key>CFBundleVersion</key>
-  <string>${VERSION}</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>14.0</string>
-  <key>NSHighResolutionCapable</key>
-  <true/>
-  <key>NSSpeechRecognitionUsageDescription</key>
-  <string>Webuildfy transcribes audio attachments so the coding agent can use their contents.</string>
-  <key>NSMicrophoneUsageDescription</key>
-  <string>Webuildfy uses the microphone so the voice agent can hear you and run project actions.</string>
-</dict>
-</plist>
-PLIST
+cp "$MACOS_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 
 ICON_SRC="$MACOS_DIR/Sources/Resources/app-icon.png"
 if [[ -f "$ICON_SRC" ]]; then

@@ -30,6 +30,19 @@ final class CodexSettingsTests: XCTestCase {
         XCTAssertEqual(bridge["outsideCommands"], "")
     }
 
+    func testVoiceSignInUsesTheChatGPTAccountWithoutCustomProviderCredentials() {
+        let request = AiSettingsSchema.voiceCodexCredentials([
+            "cursorRuntime": "codex", "codexProvider": "custom",
+            "codexCustomBaseUrl": "https://provider.example.test", "codexCustomApiKey": "provider-key",
+            "codexExecutable": "/test/codex",
+        ])
+        XCTAssertEqual(request["runtime"], "codex")
+        XCTAssertEqual(request["codexProvider"], "chatgpt")
+        XCTAssertEqual(request["codexCustomApiKey"], "")
+        XCTAssertEqual(request["codexCustomBaseUrl"], "")
+        XCTAssertEqual(request["codexExecutable"], "/test/codex")
+    }
+
     func testChatGPTAccountLimitsUseRemainingPercentageAndUnknownStaysUnknown() throws {
         let snapshot = try XCTUnwrap(CodexAccountSnapshot([
             "account": ["authenticated": true, "authMode": "chatgpt", "email": "tester@example.test", "planType": "plus"],

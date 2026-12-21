@@ -176,7 +176,29 @@ enum CodingAgentLaunchError: LocalizedError {
 final class CodingAgentClient {
     static let shared = CodingAgentClient()
 
-    var onEvent: ((Int, [String: Any]) -> Void)?
+    private struct EventObserver {
+        weak var owner: AnyObject?
+        let receive: (Int, [String: Any]) -> Void
+    }
+
+    private var eventObservers: [ObjectIdentifier: EventObserver] = [:]
+
+    /// SwiftUI can construct and discard workspace state while redrawing. A
+    /// single callback would let one of those throwaway workspaces take over
+    /// delivery and freeze the live coding panel, so keep one subscription per
+    /// surviving owner instead.
+    func observeEvents(owner: AnyObject, receive: @escaping (Int, [String: Any]) -> Void) {
+        eventObservers = eventObservers.filter { $0.value.owner != nil }
+        eventObservers[ObjectIdentifier(owner)] = EventObserver(owner: owner, receive: receive)
+    }
+
+    func publishEvent(projectId: Int, payload: [String: Any]) {
+        eventObservers = eventObservers.filter { $0.value.owner != nil }
+        // Copy before callbacks, which may themselves register a workspace.
+        let receivers = eventObservers.values.map(\.receive)
+        for receive in receivers { receive(projectId, payload) }
+    }
+
     var onCodexAccountEvent: (([String: Any]) -> Void)?
 
     private var process: Process?
@@ -479,7 +501,7 @@ final class CodingAgentClient {
         case "event":
             let projectId = object["projectId"] as? Int ?? (object["projectId"] as? NSNumber)?.intValue
             if let projectId, let payload = object["payload"] as? [String: Any] {
-                onEvent?(projectId, payload)
+                publishEvent(projectId: projectId, payload: payload)
             }
         case "codexAccountEvent":
             if let payload = object["payload"] as? [String: Any] { onCodexAccountEvent?(payload) }

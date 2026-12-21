@@ -10,9 +10,14 @@ enum AiSettingsStore {
         let hasBackendKey = !(openai[AiSettingsCredentialKeys.backendApiKey] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty
+        let chatGPTToken = (openai[AiSettingsCredentialKeys.chatGPTAccessToken] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let chatGPTEmail = (openai[AiSettingsCredentialKeys.chatGPTEmail] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
         var displayOpenai = openai
         displayOpenai[AiSettingsCredentialKeys.backendApiKey] = ""
+        displayOpenai[AiSettingsCredentialKeys.chatGPTAccessToken] = ""
         credentials[AiSettingsCredentialKeys.voice] = displayOpenai
 
         var coding = credentials[AiSettingsCredentialKeys.coding] ?? [:]
@@ -24,8 +29,13 @@ enum AiSettingsStore {
         display.developerName = display.developerName.trimmingCharacters(in: .whitespacesAndNewlines)
         display.voiceAgentName = normalizedVoiceAgentName(display.voiceAgentName)
 
-        return AiSettingsDisplayData(settings: display, backendKeyConfigured: hasBackendKey,
-                                     codexCustomKeyConfigured: hasCodexCustomKey)
+        return AiSettingsDisplayData(
+            settings: display,
+            backendKeyConfigured: hasBackendKey,
+            codexCustomKeyConfigured: hasCodexCustomKey,
+            chatGPTVoiceConfigured: !chatGPTToken.isEmpty,
+            chatGPTVoiceEmail: chatGPTEmail
+        )
     }
 
     static func save(databaseURL: URL, payload: AiSettingsRecord) throws -> AiSettingsDisplayData {
@@ -45,11 +55,24 @@ enum AiSettingsStore {
             }
 
             if bucketKey == AiSettingsCredentialKeys.voice {
+                let existingVoice = existing.credentials[AiSettingsCredentialKeys.voice] ?? [:]
                 let nextBackend = (bucket[AiSettingsCredentialKeys.backendApiKey] ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if nextBackend.isEmpty {
                     bucket[AiSettingsCredentialKeys.backendApiKey] =
-                        existing.credentials[AiSettingsCredentialKeys.voice]?[AiSettingsCredentialKeys.backendApiKey]
+                        existingVoice[AiSettingsCredentialKeys.backendApiKey]
+                }
+                let nextChatGPTToken = (bucket[AiSettingsCredentialKeys.chatGPTAccessToken] ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if nextChatGPTToken.isEmpty {
+                    bucket[AiSettingsCredentialKeys.chatGPTAccessToken] =
+                        existingVoice[AiSettingsCredentialKeys.chatGPTAccessToken]
+                }
+                let nextChatGPTEmail = (bucket[AiSettingsCredentialKeys.chatGPTEmail] ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if nextChatGPTEmail.isEmpty {
+                    bucket[AiSettingsCredentialKeys.chatGPTEmail] =
+                        existingVoice[AiSettingsCredentialKeys.chatGPTEmail]
                 }
             }
             if bucketKey == AiSettingsCredentialKeys.coding {
@@ -66,6 +89,37 @@ enum AiSettingsStore {
         record.voiceAgentName = normalizedVoiceAgentName(payload.voiceAgentName)
         record.credentials = mergedCredentials
 
+        try writeRecord(databaseURL: databaseURL, record: record)
+        return try loadForDisplay(databaseURL: databaseURL)
+    }
+
+    static func loadRawVoiceValue(databaseURL: URL, field: String) throws -> String {
+        let voice = try loadRaw(databaseURL: databaseURL).credentials[AiSettingsCredentialKeys.voice] ?? [:]
+        return (voice[field] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func saveChatGPTVoiceSession(databaseURL: URL, session: ChatGPTVoiceSession) throws {
+        var record = try loadRaw(databaseURL: databaseURL)
+        var voice = record.credentials[AiSettingsCredentialKeys.voice] ?? [:]
+        voice[AiSettingsCredentialKeys.voiceAuthentication] = "chatgpt"
+        voice[AiSettingsCredentialKeys.chatGPTAccessToken] = session.accessToken
+        if let email = session.email, !email.isEmpty {
+            voice[AiSettingsCredentialKeys.chatGPTEmail] = email
+        }
+        record.credentials[AiSettingsCredentialKeys.voice] = voice
+        try writeRecord(databaseURL: databaseURL, record: record)
+    }
+
+    static func clearChatGPTVoiceSession(databaseURL: URL) throws {
+        var record = try loadRaw(databaseURL: databaseURL)
+        var voice = record.credentials[AiSettingsCredentialKeys.voice] ?? [:]
+        voice[AiSettingsCredentialKeys.chatGPTAccessToken] = ""
+        voice[AiSettingsCredentialKeys.chatGPTEmail] = ""
+        record.credentials[AiSettingsCredentialKeys.voice] = voice
+        try writeRecord(databaseURL: databaseURL, record: record)
+    }
+
+    private static func writeRecord(databaseURL: URL, record: AiSettingsRecord) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(record)
@@ -73,7 +127,6 @@ enum AiSettingsStore {
             throw SettingsKeyValueStore.StoreError.queryFailed("Failed to encode AI settings.")
         }
         try SettingsKeyValueStore.writeValue(databaseURL: databaseURL, key: storageKey, value: json)
-        return try loadForDisplay(databaseURL: databaseURL)
     }
 
     static func codingCredentials(databaseURL: URL) throws -> [String: String] {
