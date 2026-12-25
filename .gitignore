@@ -5,3 +5,18 @@
 xcuserdata/
 .DS_Store
 /sdk
+
+# Secrets and local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.p8
+credentials.json
+**/secrets/
+
+# Local app / test databases
+*.sqlite
+*.sqlite3
+webuildfy.db
