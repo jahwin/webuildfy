@@ -33,13 +33,21 @@
 
 ## Run Webuildfy on your Mac
 
-### Released app (`.dmg` / `Webuildfy.app`)
+### Install it yourself (for now)
+
+We do **not** ship a notarized macOS build yet—there is no Apple-verified developer account, so you won't find a signed download or App Store release. **Clone this repo and build on your own Mac.** That is the supported path today.
+
+If setup is unfamiliar, ask your **AI coding assistant** (Cursor, Claude, ChatGPT, etc.) to walk you through it: paste this README, say you're on macOS, and ask it to run the commands below and fix any toolchain errors with you.
+
+After a successful build, open `dist/Webuildfy.app`. macOS may warn that the app is from an unidentified developer—expected for local builds. Use **System Settings → Privacy & Security → Open Anyway**, or right-click the app and choose **Open** the first time. You can also run `./scripts/build-macos-dmg.sh` locally if you want a `.dmg` for yourself; it is not distributed from this project yet.
+
+### System requirements
 
 | Requirement | Details |
 | --- | --- |
 | **macOS** | **14.0 (Sonoma)** or later |
 | **Mac hardware** | Apple Silicon or Intel |
-| **Disk space** | ~500 MB for the app; additional space for your projects |
+| **Disk space** | ~500 MB for the app; additional space for your projects and build artifacts |
 | **Network** | Internet for AI features, package installs, and previews that load remote assets |
 
 **macOS permissions** (prompted when you use each feature):
@@ -54,11 +62,7 @@
 - **Voice / text helpers** — Optional provider keys for commit summaries, memory, and voice (see **Settings → AI & Models**).
 - **Codex** — Optional native Codex binary and sign-in for bundled realtime voice features.
 
-Open the app from `dist/Webuildfy.app` after a local build, or mount `dist/Webuildfy-0.1.0.dmg` when you have a release build.
-
-### Build from source (developers)
-
-Use this when working in the repository and running `./scripts/run-macos-app.sh` or `./scripts/build-all.sh`.
+### Build from source
 
 | Requirement | Details |
 | --- | --- |
